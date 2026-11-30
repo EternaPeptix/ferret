@@ -2287,9 +2287,10 @@ struct ProfileRt {
 
 impl ProfileRt {
     fn new(client: ModelClient, max_concurrent: u32) -> ProfileRt {
+        let limiter = Limiter::new(max_concurrent);
         ProfileRt {
-            client: Arc::new(client),
-            limiter: Arc::new(Limiter::new(max_concurrent)),
+            client: Arc::new(client.with_limiter(limiter.clone())),
+            limiter: Arc::new(limiter),
             discovered: Mutex::new(None),
         }
     }
@@ -2455,6 +2456,22 @@ struct Inner {
     oast: Option<Arc<ferret_tools::oast::OastBroker>>,
     /// Deduplication cache for live proxy `(target, host, ip)` resolution writes to `TargetStore`.
     resolves_seen: Mutex<HashSet<(String, String, String)>>,
+    /// Connected `ferret-desk` SSE clients with native macOS notifications authorized.
+    desk_notifiers: std::sync::atomic::AtomicUsize,
+}
+
+/// RAII lease held while a `ferret-desk` SSE client (`?client=ferret-desk`) is connected on loopback
+/// so `ferretd` skips duplicate fallback `/usr/bin/osascript` inbox banners.
+pub struct DeskNotifierGuard(Weak<Inner>);
+
+impl Drop for DeskNotifierGuard {
+    fn drop(&mut self) {
+        if let Some(inner) = self.0.upgrade() {
+            let _ = inner
+                .desk_notifiers
+                .fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| Some(n.saturating_sub(1)));
+        }
+    }
 }
 
 impl Drop for Inner {
@@ -3189,6 +3206,12 @@ impl Inner {
 
     fn notify(&self, kind: &str, session: &SessionId, title: &str, text: &str) {
         let command = self.config.notify.command.clone();
+        if command.is_empty()
+            && self.desk_notifiers.load(Ordering::Acquire) > 0
+            && matches!(kind, "question" | "blocker" | "approval" | "parked")
+        {
+            return;
+        }
         // A child's title is the question the model gave when it started it.
         let child = self.st().known.get(session).is_some_and(|k| k.meta.parent.is_some());
         let title = notice_title(title, child);
@@ -5568,6 +5591,7 @@ impl Runtime {
             rewrites,
             oast,
             resolves_seen: Mutex::new(HashSet::new()),
+            desk_notifiers: std::sync::atomic::AtomicUsize::new(0),
         });
         let _ = audit_inner.set(Arc::downgrade(&inner));
 
@@ -6345,6 +6369,7 @@ impl Runtime {
                         }
                         _ => Arc::new(Limiter::new(p.max_concurrent)),
                     };
+                    let client = client.with_limiter((*limiter).clone());
                     profiles.insert(
                         name.clone(),
                         Arc::new(ProfileRt { client: Arc::new(client), limiter, discovered: Mutex::new(None) }),
@@ -7521,6 +7546,41 @@ impl Runtime {
             }
         }
         Ok(ferret_core::sarif::build_sarif_report(&view.state, &opts))
+    }
+
+    /// Render a deterministic GHSA Markdown or ASF plain-text security advisory for `mission`,
+    /// scrubbing active proxy rewrite secrets alongside built-in secret patterns when `opts.sanitize` is true.
+    pub fn advisory(
+        &self,
+        mission: &MissionId,
+        mut opts: ferret_core::advisory::AdvisoryOptions,
+    ) -> Result<String, String> {
+        let view = self.ledger(mission)?;
+        if opts.mission_id.is_none() {
+            opts.mission_id = Some(mission.to_string());
+        }
+        if opts.sanitize {
+            let rewrite_secrets = self.inner.rewrites.snapshot().sensitive_values();
+            for s in rewrite_secrets {
+                if !opts.extra_secrets.contains(&s) {
+                    opts.extra_secrets.push(s);
+                }
+            }
+        }
+        ferret_core::advisory::render_advisory(&view.state, &self.inner.blobs, &opts).map_err(|e| {
+            if e.starts_with("Finding `") {
+                let wanted = opts.finding_id.as_deref().map(str::trim).unwrap_or("");
+                format!("There is no finding {wanted} in mission {mission}.")
+            } else {
+                e
+            }
+        })
+    }
+
+    /// Register an active `ferret-desk` SSE subscriber with native macOS notifications authorized.
+    pub fn register_desk_notifier(&self) -> DeskNotifierGuard {
+        self.inner.desk_notifiers.fetch_add(1, Ordering::AcqRel);
+        DeskNotifierGuard(Arc::downgrade(&self.inner))
     }
 
     /// Snapshot of the proxy's egress noise governor and per-host pacing metrics.

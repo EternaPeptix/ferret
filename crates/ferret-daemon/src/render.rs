@@ -1599,22 +1599,7 @@ pub fn findings_table(
 }
 
 /// Output format for deterministic security advisories (`ferret findings --markdown` and `GET /api/missions/{id}/advisory.md`).
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum AdvisoryFormat {
-    #[default]
-    GhsaMarkdown,
-    AsfPlain,
-}
-
-impl AdvisoryFormat {
-    pub fn parse(raw: &str) -> Result<Self, String> {
-        match raw.trim().to_ascii_lowercase().as_str() {
-            "" | "ghsa" | "markdown" | "md" => Ok(Self::GhsaMarkdown),
-            "asf" | "asf-plain" | "plain" => Ok(Self::AsfPlain),
-            other => Err(format!("Unknown advisory format `{other}`. Use `ghsa` or `asf-plain`.")),
-        }
-    }
-}
+pub use ferret_core::advisory::AdvisoryFormat;
 
 /// `ferret findings <session> <id>`: full multi-line terminal card for one finding (never width-clipped).
 pub fn finding_detail(state: &LedgerState, id: &str, style: &Style) -> Result<String, String> {
@@ -1856,7 +1841,8 @@ pub fn surface_coverage_table(state: &LedgerState, style: &Style) -> String {
     out
 }
 
-/// Render a deterministic, offline security advisory for a mission (GHSA Markdown or ASF plain text).
+/// Render a deterministic, offline security advisory for a mission (GHSA Markdown or ASF plain text),
+/// delegating to [`ferret_core::advisory`].
 pub fn render_advisory(
     mission: &MissionId,
     state: &LedgerState,
@@ -1866,225 +1852,26 @@ pub fn render_advisory(
     sanitize: bool,
     format: AdvisoryFormat,
 ) -> Result<String, String> {
-    let scrub = |s: &str| -> String {
-        let cleaned = clean(s);
-        if sanitize {
-            ferret_core::sanitize::sanitize_text(&cleaned, &[]).into_owned()
+    let opts = ferret_core::advisory::AdvisoryOptions {
+        format,
+        finding_id: finding_id.map(str::to_string),
+        mission_id: Some(mission.to_string()),
+        include_withdrawn,
+        sanitize,
+        ..ferret_core::advisory::AdvisoryOptions::default()
+    };
+    let res = match blobs {
+        Some(store) => ferret_core::advisory::render_advisory(state, store, &opts),
+        None => ferret_core::advisory::render_advisory_without_blobs(state, &opts),
+    };
+    res.map_err(|e| {
+        if e.starts_with("Finding `") {
+            let wanted = finding_id.map(str::trim).unwrap_or("");
+            format!("There is no finding {wanted} in mission {mission}.")
         } else {
-            cleaned
+            e
         }
-    };
-    let scrub_target = |s: &str| -> String {
-        let cleaned = clean(s);
-        if sanitize && (cleaned.starts_with("http://") || cleaned.starts_with("https://")) {
-            ferret_core::sanitize::sanitize_url(&cleaned, &[])
-        } else {
-            scrub(s)
-        }
-    };
-
-    let mut list: Vec<&Finding> = if let Some(raw_id) = finding_id.map(str::trim).filter(|s| !s.is_empty()) {
-        let Some(f) = state.security.findings.get(raw_id).or_else(|| {
-            state.security.findings.values().find(|x| x.id.eq_ignore_ascii_case(raw_id))
-        }) else {
-            return Err(format!("There is no finding {raw_id} in mission {mission}."));
-        };
-        vec![f]
-    } else {
-        state
-            .security
-            .findings
-            .values()
-            .filter(|f| include_withdrawn || f.status == FindingStatus::Active)
-            .collect()
-    };
-    list.sort_by(|a, b| (severity_rank(a.severity), a.id.as_str()).cmp(&(severity_rank(b.severity), b.id.as_str())));
-
-    let read_poc_preview = |handle: &str| -> Option<String> {
-        let store = blobs?;
-        let hex = handle.strip_prefix("out:").unwrap_or(handle);
-        let id = store.resolve(hex).ok()?;
-        let slice = store.read_lines(&id, 1, 80).ok()?;
-        if slice.text.trim().is_empty() {
-            return None;
-        }
-        let mut preview = scrub(&slice.text);
-        if slice.total > slice.last {
-            preview.push_str(&format!("\n... ({} more lines in {})", slice.total.saturating_sub(slice.last), clean(handle)));
-        }
-        Some(preview)
-    };
-
-    let mut out = String::new();
-    match format {
-        AdvisoryFormat::GhsaMarkdown => {
-            out.push_str(&format!("# Security Advisory — Mission `{}`\n\n", clean(mission.as_str())));
-            if let Some(goal) = state.goal.as_deref().filter(|g| !g.trim().is_empty()) {
-                out.push_str(&format!("> **Mission goal:** {}\n\n", scrub(goal).replace('\n', " ")));
-            }
-            if list.is_empty() {
-                out.push_str("_No active structured security findings recorded in this mission._\n");
-                return Ok(out);
-            }
-            for (idx, f) in list.iter().enumerate() {
-                if idx > 0 {
-                    out.push_str("\n---\n\n");
-                }
-                let status_suffix = if f.status == FindingStatus::Withdrawn { " (WITHDRAWN)" } else { "" };
-                out.push_str(&format!(
-                    "## [{}] {}: {}{status_suffix}\n\n",
-                    f.severity.as_str().to_ascii_uppercase(),
-                    scrub(&f.id),
-                    scrub(&f.title)
-                ));
-                out.push_str(&format!("- **Severity:** `{}`", f.severity.as_str()));
-                if let Some(cvss) = f.cvss {
-                    out.push_str(&format!(" (CVSS {})", cvss.format_one_decimal()));
-                }
-                if let Some(vec_str) = f.cvss_vector.as_deref() {
-                    out.push_str(&format!(" `{}`", scrub(vec_str)));
-                }
-                out.push('\n');
-                out.push_str(&format!("- **Confidence:** `{}`\n", f.confidence.as_str()));
-                if let Some(cwe) = f.cwe.as_deref() {
-                    out.push_str(&format!("- **CWE:** `{}`\n", scrub(cwe)));
-                }
-                if let Some(cve) = f.cve.as_deref() {
-                    out.push_str(&format!("- **CVE:** `{}`\n", scrub(cve)));
-                }
-                let loc = match (f.method.as_deref(), f.endpoint.as_deref()) {
-                    (Some(m), Some(ep)) => format!("{} (`{} {}`)", scrub_target(&f.target), scrub(m), scrub_target(ep)),
-                    (None, Some(ep)) => format!("{} (`{}`)", scrub_target(&f.target), scrub_target(ep)),
-                    _ => scrub_target(&f.target),
-                };
-                out.push_str(&format!("- **Affected target:** {}\n", loc));
-                if let Some(reason) = f.withdrawn_reason.as_deref().filter(|s| !s.trim().is_empty()) {
-                    out.push_str(&format!("- **Withdrawn reason:** {}\n", scrub(reason)));
-                }
-                out.push_str(&format!("\n### Summary\n\n{}\n", scrub(&f.description)));
-                out.push_str(&format!("\n### Impact\n\n{}\n", scrub(&f.impact)));
-                if let Some(tech) = f.technical_analysis.as_deref().filter(|s| !s.trim().is_empty()) {
-                    out.push_str(&format!("\n### Technical Details\n\n{}\n", scrub(tech)));
-                }
-                if f.poc_handle.is_some() || f.poc_description.is_some() {
-                    out.push_str("\n### Proof of Concept\n\n");
-                    if let Some(desc) = f.poc_description.as_deref().filter(|s| !s.trim().is_empty()) {
-                        out.push_str(&format!("{}\n\n", scrub(desc)));
-                    }
-                    if let Some(h) = f.poc_handle.as_deref() {
-                        out.push_str(&format!("Stored PoC artifact: `{}`\n", scrub(h)));
-                        if let Some(preview) = read_poc_preview(h) {
-                            out.push_str("\n~~~~text\n");
-                            out.push_str(preview.trim_end());
-                            out.push_str("\n~~~~\n");
-                        }
-                    }
-                }
-                if !f.code_locations.is_empty() {
-                    out.push_str("\n### Affected Code & Suggested Patch\n\n");
-                    for loc in &f.code_locations {
-                        let range = if loc.start_line == loc.end_line {
-                            format!("{}:{}", scrub(&loc.file), loc.start_line)
-                        } else {
-                            format!("{}:{}-{}", scrub(&loc.file), loc.start_line, loc.end_line)
-                        };
-                        let lbl = loc.label.as_deref().filter(|s| !s.trim().is_empty()).map_or(String::new(), |l| format!(" — {}", scrub(l)));
-                        out.push_str(&format!("- `{range}`{lbl}\n"));
-                        if loc.fix_before.is_some() || loc.fix_after.is_some() {
-                            let before = loc.fix_before.as_deref().map(&scrub).unwrap_or_default();
-                            let after = loc.fix_after.as_deref().map(&scrub).unwrap_or_default();
-                            let b_cnt = before.lines().count().max(1);
-                            let a_cnt = after.lines().count().max(1);
-                            out.push_str(&format!(
-                                "\n~~~~diff\n--- a/{}\n+++ b/{}\n@@ -{},{} +{},{} @@\n",
-                                scrub(&loc.file),
-                                scrub(&loc.file),
-                                loc.start_line,
-                                b_cnt,
-                                loc.start_line,
-                                a_cnt
-                            ));
-                            for line in before.lines() {
-                                out.push_str(&format!("-{line}\n"));
-                            }
-                            for line in after.lines() {
-                                out.push_str(&format!("+{line}\n"));
-                            }
-                            out.push_str("~~~~\n");
-                        }
-                    }
-                }
-                out.push_str(&format!("\n### Counterevidence & Preconditions\n\n{}\n", scrub(&f.counterevidence)));
-                if let Some(rem) = f.remediation_steps.as_deref().filter(|s| !s.trim().is_empty()) {
-                    out.push_str(&format!("\n### Remediation\n\n{}\n", scrub(rem)));
-                }
-                if let Some(ver) = f.fix_verification.as_deref().filter(|s| !s.trim().is_empty()) {
-                    out.push_str(&format!("\n**Fix verification:** {}\n", scrub(ver)));
-                }
-                if !f.evidence.is_empty() {
-                    out.push_str("\n### Attested Evidence\n\n");
-                    for eid in &f.evidence {
-                        if let Some(ev) = state.evidence.iter().find(|e| e.id == *eid) {
-                            let quote = ev.input.quote.as_deref().unwrap_or(ev.input.note.as_str());
-                            out.push_str(&format!(
-                                "- `{}` ({}): `{}`\n",
-                                scrub(&ev.id),
-                                scrub(&ev.input.source_label()),
-                                scrub(quote).replace('\n', " ")
-                            ));
-                        } else {
-                            out.push_str(&format!("- `{}`\n", scrub(eid)));
-                        }
-                    }
-                }
-            }
-        }
-        AdvisoryFormat::AsfPlain => {
-            // Plain text without Markdown fences, with explicit AI-assistance disclosure for mailing lists.
-            out.push_str(&format!("SECURITY REPORT (Mission {})\n", clean(mission.as_str())));
-            out.push_str("Disclosure: Identified with AI-assisted analysis (ferret) and recorded with harness-attested execution evidence.\n\n");
-            if list.is_empty() {
-                out.push_str("No active structured security findings recorded in this mission.\n");
-                return Ok(out);
-            }
-            for (idx, f) in list.iter().enumerate() {
-                if idx > 0 {
-                    out.push_str("\n========================================================================\n\n");
-                }
-                out.push_str(&format!(
-                    "[{}] {}: {}\n",
-                    f.severity.as_str().to_ascii_uppercase(),
-                    scrub(&f.id),
-                    scrub(&f.title)
-                ));
-                if let Some(cwe) = f.cwe.as_deref() {
-                    out.push_str(&format!("CWE: {}\n", scrub(cwe)));
-                }
-                if let Some(cvss) = f.cvss {
-                    out.push_str(&format!("CVSS: {}\n", cvss.format_one_decimal()));
-                }
-                out.push_str(&format!("Target: {}\n\n", scrub_target(&f.target)));
-                out.push_str(&format!("SUMMARY\n{}\n\n", scrub(&f.description)));
-                out.push_str(&format!("IMPACT\n{}\n\n", scrub(&f.impact)));
-                if let Some(h) = f.poc_handle.as_deref() {
-                    out.push_str(&format!("PROOF OF CONCEPT ({})\n", scrub(h)));
-                    if let Some(desc) = f.poc_description.as_deref() {
-                        out.push_str(&format!("{}\n", scrub(desc)));
-                    }
-                    if let Some(preview) = read_poc_preview(h) {
-                        for line in preview.lines() {
-                            out.push_str(&format!("    {line}\n"));
-                        }
-                    }
-                    out.push('\n');
-                }
-                if let Some(rem) = f.remediation_steps.as_deref().filter(|s| !s.trim().is_empty()) {
-                    out.push_str(&format!("REMEDIATION\n{}\n", scrub(rem)));
-                }
-            }
-        }
-    }
-    Ok(out)
+    })
 }
 
 /// `ferret traffic`: captured HTTP exchanges table.
@@ -3534,7 +3321,7 @@ mod tests {
         no_escape(&target_list(std::slice::from_ref(&t)));
         no_escape(&target_show(&t));
         assert_eq!(
-            target_nodes(&ferret_agent::runtime::GraphView { name: "t".into(), nodes: vec![], edges: vec![] }),
+            target_nodes(&ferret_agent::runtime::GraphView { name: "t".into(), ..Default::default() }),
             "No nodes.\n"
         );
 
@@ -3875,8 +3662,8 @@ total                    14     10         16     3 (19%)    1 of 2          2  
             AdvisoryFormat::GhsaMarkdown,
         )
         .unwrap();
-        assert!(ghsa.contains("## [CRITICAL] fn-sql1: SQL injection in user lookup"), "{ghsa}");
-        assert!(ghsa.contains("~~~~diff") && ghsa.contains("+sqlx::query"), "{ghsa}");
+        assert!(ghsa.contains("# SQL injection in user lookup") && ghsa.contains("`fn-sql1`"), "{ghsa}");
+        assert!(ghsa.contains("```diff") && ghsa.contains("+sqlx::query"), "{ghsa}");
         assert!(!ghsa.contains("sk-secret1234567890abcdef1234567890"), "Bearer secret must be scrubbed: {ghsa}");
         assert!(!ghsa.contains("supersecret123456"), "URL api_key must be scrubbed: {ghsa}");
 
@@ -3890,7 +3677,7 @@ total                    14     10         16     3 (19%)    1 of 2          2  
             AdvisoryFormat::AsfPlain,
         )
         .unwrap();
-        assert!(asf.contains("AI-assisted analysis"), "{asf}");
+        assert!(asf.contains("AI DISCLOSURE") && asf.contains("Ferret security analysis harness"), "{asf}");
         assert!(!asf.contains("```") && !asf.contains("~~~~"), "ASF plain format must omit fences: {asf}");
     }
 }

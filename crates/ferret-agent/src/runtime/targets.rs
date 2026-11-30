@@ -363,88 +363,6 @@ impl Inner {
     }
 }
 
-/// Curated vulnerability-class tokens used when a finding has no explicit CWE (aligned with
-/// `ferret_core::security_state` and `ferret_core::sarif`).
-const VULN_CLASS_TOKENS: &[(&str, &str)] = &[
-    ("missing authentication", "missing_authentication"),
-    ("missing authorization", "missing_authorization"),
-    ("broken access control", "broken_access_control"),
-    ("incorrect authorization", "incorrect_authorization"),
-    ("default credentials", "default_credentials"),
-    ("default admin", "default_credentials"),
-    ("default password", "default_credentials"),
-    ("hardcoded credentials", "hardcoded_credentials"),
-    ("hardcoded secret", "hardcoded_secret"),
-    ("hardcoded password", "hardcoded_password"),
-    ("session fixation", "session_fixation"),
-    ("open redirect", "open_redirect"),
-    ("path traversal", "path_traversal"),
-    ("directory traversal", "path_traversal"),
-    ("command injection", "command_injection"),
-    ("sql injection", "sql_injection"),
-    ("sqli", "sql_injection"),
-    ("code injection", "code_injection"),
-    ("template injection", "template_injection"),
-    ("ssti", "template_injection"),
-    ("xpath injection", "xpath_injection"),
-    ("ldap injection", "ldap_injection"),
-    ("log injection", "log_injection"),
-    ("header injection", "header_injection"),
-    ("crlf injection", "header_injection"),
-    ("csv injection", "csv_injection"),
-    ("prompt injection", "prompt_injection"),
-    ("deserialization", "deserialization"),
-    ("buffer overflow", "buffer_overflow"),
-    ("heap overflow", "buffer_overflow"),
-    ("stack overflow", "buffer_overflow"),
-    ("use after free", "use_after_free"),
-    ("use-after-free", "use_after_free"),
-    ("out of bounds", "out_of_bounds"),
-    ("out-of-bounds", "out_of_bounds"),
-    ("integer overflow", "integer_overflow"),
-    ("null pointer", "null_pointer_dereference"),
-    ("ssrf", "ssrf"),
-    ("server-side request forgery", "ssrf"),
-    ("xss", "xss"),
-    ("cross-site scripting", "xss"),
-    ("csrf", "csrf"),
-    ("xml external entity", "xxe"),
-    ("xxe", "xxe"),
-    ("race condition", "race_condition"),
-    ("toctou", "race_condition"),
-    ("information disclosure", "information_disclosure"),
-    ("insecure direct object reference", "idor"),
-    ("idor", "idor"),
-    ("bola", "bola"),
-    ("bfla", "bfla"),
-    ("cross-tenant", "tenant_bypass"),
-    ("cross-project", "tenant_bypass"),
-    ("tenant bypass", "tenant_bypass"),
-    ("auth bypass", "auth_bypass"),
-    ("rate limiting", "missing_rate_limiting"),
-    ("rate limit", "missing_rate_limiting"),
-    ("weak cryptography", "weak_cryptography"),
-    ("weak hash", "weak_cryptography"),
-    ("weak random", "weak_cryptography"),
-    ("insecure random", "weak_cryptography"),
-    ("tls verification", "improper_certificate_validation"),
-    ("certificate verification", "improper_certificate_validation"),
-    ("regex denial of service", "redos"),
-    ("redos", "redos"),
-    ("denial of service", "denial_of_service"),
-    ("supply chain", "supply_chain"),
-];
-
-/// Select the sink `CodeLocation` (last location whose `label` contains `"sink"` case-insensitively),
-/// else `code_locations.last()` so source traces ordered entrypoint -> propagation -> sink deduplicate
-/// on the vulnerable sink rather than on shared entrypoints.
-fn select_sink_or_last(code_locations: &[CodeLocation]) -> Option<&CodeLocation> {
-    code_locations
-        .iter()
-        .rfind(|loc| loc.label.as_deref().is_some_and(|l| l.to_ascii_lowercase().contains("sink")))
-        .or_else(|| code_locations.last())
-}
-
 fn format_code_sink(loc: &CodeLocation) -> String {
     let file = ferret_core::security_state::validate_relative_posix_path(&loc.file)
         .unwrap_or_else(|_| loc.file.trim().to_string());
@@ -460,22 +378,9 @@ pub(crate) fn finding_dedup_axes(
     endpoint: Option<&str>,
     code_locations: &[CodeLocation],
 ) -> (String, String, String) {
-    let vuln_class = if let Some(raw) = cwe.map(str::trim).filter(|s| !s.is_empty()) {
-        let digits: String = raw.chars().filter(char::is_ascii_digit).collect();
-        if !digits.is_empty() {
-            let trimmed = digits.trim_start_matches('0');
-            let canon = if trimmed.is_empty() { "0" } else { trimmed };
-            format!("cwe_{canon}")
-        } else {
-            raw.to_string()
-        }
-    } else {
-        let low = title.to_ascii_lowercase();
-        VULN_CLASS_TOKENS
-            .iter()
-            .find_map(|(needle, canon)| low.contains(needle).then(|| (*canon).to_string()))
-            .unwrap_or_else(|| title.trim().to_string())
-    };
+    let vuln_class = ferret_core::security_state::canonical_vuln_class(cwe, title)
+        .or_else(|| cwe.map(str::trim).filter(|s| !s.is_empty()).map(str::to_string))
+        .unwrap_or_else(|| title.trim().to_string());
 
     let raw_ep = endpoint.map(str::trim).filter(|s| !s.is_empty()).map(|ep| {
         match ep.split_once(char::is_whitespace) {
@@ -539,12 +444,12 @@ pub(crate) fn finding_dedup_axes(
             keys.sort();
             keys.dedup();
             keys.join(",")
-        } else if let Some(loc) = select_sink_or_last(code_locations) {
+        } else if let Some(loc) = ferret_core::security_state::primary_sink_location(code_locations) {
             format_code_sink(loc)
         } else {
             String::new()
         }
-    } else if let Some(loc) = select_sink_or_last(code_locations) {
+    } else if let Some(loc) = ferret_core::security_state::primary_sink_location(code_locations) {
         format_code_sink(loc)
     } else {
         String::new()

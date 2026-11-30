@@ -935,7 +935,11 @@ pub(crate) fn suggest_enum_value<'a>(submitted: &str, permitted: &[&'a str]) -> 
     let allowed_cands: Vec<&'a str> = permitted
         .iter()
         .copied()
-        .filter(|cand| !is_enum_vetoed(submitted, cand) && !negation_forbids(submitted, cand, permitted))
+        .filter(|cand| {
+            !is_enum_vetoed(submitted, cand)
+                && !negation_forbids(submitted, cand, permitted)
+                && !ferret_tools::schema::negation_or_antonym_conflict(submitted, cand)
+        })
         .collect();
     let mut best: Option<(&'a str, usize, bool)> = None;
     for cand in allowed_cands {

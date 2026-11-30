@@ -3,7 +3,10 @@
 
 use super::*;
 use ferret_core::event::Exchange;
-use ferret_core::target::{locator_host, node_id, registrable_domain, EdgeView, NodeKind, NodeView, TargetCfg};
+use ferret_core::target::{
+    locator_host, node_id, registrable_domain, EdgeView, NodeKind, NodeView, TargetCfg, TargetDeadEnd,
+    TargetDisposition, TargetFinding, TargetPassive, TargetResolves,
+};
 
 /// `POST /api/targets` and `PUT /api/targets/{name}`: what is given replaces what the target has; what is
 /// left out stays. `name` is required to create and ignored (or must match) on update.
@@ -32,11 +35,21 @@ pub struct TargetView {
 }
 
 /// `GET /api/targets/{name}/graph`.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct GraphView {
     pub name: String,
     pub nodes: Vec<NodeView>,
     pub edges: Vec<EdgeView>,
+    #[serde(default)]
+    pub findings: Vec<TargetFinding>,
+    #[serde(default)]
+    pub dispositions: Vec<TargetDisposition>,
+    #[serde(default)]
+    pub dead_ends: Vec<TargetDeadEnd>,
+    #[serde(default)]
+    pub passive: Vec<TargetPassive>,
+    #[serde(default)]
+    pub resolves: Vec<TargetResolves>,
 }
 
 /// One exchange of a session's log with where it is.
@@ -244,7 +257,12 @@ impl Runtime {
             .into_iter()
             .filter(|e| keep.contains(e.from.as_str()) && keep.contains(e.to.as_str()))
             .collect();
-        Ok(GraphView { name: name.to_string(), nodes, edges })
+        let findings = store.findings(name)?;
+        let dispositions = store.dispositions(name)?;
+        let dead_ends = store.dead_ends(name)?;
+        let passive = store.passive(name)?;
+        let resolves = store.resolves(name)?;
+        Ok(GraphView { name: name.to_string(), nodes, edges, findings, dispositions, dead_ends, passive, resolves })
     }
 
     /// The exchanges in a session's log, oldest first: from the host `host` only, after record `after`, at

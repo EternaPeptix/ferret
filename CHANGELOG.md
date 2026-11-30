@@ -2,6 +2,37 @@
 
 ## Unreleased
 
+### Source-VR survival, deduplication, advisories, UI triage, and ferret-desk hardening
+
+- **Model & limiter resilience (`ferret-model`, `ferret-agent`)**: `ModelClient` parses integer, float, HTTP-date, and
+  `retry-after-ms` rate-limit headers, publishes monotonic per-profile cooldowns into `Limiter::acquire` via
+  `ModelClient::with_limiter` (preserving lead-over-child priority while keeping `budget_clock` paused), separates
+  `HTTP 429` wait accounting from dead-server `retry_window_s`, resets `first_failure` on streaming progress, tracks
+  progress-based SSE stalls, classifies mid-stream bare `{"object":"error",...}` context overflows, supports
+  `delta.content` typed block arrays, and enforces `ChatRequest` field precedence over `extra_body`.
+- **Source-code dedup, target graph folding, advisories & scorecard (`ferret-core`, `ferret-agent`)**: unified
+  `canonical_vuln_class` and sink-last `primary_sink_location` (`±5`-line proximity across `FindingRecord`,
+  `FindingUpdate`, and `TargetStore::find_duplicate_findings`, with `"workspace"` Axis-2 fallback for local source
+  findings); scope-filtered prose URL scraping in `target::claim_hosts` and structured-locator-only
+  `traffic::finding_reach`; `TargetStore::nodes()` + `GraphView` (`#[serde(default)]` `findings`, `dispositions`,
+  `dead_ends`, `passive`, `resolves`); deterministic GHSA Markdown and ASF plain-text advisories
+  (`ferret_core::advisory`, `GET /api/missions/{id}/advisory.md`, `ferret findings --markdown`); and `#[serde(default)]`
+  `Scorecard` telemetry fields (`output_cuts`, `model_retries`, `prompt_tokens_total`, `cached_tokens_total`,
+  `child_incomplete`). Old journals, target graphs, and scorecards remain readable.
+- **Tools, packs & child salvage (`ferret-tools`, `ferret-agent`, `packs/vr`)**: negation- and antonym-vetoed enum and
+  argument hints (`suggest_non_antonym`, fixing `ignore` → `no_ignore`); PGID resident-footprint memory watchdog
+  (`proc` and `JobTable`); Linux `FICLONE` CoW reflinks in `workcopy`; sandbox-safe deepest-existing-ancestor `ENOENT`
+  hints; clean-room sanitizer environments in `binary` and `oracle`; embedded `vr`, `ctf`, `ctf-generalist`, and
+  `redteam` builtin packs; lazy-slot queued `agent_fanout` (up to 64 specs); harness-authored child salvage on
+  `BudgetExhausted`/`Failed`/`Stopped`; culprit-aware `output_cut` hints; and consecutive failing-tool HUD warnings.
+- **Web UI, CLI & `ferret-desk` (`ui/`, `ferret-daemon`, `gui/`)**: structured `LedgerState.security` Finding Cards,
+  code-location diffs, and Surface Coverage matrix across Evidence, Overview, Rail, and Ledger; inert external links in
+  `prose()` + universal `out:<hex>` buttons; full-file `GET /api/sessions/{id}/files/raw` downloads; `#code=<hex>&next=`
+  deep-link sign-in and distinct `403` Origin vs `401` handling; `#[serde(default)]` `DirsView.git` cleanliness and
+  enriched `PackDetailView` role capabilities; `WKDownloadDelegate` overwrite unlink + redirect gate, `/api/*`
+  main-frame navigation guard, POSIX parent-EOF SSH tunnel watchdog, Principle 4 notification authorship prefixes, and
+  `?client=ferret-desk` duplicate-banner suppression.
+
 ### Captured exchanges and HTTPS interception (loom-net)
 
 - `Proxy::grant_with_capture` captures a session's forwarded `http://` requests (head as the destination saw it,

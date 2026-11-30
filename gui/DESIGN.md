@@ -240,7 +240,7 @@ Do not inject scripts into the page or read its contents; the pane only navigate
 
 `@main` `App` with:
 
-- a `MenuBarExtra` whose label names missions, agents,blocking items needing an answer, and host scope
+- a `MenuBarExtra` whose label names missions, agents, blocking items needing an answer, and host scope
   requests (compact notch-safe by default, e.g. `!1 2m 4a ?1`, or verbose
   `2 missions · 4 agents · 1 needs you · 1 asking for hosts`), red when a current
   snapshot has blocking items. Unknown or stale counts are labelled `ferret · ?` / `ferret · state unknown`;

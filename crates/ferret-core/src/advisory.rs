@@ -55,10 +55,10 @@ pub enum AdvisoryFormat {
 impl AdvisoryFormat {
     pub fn parse(raw: &str) -> Result<Self, String> {
         match raw.trim().to_ascii_lowercase().as_str() {
-            "ghsa" | "ghsa_markdown" | "markdown" | "md" => Ok(Self::GhsaMarkdown),
-            "asf" | "asf_plain" | "plain" | "text" | "txt" => Ok(Self::AsfPlain),
+            "" | "ghsa" | "ghsa_markdown" | "markdown" | "md" => Ok(Self::GhsaMarkdown),
+            "asf" | "asf_plain" | "asf-plain" | "plain" | "text" | "txt" => Ok(Self::AsfPlain),
             other => Err(format!(
-                "Unknown advisory format `{other}`; choose `ghsa_markdown` (`ghsa`, `md`) or `asf_plain` (`asf`, `txt`)."
+                "Unknown advisory format `{other}`; choose `ghsa_markdown` (`ghsa`, `md`) or `asf_plain` (`asf-plain`, `asf`, `txt`)."
             )),
         }
     }
@@ -98,6 +98,8 @@ pub struct AdvisoryOptions {
     pub version: Option<String>,
     /// Optional recipient email for [`AdvisoryFormat::AsfPlain`] (defaults to `"security@apache.org"`).
     pub recipient: Option<String>,
+    /// Include [`FindingStatus::Withdrawn`] findings when `finding_id` is `None`. Defaults to `false`.
+    pub include_withdrawn: bool,
     /// Scrub credentials, tokens, JWTs, auth headers, URL userinfo, and `extra_secrets`. Defaults to `true`.
     pub sanitize: bool,
     /// Additional literal secret strings to redact when `sanitize` is `true`.
@@ -115,6 +117,7 @@ impl Default for AdvisoryOptions {
             project: None,
             version: None,
             recipient: None,
+            include_withdrawn: false,
             sanitize: true,
             extra_secrets: Vec::new(),
             max_poc_lines: DEFAULT_MAX_POC_LINES,
@@ -173,7 +176,7 @@ fn render_advisory_inner(
     blobs: Option<&BlobStore>,
     opts: &AdvisoryOptions,
 ) -> Result<String, String> {
-    let findings = select_findings(ledger, opts.finding_id.as_deref())?;
+    let findings = select_findings(ledger, opts.finding_id.as_deref(), opts.include_withdrawn)?;
     let scrub = Scrubber::new(opts.sanitize, &opts.extra_secrets);
     let ev_by_id: HashMap<&str, &Evidence> = ledger.evidence.iter().map(|e| (e.id.as_str(), e)).collect();
 
@@ -220,7 +223,11 @@ fn render_advisory_inner(
     Ok(blocks.join(sep))
 }
 
-fn select_findings<'a>(ledger: &'a LedgerState, finding_id: Option<&str>) -> Result<Vec<&'a Finding>, String> {
+fn select_findings<'a>(
+    ledger: &'a LedgerState,
+    finding_id: Option<&str>,
+    include_withdrawn: bool,
+) -> Result<Vec<&'a Finding>, String> {
     if let Some(wanted) = non_empty(finding_id) {
         if let Some(f) = ledger.security.findings.get(wanted) {
             return Ok(vec![f]);
@@ -235,8 +242,12 @@ fn select_findings<'a>(ledger: &'a LedgerState, finding_id: Option<&str>) -> Res
         ));
     }
 
-    let mut active: Vec<&Finding> =
-        ledger.security.findings.values().filter(|f| f.status == FindingStatus::Active).collect();
+    let mut active: Vec<&Finding> = ledger
+        .security
+        .findings
+        .values()
+        .filter(|f| include_withdrawn || f.status == FindingStatus::Active)
+        .collect();
     active.sort_by(|a, b| {
         a.severity
             .cmp(&b.severity)

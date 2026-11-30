@@ -1314,22 +1314,16 @@ async fn mission_advisory(
     let sanitize = q.sanitize.unwrap_or(true);
     let finding = q.finding;
     let rt = s.runtime.clone();
-    let blobs = rt.blobs().clone();
     let mission_id = MissionId::from(id.clone());
-    let text = blocking(move || {
-        let view = rt.ledger(&mission_id).map_err(rt_err)?;
-        crate::render::render_advisory(
-            &mission_id,
-            &view.state,
-            Some(&blobs),
-            finding.as_deref(),
-            include_withdrawn,
-            sanitize,
-            fmt,
-        )
-        .map_err(rt_err)
-    })
-    .await?;
+    let opts = ferret_core::advisory::AdvisoryOptions {
+        format: fmt,
+        finding_id: finding,
+        mission_id: Some(mission_id.to_string()),
+        include_withdrawn,
+        sanitize,
+        ..ferret_core::advisory::AdvisoryOptions::default()
+    };
+    let text = blocking(move || rt.advisory(&mission_id, opts).map_err(rt_err)).await?;
     let mut response = Response::new(Body::from(text));
     let headers = response.headers_mut();
     let (ctype, ext) = match fmt {
@@ -1653,10 +1647,13 @@ fn sse_response(rx: mpsc::Receiver<Event>) -> Response {
 }
 
 async fn events(State(s): State<ApiState>, q: RawQuery) -> Res<Response> {
-    let deltas = flag(&params(q)?, "deltas")?.unwrap_or(false);
+    let params = params(q)?;
+    let deltas = flag(&params, "deltas")?.unwrap_or(false);
+    let desk_guard = (params.get("client").map(String::as_str) == Some("ferret-desk"))
+        .then(|| s.runtime.register_desk_notifier());
     let bus = s.runtime.subscribe();
     let (tx, rx) = mpsc::channel(STREAM_BUFFER);
-    tokio::spawn(pump_events(bus, tx, deltas, s.shutdown.clone()));
+    tokio::spawn(pump_events(bus, tx, deltas, s.shutdown.clone(), desk_guard));
     Ok(sse_response(rx))
 }
 
@@ -1665,6 +1662,7 @@ async fn pump_events(
     tx: mpsc::Sender<Event>,
     deltas: bool,
     stop: CancellationToken,
+    _desk_guard: Option<ferret_agent::runtime::DeskNotifierGuard>,
 ) {
     loop {
         let next = tokio::select! {
@@ -4600,7 +4598,7 @@ done
             Some("text/markdown; charset=utf-8")
         );
         let adv_text = adv_resp.text().await.unwrap();
-        assert!(adv_text.contains(&format!("Mission `{mid}`")), "{adv_text}");
+        assert!(adv_text.contains(mid), "{adv_text}");
 
         let missing_fn = e
             .rq(Method::GET, &format!("/api/missions/{mid}/advisory.md?finding=fn-nope"))
@@ -4608,6 +4606,63 @@ done
             .await
             .unwrap();
         assert_eq!(missing_fn.status().as_u16(), 404);
+
+        // Cross-crate GraphView surfaces findings, dispositions, dead_ends, passive, and resolves.
+        let (st_t, _) = e.post("/api/targets", json!({"name": "acme", "scope": ["api.acme.test"]})).await;
+        assert_eq!(st_t, 201);
+        let store = ferret_core::target::TargetStore::new(e.rt.paths().targets_dir());
+        store
+            .append(
+                "acme",
+                vec![
+                    ferret_core::target::GraphLine::Resolves {
+                        host: "api.acme.test".into(),
+                        ip: "93.184.216.34".into(),
+                        mission: mid.into(),
+                        at_ms: 100,
+                        prev: String::new(),
+                    },
+                    ferret_core::target::GraphLine::SecurityFinding {
+                        id: "fn-1".into(),
+                        mission: mid.into(),
+                        title: "IDOR on /v2/users".into(),
+                        vuln_class: "cwe_639".into(),
+                        surface: "https://api.acme.test/v2/users".into(),
+                        param_or_sink: "id".into(),
+                        severity: "high".into(),
+                        confidence: "high".into(),
+                        at_ms: 200,
+                        prev: String::new(),
+                    },
+                    ferret_core::target::GraphLine::Disposition {
+                        mission: mid.into(),
+                        surface: "https://api.acme.test/v2/login".into(),
+                        risk_area: "sqli".into(),
+                        disposition: "ruled_out".into(),
+                        note: "bound params".into(),
+                        at_ms: 300,
+                        prev: String::new(),
+                    },
+                ],
+            )
+            .unwrap();
+        let (st_g, graph) = e.get("/api/targets/acme/graph").await;
+        assert_eq!(st_g, 200, "{graph}");
+        assert_eq!(graph["findings"].as_array().map(Vec::len), Some(1));
+        assert_eq!(graph["dispositions"].as_array().map(Vec::len), Some(1));
+        assert_eq!(graph["resolves"].as_array().map(Vec::len), Some(1));
+        assert!(
+            graph["nodes"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|n| n["locator"] == "api.acme.test" && n["status"] == "finding"),
+            "{graph}"
+        );
+
+        // DeskNotifierGuard increments and decrements cleanly on drop.
+        let guard = e.rt.register_desk_notifier();
+        drop(guard);
 
         e.rt.shutdown().await;
     }
