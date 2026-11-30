@@ -78,6 +78,20 @@
 //! ([`rules_check_args`]); a missing chain or jump is installed again before the command runs, and when that
 //! fails the container is removed and the command is refused.
 //!
+//! ## Proxy bridge (`BoxProxyBridge`)
+//! When a [`BoxProxyBridge`] is supplied ([`MissionBox::new_with_bridge`]), HTTP/HTTPS proxy variables and, when
+//! `ca_pem` is present, all seven [`ferret_net::tls::BUNDLE_ENV`] variables (`SSL_CERT_FILE`,
+//! `REQUESTS_CA_BUNDLE`, `CURL_CA_BUNDLE`, `NODE_EXTRA_CA_CERTS`, `GIT_SSL_CAINFO`, `PIP_CERT`,
+//! `AWS_CA_BUNDLE`) pointing at `/tmp/ferret-ca.pem` (`0444`, staged via `/tmp` tmpfs tar) are injected into
+//! `docker exec`. In remote SSH mode (`docker_socket == ""`), a supervised `ssh -N -R` forwards
+//! `<gw>:<bridge_port>` on the Docker host to `127.0.0.1:<proxy_port>` on the daemon host. In local socket mode
+//! (`docker_socket != ""`), a supervised local TCP listener binds `<gw>:<bridge_port>`; when that bind fails
+//! with `AddrNotAvailable` (`EADDRNOTAVAIL`, as on macOS OrbStack, Docker Desktop, or Colima where `172.x.x.1`
+//! lives inside the Linux VM), the daemon binds `127.0.0.1:<bridge_port>`, passes
+//! `--add-host=host.docker.internal:host-gateway` to `docker run`, sets the container proxy URL to
+//! `http://[user:pass@]host.docker.internal:<bridge_port>`, and installs the VM host-gateway `INPUT` and
+//! `FERRET-<short>` TCP `<bridge_port>` rules (`RULES_APPLY_BRIDGE_HOSTGW`).
+//!
 //! ## Life of a box (`MissionBox`, I5)
 //! One per mission, created by the runtime with a source of the mission's grants and effective policy.
 //! Everything that creates, changes or removes a mission's box (`ready`, `reset`, `resync`, `teardown`,
@@ -173,6 +187,10 @@ pub const ALL_CHAIN6: &str = "FERRET-ALL6";
 pub const SHM_TMPFS: &str = "/dev/shm:rw,noexec,nosuid,nodev,size=64m";
 /// Path inside the container where the MITM CA certificate is staged read-only (`0444`).
 pub const CA_CONTAINER_PATH: &str = "/tmp/ferret-ca.pem";
+/// Host alias mapped to Docker's `host-gateway` when the bridge gateway IP lives inside a local Linux VM.
+pub const HOST_DOCKER_INTERNAL: &str = "host.docker.internal";
+/// `--add-host` flag mapping [`HOST_DOCKER_INTERNAL`] to Docker's `host-gateway`.
+pub const HOST_GATEWAY_ADD_HOST: &str = "--add-host=host.docker.internal:host-gateway";
 /// The directory (under `<ferret home>/keys`) that is `HOME` and `DOCKER_CONFIG` of the docker client: empty.
 const DOCKER_DIR: &str = "box-docker";
 /// The directory (under `<ferret home>/keys`) the launcher processes start in.
@@ -208,7 +226,23 @@ impl std::fmt::Debug for BoxProxyBridge {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum BridgeEndpoint {
+    Gateway(Ipv4Addr),
+    HostGateway,
+}
+
 impl BoxProxyBridge {
+    fn validate_ports_and_auth(&self) -> Result<(), String> {
+        if self.proxy_port == 0 {
+            return Err("BoxProxyBridge.proxy_port must be non-zero.".into());
+        }
+        if self.bridge_port == 0 {
+            return Err("BoxProxyBridge.bridge_port must be non-zero.".into());
+        }
+        self.validate_auth()
+    }
+
     fn validate_auth(&self) -> Result<(), String> {
         if let Some((user, pass)) = &self.proxy_auth {
             let bad = |s: &str| {
@@ -225,17 +259,17 @@ impl BoxProxyBridge {
         Ok(())
     }
 
+    /// True when this bridge routes container traffic through `host.docker.internal` (`host-gateway`),
+    /// used when a local VM-backed Docker engine's bridge IP is not bindable on the daemon host.
+    pub fn uses_host_gateway(&self) -> bool {
+        self.bridge_gateway_ip.trim().eq_ignore_ascii_case(HOST_DOCKER_INTERNAL)
+    }
+
     /// Validate bridge configuration before network creation. Returns `Ok(None)` when `bridge_gateway_ip`
     /// is empty (requesting dynamic IPv4 gateway discovery via `docker network inspect`), or `Ok(Some(ip))`
     /// when an explicit IPv4 gateway was provided.
     pub fn validate_config(&self) -> Result<Option<Ipv4Addr>, String> {
-        if self.proxy_port == 0 {
-            return Err("BoxProxyBridge.proxy_port must be non-zero.".into());
-        }
-        if self.bridge_port == 0 {
-            return Err("BoxProxyBridge.bridge_port must be non-zero.".into());
-        }
-        self.validate_auth()?;
+        self.validate_ports_and_auth()?;
         let gw = self.bridge_gateway_ip.trim();
         if gw.is_empty() {
             return Ok(None);
@@ -256,9 +290,17 @@ impl BoxProxyBridge {
             .ok_or_else(|| "BoxProxyBridge.bridge_gateway_ip is empty; resolve the Docker network gateway first.".into())
     }
 
+    fn validate_endpoint(&self) -> Result<BridgeEndpoint, String> {
+        if self.uses_host_gateway() {
+            self.validate_ports_and_auth()?;
+            return Ok(BridgeEndpoint::HostGateway);
+        }
+        Ok(BridgeEndpoint::Gateway(self.validate()?))
+    }
+
     /// HTTP proxy URL reachable from inside the container (`http://[user:pass@]<bridge_gateway_ip>:<bridge_port>`).
     pub fn proxy_url(&self) -> String {
-        let host = self.bridge_gateway_ip.trim();
+        let host = if self.uses_host_gateway() { HOST_DOCKER_INTERNAL } else { self.bridge_gateway_ip.trim() };
         match &self.proxy_auth {
             Some((user, pass)) => format!("http://{user}:{pass}@{host}:{}", self.bridge_port),
             None => format!("http://{host}:{}", self.bridge_port),
@@ -266,7 +308,7 @@ impl BoxProxyBridge {
     }
 
     /// Container exec environment variables for routing HTTP/HTTPS traffic through the bridged proxy
-    /// (and trusting `/tmp/ferret-ca.pem` when `ca_pem` is present).
+    /// (and trusting `/tmp/ferret-ca.pem` across all [`ferret_net::tls::BUNDLE_ENV`] clients when `ca_pem` is present).
     pub fn exec_env(&self) -> Vec<(String, String)> {
         let proxy = self.proxy_url();
         let mut env = vec![
@@ -280,7 +322,7 @@ impl BoxProxyBridge {
             ("no_proxy".into(), "localhost,127.0.0.1".into()),
         ];
         if self.ca_pem.is_some() {
-            for key in ["SSL_CERT_FILE", "REQUESTS_CA_BUNDLE", "NODE_EXTRA_CA_CERTS", "CURL_CA_BUNDLE"] {
+            for key in ferret_net::tls::BUNDLE_ENV {
                 env.push((key.into(), CA_CONTAINER_PATH.into()));
             }
         }
@@ -527,6 +569,21 @@ pub fn run_args_with_seccomp(
     hosts: &Hosts,
     seccomp_profile: Option<&Path>,
 ) -> Vec<String> {
+    run_args_with_bridge(cfg, n, home, hosts, seccomp_profile, None)
+}
+
+/// [`run_args_with_seccomp`] with optional [`BoxProxyBridge`] VM host-gateway wiring: when `bridge` uses
+/// [`HOST_DOCKER_INTERNAL`], appends `--add-host=host.docker.internal:host-gateway` and prevents any granted
+/// name from shadowing `host.docker.internal`. Byte-for-byte identical to [`run_args_with_seccomp`] otherwise.
+pub fn run_args_with_bridge(
+    cfg: &BoxCfg,
+    n: &Names,
+    home: &str,
+    hosts: &Hosts,
+    seccomp_profile: Option<&Path>,
+    bridge: Option<&BoxProxyBridge>,
+) -> Vec<String> {
+    let host_gateway = bridge.is_some_and(BoxProxyBridge::uses_host_gateway);
     // `--init`: an init as PID 1 reaps the processes a stopped command leaves behind; without it they stay
     // zombies under `sleep` and count against `--pids-limit`.
     let mut a = strings(["run", "--detach", "--init", "--name"]);
@@ -536,10 +593,16 @@ pub fn run_args_with_seccomp(
     a.push(n.network.clone());
     a.extend(strings(["--dns", DNS_SINKHOLE]));
     for (name, ips) in hosts.iter().filter(|(name, _)| valid_name(name)) {
+        if host_gateway && name.eq_ignore_ascii_case(HOST_DOCKER_INTERNAL) {
+            continue;
+        }
         for ip in ips {
             a.push("--add-host".into());
             a.push(format!("{name}:{ip}"));
         }
+    }
+    if host_gateway {
+        a.push(HOST_GATEWAY_ADD_HOST.into());
     }
     a.extend(strings(["--cap-drop", "ALL"]));
     for cap in cfg.caps() {
@@ -822,14 +885,75 @@ while iptables -w 5 -D FERRET-ALL -i \"$2\" -j \"$1\" 2>/dev/null; do :; done; \
 iptables -w 5 -F \"$1\" 2>/dev/null; iptables -w 5 -X \"$1\" 2>/dev/null; \
 for c in INPUT FORWARD; do while ip6tables -w 5 -D \"$c\" -i \"$2\" -j DROP 2>/dev/null; do :; done; done; exit 0";
 
-fn helper_args_extra(cfg: &BoxCfg, interactive: bool, script: &str, n: &Names, extra: &[String]) -> Vec<String> {
+/// VM `host-gateway` variant of [`RULES_APPLY_BRIDGE`] (when `<bridge_gateway_ip>` lives inside a local Linux VM
+/// such as macOS OrbStack, Docker Desktop, or Colima): allows TCP `<bridge_port>` (`$4`) from `$2` (`fb-<short>`)
+/// in `INPUT 1` ahead of `INPUT -i fb-+ -j DROP`, and when `host.docker.internal` (`$3`) resolves to a concrete
+/// IPv4 address in `/etc/hosts` (written by `--add-host=host.docker.internal:host-gateway`), also inserts a
+/// single `-d <host_gw>/32 -p tcp -m tcp --dport <bridge_port> -j ACCEPT` rule in `$1` (`FERRET-<short>`) for
+/// engines whose `host-gateway` traverses `FORWARD`/`DOCKER-USER`.
+const RULES_APPLY_BRIDGE_HOSTGW: &str = ": ferret-rules-apply; \
+chain=$1; iface=$2; want_host=$3; port=$4; \
+iptables -w 5 -N FERRET-ALL 2>/dev/null; \
+iptables -w 5 -C FERRET-ALL -j DROP 2>/dev/null || iptables -w 5 -A FERRET-ALL -j DROP || exit 1; \
+iptables -w 5 -C DOCKER-USER -i 'fb-+' -j FERRET-ALL 2>/dev/null || iptables -w 5 -I DOCKER-USER 1 -i 'fb-+' -j FERRET-ALL || exit 1; \
+while iptables -w 5 -D INPUT -i 'fb-+' -j FERRET-ALL 2>/dev/null; do :; done; \
+iptables -w 5 -C INPUT -i 'fb-+' -j DROP 2>/dev/null || iptables -w 5 -I INPUT 1 -i 'fb-+' -j DROP || exit 1; \
+iptables -w 5 -S INPUT 2>/dev/null | while IFS= read -r r; do \
+case \"$r\" in \"-A INPUT \"*) b=${r#-A INPUT }; \
+case \" $b \" in *\" -i $iface \"*\" -j ACCEPT \"*) set -f; set -- $b; set +f; iptables -w 5 -D INPUT \"$@\" 2>/dev/null || : ;; esac ;; \
+esac; done; \
+iptables -w 5 -I INPUT 1 -i \"$iface\" -p tcp --dport \"$port\" -j ACCEPT || exit 1; \
+iptables-restore -w 5 --noflush || exit 1; \
+hgw=\"\"; hf=\"${FERRET_HOSTS_FILE:-/etc/hosts}\"; \
+if [ -r \"$hf\" ]; then while IFS= read -r hl || [ -n \"$hl\" ]; do \
+hl=\"${hl%%#*}\"; set -f; set -- $hl; set +f; hip=\"${1:-}\"; [ -n \"$hip\" ] || continue; shift; \
+case \"$hip\" in 0.0.0.0|127.*|*:*|*[!0-9.]*) continue ;; esac; \
+for hn in \"$@\"; do [ \"$hn\" = \"$want_host\" ] && hgw=\"$hip\"; done; \
+done < \"$hf\"; fi; \
+if [ -n \"$hgw\" ]; then iptables -w 5 -C \"$chain\" -d \"$hgw/32\" -p tcp -m tcp --dport \"$port\" -j ACCEPT 2>/dev/null || iptables -w 5 -I \"$chain\" 1 -d \"$hgw/32\" -p tcp -m tcp --dport \"$port\" -j ACCEPT || exit 1; fi; \
+iptables -w 5 -C FERRET-ALL -i \"$iface\" -j \"$chain\" 2>/dev/null || iptables -w 5 -I FERRET-ALL 1 -i \"$iface\" -j \"$chain\" || exit 1; \
+ip6tables -w 5 -N FERRET-ALL6 2>/dev/null; \
+ip6tables -w 5 -C FERRET-ALL6 -j DROP 2>/dev/null || ip6tables -w 5 -A FERRET-ALL6 -j DROP || exit 1; \
+for c in INPUT FORWARD; do ip6tables -w 5 -C \"$c\" -i 'fb-+' -j FERRET-ALL6 2>/dev/null || ip6tables -w 5 -I \"$c\" 1 -i 'fb-+' -j FERRET-ALL6 || exit 1; done; \
+for c in INPUT FORWARD; do ip6tables -w 5 -C \"$c\" -i \"$iface\" -j DROP 2>/dev/null || ip6tables -w 5 -I \"$c\" 1 -i \"$iface\" -j DROP || exit 1; done";
+
+/// VM `host-gateway` variant of [`RULES_CHECK_BRIDGE`].
+const RULES_CHECK_BRIDGE_HOSTGW: &str = ": ferret-rules-check; \
+chain=$1; iface=$2; want_host=$3; port=$4; \
+hgw=\"\"; hf=\"${FERRET_HOSTS_FILE:-/etc/hosts}\"; \
+if [ -r \"$hf\" ]; then while IFS= read -r hl || [ -n \"$hl\" ]; do \
+hl=\"${hl%%#*}\"; set -f; set -- $hl; set +f; hip=\"${1:-}\"; [ -n \"$hip\" ] || continue; shift; \
+case \"$hip\" in 0.0.0.0|127.*|*:*|*[!0-9.]*) continue ;; esac; \
+for hn in \"$@\"; do [ \"$hn\" = \"$want_host\" ] && hgw=\"$hip\"; done; \
+done < \"$hf\"; fi; \
+iptables -w 5 -C FERRET-ALL -j DROP && \
+iptables -w 5 -C DOCKER-USER -i 'fb-+' -j FERRET-ALL && \
+iptables -w 5 -C INPUT -i 'fb-+' -j DROP && \
+iptables -w 5 -C INPUT -i \"$iface\" -p tcp --dport \"$port\" -j ACCEPT && \
+! iptables -w 5 -C INPUT -i 'fb-+' -j FERRET-ALL 2>/dev/null && \
+iptables -w 5 -C FERRET-ALL -i \"$iface\" -j \"$chain\" && iptables -w 5 -C \"$chain\" -j DROP && \
+( [ -z \"$hgw\" ] || iptables -w 5 -C \"$chain\" -d \"$hgw/32\" -p tcp -m tcp --dport \"$port\" -j ACCEPT ) && \
+ip6tables -w 5 -C FERRET-ALL6 -j DROP && \
+ip6tables -w 5 -C INPUT -i 'fb-+' -j FERRET-ALL6 && ip6tables -w 5 -C FORWARD -i 'fb-+' -j FERRET-ALL6 && \
+ip6tables -w 5 -C INPUT -i \"$iface\" -j DROP && ip6tables -w 5 -C FORWARD -i \"$iface\" -j DROP";
+
+fn helper_args_full(
+    cfg: &BoxCfg,
+    interactive: bool,
+    host_gateway: bool,
+    script: &str,
+    n: &Names,
+    extra: &[String],
+) -> Vec<String> {
     let mut a = strings(["run", "--rm"]);
     if interactive {
         a.push("--interactive".into());
     }
+    a.extend(strings(["--network", "host"]));
+    if host_gateway {
+        a.push(HOST_GATEWAY_ADD_HOST.into());
+    }
     a.extend(strings([
-        "--network",
-        "host",
         "--cap-drop",
         "ALL",
         "--cap-add",
@@ -850,6 +974,10 @@ fn helper_args_extra(cfg: &BoxCfg, interactive: bool, script: &str, n: &Names, e
     a
 }
 
+fn helper_args_extra(cfg: &BoxCfg, interactive: bool, script: &str, n: &Names, extra: &[String]) -> Vec<String> {
+    helper_args_full(cfg, interactive, false, script, n, extra)
+}
+
 fn helper_args(cfg: &BoxCfg, interactive: bool, script: &str, n: &Names) -> Vec<String> {
     helper_args_extra(cfg, interactive, script, n, &[])
 }
@@ -867,10 +995,19 @@ pub fn rules_args_with_bridge(
 ) -> Result<Vec<String>, String> {
     match bridge {
         None => Ok(rules_args(cfg, n)),
-        Some(b) => {
-            let gw = b.validate()?;
-            Ok(helper_args_extra(cfg, true, RULES_APPLY_BRIDGE, n, &[gw.to_string(), b.bridge_port.to_string()]))
-        }
+        Some(b) => match b.validate_endpoint()? {
+            BridgeEndpoint::Gateway(gw) => {
+                Ok(helper_args_extra(cfg, true, RULES_APPLY_BRIDGE, n, &[gw.to_string(), b.bridge_port.to_string()]))
+            }
+            BridgeEndpoint::HostGateway => Ok(helper_args_full(
+                cfg,
+                true,
+                true,
+                RULES_APPLY_BRIDGE_HOSTGW,
+                n,
+                &[HOST_DOCKER_INTERNAL.to_string(), b.bridge_port.to_string()],
+            )),
+        },
     }
 }
 
@@ -887,10 +1024,12 @@ pub fn rules_remove_args_with_bridge(
 ) -> Result<Vec<String>, String> {
     match bridge {
         None => Ok(rules_remove_args(cfg, n)),
-        Some(b) => {
-            let gw = b.validate()?;
-            Ok(helper_args_extra(cfg, false, RULES_REMOVE_BRIDGE, n, &[gw.to_string(), b.bridge_port.to_string()]))
-        }
+        Some(b) => match b.validate_endpoint()? {
+            BridgeEndpoint::Gateway(gw) => {
+                Ok(helper_args_extra(cfg, false, RULES_REMOVE_BRIDGE, n, &[gw.to_string(), b.bridge_port.to_string()]))
+            }
+            BridgeEndpoint::HostGateway => Ok(rules_remove_args(cfg, n)),
+        },
     }
 }
 
@@ -907,10 +1046,19 @@ pub fn rules_check_args_with_bridge(
 ) -> Result<Vec<String>, String> {
     match bridge {
         None => Ok(rules_check_args(cfg, n)),
-        Some(b) => {
-            let gw = b.validate()?;
-            Ok(helper_args_extra(cfg, false, RULES_CHECK_BRIDGE, n, &[gw.to_string(), b.bridge_port.to_string()]))
-        }
+        Some(b) => match b.validate_endpoint()? {
+            BridgeEndpoint::Gateway(gw) => {
+                Ok(helper_args_extra(cfg, false, RULES_CHECK_BRIDGE, n, &[gw.to_string(), b.bridge_port.to_string()]))
+            }
+            BridgeEndpoint::HostGateway => Ok(helper_args_full(
+                cfg,
+                false,
+                true,
+                RULES_CHECK_BRIDGE_HOSTGW,
+                n,
+                &[HOST_DOCKER_INTERNAL.to_string(), b.bridge_port.to_string()],
+            )),
+        },
     }
 }
 
@@ -1608,8 +1756,15 @@ pub struct PushReport {
 /// Maximum concurrent TCP proxy connections bridged from one local `[box]` container.
 const MAX_LOCAL_BRIDGE_CONNS: usize = 128;
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ForwardTarget {
+    Remote { gw: Ipv4Addr, bridge_port: u16, proxy_port: u16 },
+    LocalGateway { gw: Ipv4Addr, bridge_port: u16, proxy_port: u16 },
+    LocalHostGateway { bridge_port: u16, proxy_port: u16 },
+}
+
 struct ProxyForwardHandle {
-    target: (Ipv4Addr, u16, u16),
+    target: ForwardTarget,
     forward: Forward,
 }
 
@@ -1741,29 +1896,69 @@ impl MissionBox {
         self.host.run_ok(what, &args, None).await
     }
 
+    fn spawn_local_forwarder(&self, listener: tokio::net::TcpListener, proxy_port: u16) -> Forward {
+        let upstream = std::net::SocketAddr::from(([127, 0, 0, 1], proxy_port));
+        let stop = Arc::new(tokio::sync::Notify::new());
+        let stop2 = stop.clone();
+        let mission = self.names.mission.clone();
+        let task = tokio::spawn(async move {
+            let sem = Arc::new(tokio::sync::Semaphore::new(MAX_LOCAL_BRIDGE_CONNS));
+            loop {
+                let accepted = tokio::select! {
+                    biased;
+                    () = stop2.notified() => break,
+                    res = listener.accept() => res,
+                };
+                let Ok((mut inbound, _peer)) = accepted else {
+                    continue;
+                };
+                let Ok(permit) = sem.clone().try_acquire_owned() else {
+                    drop(inbound);
+                    continue;
+                };
+                let conn_stop = stop2.clone();
+                let mission_c = mission.clone();
+                tokio::spawn(async move {
+                    let _permit = permit;
+                    let Ok(mut out) = tokio::net::TcpStream::connect(upstream).await else {
+                        tracing::debug!(mission = %mission_c, "box proxy bridge: failed to connect to local proxy {upstream}");
+                        return;
+                    };
+                    let _ = tokio::select! {
+                        biased;
+                        () = conn_stop.notified() => Ok((0, 0)),
+                        res = tokio::io::copy_bidirectional(&mut inbound, &mut out) => res,
+                    };
+                });
+            }
+        });
+        Forward { task, stop }
+    }
+
+    fn forward_is_alive(&self, want: ForwardTarget) -> bool {
+        let guard = self.proxy_forward.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.as_ref().is_some_and(|existing| existing.target == want && !existing.forward.task.is_finished())
+    }
+
     /// Start (or restart if target changed) the proxy bridge forwarder:
     /// - Remote SSH mode (`docker_socket == ""`): supervised `ssh -N -R <gw>:<bridge_port>:127.0.0.1:<proxy_port>`.
     /// - Local Docker socket mode (`docker_socket != ""`): supervised local Tokio TCP listener on
-    ///   `<gw>:<bridge_port>` forwarding bidirectionally to `127.0.0.1:<proxy_port>`.
-    async fn ensure_proxy_forward(&self, bridge: Option<&BoxProxyBridge>) -> Result<(), String> {
-        let Some(bridge) = bridge else {
-            return Ok(());
+    ///   `<gw>:<bridge_port>` forwarding bidirectionally to `127.0.0.1:<proxy_port>`, falling back cleanly on
+    ///   `AddrNotAvailable` (`EADDRNOTAVAIL`, e.g. macOS OrbStack / Docker Desktop / Colima) to binding
+    ///   `127.0.0.1:<bridge_port>` and routing the container via `host.docker.internal:<bridge_port>`.
+    async fn ensure_proxy_forward(&self, bridge: Option<BoxProxyBridge>) -> Result<Option<BoxProxyBridge>, String> {
+        let Some(mut bridge) = bridge else {
+            return Ok(None);
         };
-        let gw = bridge.validate()?;
-        let want_target = (gw, bridge.bridge_port, bridge.proxy_port);
-        {
-            let guard = self.proxy_forward.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-            if let Some(existing) = guard.as_ref() {
-                if existing.target == want_target && !existing.forward.task.is_finished() {
-                    return Ok(());
-                }
+        if self.host.cfg.docker_socket.is_empty() {
+            let gw = bridge.validate()?;
+            let want = ForwardTarget::Remote { gw, bridge_port: bridge.bridge_port, proxy_port: bridge.proxy_port };
+            if self.forward_is_alive(want) {
+                *self.resolved_bridge.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(bridge.clone());
+                return Ok(Some(bridge));
             }
-        }
-        // Stop any stale forwarder targeting an old gateway/port.
-        self.stop_proxy_forward().await;
-
-        let forward = if self.host.cfg.docker_socket.is_empty() {
-            let args = reverse_proxy_forward_args(&self.host.cfg, bridge)?;
+            self.stop_proxy_forward().await;
+            let args = reverse_proxy_forward_args(&self.host.cfg, &bridge)?;
             let stop = Arc::new(tokio::sync::Notify::new());
             let (program, run_dir, stop2, mission) = (
                 self.host.ssh_program.clone(),
@@ -1809,55 +2004,90 @@ impl MissionBox {
                     backoff = (backoff * 2).min(Duration::from_secs(30));
                 }
             });
-            Forward { task, stop }
-        } else {
-            let bind_addr = std::net::SocketAddr::from((gw, bridge.bridge_port));
-            let listener = tokio::net::TcpListener::bind(bind_addr).await.map_err(|e| {
-                format!(
-                    "Binding the local box proxy bridge listener on {bind_addr} failed: {e}. Check box.proxy_bridge_port and bridge gateway reachability."
-                )
-            })?;
-            let upstream = std::net::SocketAddr::from(([127, 0, 0, 1], bridge.proxy_port));
-            let stop = Arc::new(tokio::sync::Notify::new());
-            let stop2 = stop.clone();
-            let mission = self.names.mission.clone();
-            let task = tokio::spawn(async move {
-                let sem = Arc::new(tokio::sync::Semaphore::new(MAX_LOCAL_BRIDGE_CONNS));
-                loop {
-                    let accepted = tokio::select! {
-                        biased;
-                        () = stop2.notified() => break,
-                        res = listener.accept() => res,
-                    };
-                    let Ok((mut inbound, _peer)) = accepted else {
-                        continue;
-                    };
-                    let Ok(permit) = sem.clone().try_acquire_owned() else {
-                        drop(inbound);
-                        continue;
-                    };
-                    let conn_stop = stop2.clone();
-                    let mission_c = mission.clone();
-                    tokio::spawn(async move {
-                        let _permit = permit;
-                        let Ok(mut out) = tokio::net::TcpStream::connect(upstream).await else {
-                            tracing::debug!(mission = %mission_c, "box proxy bridge: failed to connect to local proxy {upstream}");
-                            return;
-                        };
-                        let _ = tokio::select! {
-                            biased;
-                            () = conn_stop.notified() => Ok((0, 0)),
-                            res = tokio::io::copy_bidirectional(&mut inbound, &mut out) => res,
-                        };
-                    });
+            let forward = Forward { task, stop };
+            *self.proxy_forward.lock().unwrap_or_else(std::sync::PoisonError::into_inner) =
+                Some(ProxyForwardHandle { target: want, forward });
+            *self.resolved_bridge.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(bridge.clone());
+            return Ok(Some(bridge));
+        }
+
+        let (want, listener) = match bridge.validate_endpoint()? {
+            BridgeEndpoint::HostGateway => {
+                let want = ForwardTarget::LocalHostGateway {
+                    bridge_port: bridge.bridge_port,
+                    proxy_port: bridge.proxy_port,
+                };
+                if self.forward_is_alive(want) {
+                    *self.resolved_bridge.lock().unwrap_or_else(std::sync::PoisonError::into_inner) =
+                        Some(bridge.clone());
+                    return Ok(Some(bridge));
                 }
-            });
-            Forward { task, stop }
+                self.stop_proxy_forward().await;
+                let fallback_addr = std::net::SocketAddr::from(([127, 0, 0, 1], bridge.bridge_port));
+                let listener = tokio::net::TcpListener::bind(fallback_addr).await.map_err(|e| {
+                    format!(
+                        "Binding the local box proxy bridge fallback listener on {fallback_addr} failed: {e}. Check box.proxy_bridge_port."
+                    )
+                })?;
+                (want, listener)
+            }
+            BridgeEndpoint::Gateway(gw) => {
+                let direct_want = ForwardTarget::LocalGateway {
+                    gw,
+                    bridge_port: bridge.bridge_port,
+                    proxy_port: bridge.proxy_port,
+                };
+                if self.forward_is_alive(direct_want) {
+                    *self.resolved_bridge.lock().unwrap_or_else(std::sync::PoisonError::into_inner) =
+                        Some(bridge.clone());
+                    return Ok(Some(bridge));
+                }
+                let bind_addr = std::net::SocketAddr::from((gw, bridge.bridge_port));
+                match tokio::net::TcpListener::bind(bind_addr).await {
+                    Ok(listener) => {
+                        self.stop_proxy_forward().await;
+                        (direct_want, listener)
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::AddrNotAvailable => {
+                        bridge.bridge_gateway_ip = HOST_DOCKER_INTERNAL.to_string();
+                        let fallback_want = ForwardTarget::LocalHostGateway {
+                            bridge_port: bridge.bridge_port,
+                            proxy_port: bridge.proxy_port,
+                        };
+                        if self.forward_is_alive(fallback_want) {
+                            *self.resolved_bridge.lock().unwrap_or_else(std::sync::PoisonError::into_inner) =
+                                Some(bridge.clone());
+                            return Ok(Some(bridge));
+                        }
+                        self.stop_proxy_forward().await;
+                        let fallback_addr = std::net::SocketAddr::from(([127, 0, 0, 1], bridge.bridge_port));
+                        let listener = tokio::net::TcpListener::bind(fallback_addr).await.map_err(|e2| {
+                            format!(
+                                "Binding the local box proxy bridge fallback listener on {fallback_addr} (after {bind_addr} was unavailable on this host: {e}) failed: {e2}. Check box.proxy_bridge_port."
+                            )
+                        })?;
+                        tracing::info!(
+                            mission = %self.names.mission,
+                            gateway = %gw,
+                            bridge_port = bridge.bridge_port,
+                            "box: bridge gateway lives inside local Docker VM; forwarding via 127.0.0.1 and host.docker.internal"
+                        );
+                        (fallback_want, listener)
+                    }
+                    Err(e) => {
+                        return Err(format!(
+                            "Binding the local box proxy bridge listener on {bind_addr} failed: {e}. Check box.proxy_bridge_port and bridge gateway reachability."
+                        ));
+                    }
+                }
+            }
         };
 
-        let mut guard = self.proxy_forward.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        *guard = Some(ProxyForwardHandle { target: want_target, forward });
-        Ok(())
+        let forward = self.spawn_local_forwarder(listener, bridge.proxy_port);
+        *self.proxy_forward.lock().unwrap_or_else(std::sync::PoisonError::into_inner) =
+            Some(ProxyForwardHandle { target: want, forward });
+        *self.resolved_bridge.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(bridge.clone());
+        Ok(Some(bridge))
     }
 
     async fn stop_proxy_forward(&self) {
@@ -2050,7 +2280,7 @@ impl MissionBox {
                     Some(b) => Some(b),
                     None => self.resolve_bridge_locked().await?,
                 };
-                self.ensure_proxy_forward(resolved.as_ref()).await?;
+                self.ensure_proxy_forward(resolved).await?;
                 self.verify_rules(st).await?;
                 self.stage_ca_if_needed(st).await?;
                 return Ok(());
@@ -2062,19 +2292,29 @@ impl MissionBox {
         if inspected.ok() {
             match inspect_container(&inspected.stdout, &self.names, &self.home, &self.host.cfg)? {
                 ContainerFound::Ours { paused } => {
-                    // A box from before a restart of the daemon: bring its rules to the grants of now
-                    // and resume it if it had been paused for missing rules.
-                    st.forget();
-                    st.up = true;
-                    st.paused = paused;
-                    // What it was created with is not known: its names count as pending until `box_reset`.
-                    st.wanted_hosts = plan.hosts.clone();
                     let resolved = self.resolve_bridge_locked().await?;
-                    self.ensure_proxy_forward(resolved.as_ref()).await?;
-                    self.install_rules(&plan).await?;
-                    self.rules_ok(st).await?;
-                    self.stage_ca_if_needed(st).await?;
-                    return Ok(());
+                    let resolved = self.ensure_proxy_forward(resolved).await?;
+                    if resolved.as_ref().is_some_and(BoxProxyBridge::uses_host_gateway)
+                        && !container_has_host_gateway(&inspected.stdout)
+                    {
+                        tracing::warn!(
+                            mission = %self.names.mission,
+                            "box: replacing container {} lacking host.docker.internal:host-gateway",
+                            self.names.container
+                        );
+                    } else {
+                        // A box from before a restart of the daemon: bring its rules to the grants of now
+                        // and resume it if it had been paused for missing rules.
+                        st.forget();
+                        st.up = true;
+                        st.paused = paused;
+                        // What it was created with is not known: its names count as pending until `box_reset`.
+                        st.wanted_hosts = plan.hosts.clone();
+                        self.install_rules(&plan).await?;
+                        self.rules_ok(st).await?;
+                        self.stage_ca_if_needed(st).await?;
+                        return Ok(());
+                    }
                 }
                 ContainerFound::Stale(why) => {
                     tracing::warn!(
@@ -2100,12 +2340,19 @@ impl MissionBox {
         self.make_network().await?;
         // 2. Discover/validate the concrete bridge gateway IP, then start the proxy forwarder.
         let resolved = self.resolve_bridge_locked().await?;
-        self.ensure_proxy_forward(resolved.as_ref()).await?;
+        let resolved = self.ensure_proxy_forward(resolved).await?;
         // 3. The container starts only once the rules that confine it are in place.
         self.install_rules(&plan).await?;
         self.run_ok(
             "Starting the box",
-            run_args_with_seccomp(&self.host.cfg, &self.names, &self.home, &plan.hosts, Some(self.host.seccomp_profile())),
+            run_args_with_bridge(
+                &self.host.cfg,
+                &self.names,
+                &self.home,
+                &plan.hosts,
+                Some(self.host.seccomp_profile()),
+                resolved.as_ref(),
+            ),
         )
         .await?;
         st.forget();
@@ -2354,6 +2601,15 @@ fn foreign_container_err(container: &str, why: &str) -> String {
     format!(
         "A container named {container} already exists on the Docker host and is not this box's ({why}), so it was left alone and no box was made. Remove or rename that container on the Docker host."
     )
+}
+
+/// True when `docker inspect` JSON shows `host.docker.internal:host-gateway` in `/HostConfig/ExtraHosts`.
+fn container_has_host_gateway(json: &[u8]) -> bool {
+    let Ok(v) = serde_json::from_slice::<serde_json::Value>(json) else { return false };
+    let Some(arr) = v.pointer("/HostConfig/ExtraHosts").and_then(serde_json::Value::as_array) else { return false };
+    arr.iter()
+        .filter_map(serde_json::Value::as_str)
+        .any(|h| h.trim().eq_ignore_ascii_case("host.docker.internal:host-gateway"))
 }
 
 /// Judge the JSON of `docker inspect --type container --format '{{json .}}'`.
@@ -2633,13 +2889,14 @@ case "$sub" in
         exit 0;;
     esac
     jesc() { printf '%s' "$1" | sed 's/\\/\\\\/g; s/"/\\"/g'; }
-    name=""; net=""; h=""; m=""; img=""; caps=""; drops=""; secopts=""; user=""; ipc=""; ro="false"; prev=""; after_ep=0
+    name=""; net=""; h=""; m=""; img=""; caps=""; drops=""; secopts=""; extrahosts=""; user=""; ipc=""; ro="false"; prev=""; after_ep=0
     for a in "$@"; do
       if [ "$after_ep" = "1" ]; then
         img="$a"; after_ep=2
       else
         case "$a" in
           --read-only) ro="true";;
+          --add-host=*) eh="${a#--add-host=}"; if [ -z "$extrahosts" ]; then extrahosts="\"$(jesc "$eh")\""; else extrahosts="$extrahosts,\"$(jesc "$eh")\""; fi;;
         esac
         case "$prev" in
           --name) name="$a";;
@@ -2647,6 +2904,7 @@ case "$sub" in
           --user) user="$a";;
           --ipc) ipc="$a";;
           --label) case "$a" in ferret.home=*) h="${a#ferret.home=}";; ferret.mission=*) m="${a#ferret.mission=}";; esac;;
+          --add-host) if [ -z "$extrahosts" ]; then extrahosts="\"$(jesc "$a")\""; else extrahosts="$extrahosts,\"$(jesc "$a")\""; fi;;
           --cap-add) if [ -z "$caps" ]; then caps="\"$(jesc "$a")\""; else caps="$caps,\"$(jesc "$a")\""; fi;;
           --cap-drop) if [ -z "$drops" ]; then drops="\"$(jesc "$a")\""; else drops="$drops,\"$(jesc "$a")\""; fi;;
           --security-opt) if [ -z "$secopts" ]; then secopts="\"$(jesc "$a")\""; else secopts="$secopts,\"$(jesc "$a")\""; fi;;
@@ -2658,7 +2916,7 @@ case "$sub" in
     # A container that starts while the chain of its bridge is not there is a hole: note it.
     if [ -f "$D/netif-$net" ]; then short=$(sed 's/^fb-//' "$D/netif-$net"); [ -f "$D/chain-FERRET-$short" ] || echo "$name" >> "$D/violations"; fi
     touch "$D/ctr-$name"
-    printf '{"State":{"Running":true,"Paused":false},"Config":{"Image":"%s","User":"%s","Labels":{"ferret.home":"%s","ferret.mission":"%s"}},"HostConfig":{"Privileged":false,"ReadonlyRootfs":%s,"CapDrop":[%s],"CapAdd":[%s],"SecurityOpt":[%s],"PidMode":"","IpcMode":"%s","Binds":[]},"NetworkSettings":{"Networks":{"%s":{}}}}\n' "$(jesc "$img")" "$(jesc "$user")" "$(jesc "$h")" "$(jesc "$m")" "$ro" "$drops" "$caps" "$secopts" "$(jesc "$ipc")" "$(jesc "$net")" > "$D/ctrjson-$name"
+    printf '{"State":{"Running":true,"Paused":false},"Config":{"Image":"%s","User":"%s","Labels":{"ferret.home":"%s","ferret.mission":"%s"}},"HostConfig":{"Privileged":false,"ReadonlyRootfs":%s,"CapDrop":[%s],"CapAdd":[%s],"SecurityOpt":[%s],"ExtraHosts":[%s],"PidMode":"","IpcMode":"%s","Binds":[]},"NetworkSettings":{"Networks":{"%s":{}}}}\n' "$(jesc "$img")" "$(jesc "$user")" "$(jesc "$h")" "$(jesc "$m")" "$ro" "$drops" "$caps" "$secopts" "$extrahosts" "$(jesc "$ipc")" "$(jesc "$net")" > "$D/ctrjson-$name"
     echo "fakeid"; exit 0;;
   rm) for a in "$@"; do last="$a"; done
       if [ -f "$D/ctr-$last" ]; then rm -f "$D/ctr-$last" "$D/paused-$last" "$D/ctrjson-$last"; exit 0; fi
@@ -4790,7 +5048,7 @@ exit 2
         assert_eq!(std::fs::read(&staged_path).unwrap(), pem);
         assert_eq!(std::fs::metadata(&staged_path).unwrap().permissions().mode() & 0o777, 0o444);
 
-        // 3. Container exec argv injects all authenticated proxy + CA environment variables.
+        // 3. Container exec argv injects all authenticated proxy + all 7 BUNDLE_ENV CA environment variables.
         let launch = b.launch("call-br", None, "true").unwrap();
         let argv = &launch.launcher.args;
         for (k, v) in [
@@ -4804,8 +5062,11 @@ exit 2
             ("no_proxy", "localhost,127.0.0.1"),
             ("SSL_CERT_FILE", "/tmp/ferret-ca.pem"),
             ("REQUESTS_CA_BUNDLE", "/tmp/ferret-ca.pem"),
-            ("NODE_EXTRA_CA_CERTS", "/tmp/ferret-ca.pem"),
             ("CURL_CA_BUNDLE", "/tmp/ferret-ca.pem"),
+            ("NODE_EXTRA_CA_CERTS", "/tmp/ferret-ca.pem"),
+            ("GIT_SSL_CAINFO", "/tmp/ferret-ca.pem"),
+            ("PIP_CERT", "/tmp/ferret-ca.pem"),
+            ("AWS_CA_BUNDLE", "/tmp/ferret-ca.pem"),
         ] {
             let pair = format!("{k}={v}");
             assert!(
@@ -4979,5 +5240,209 @@ exit 2
         b.teardown().await;
         assert!(b.proxy_forward.lock().unwrap().is_none(), "reverse proxy forward must stop on teardown");
         host.shutdown().await;
+    }
+
+    #[test]
+    fn box_proxy_bridge_exec_env_exports_all_seven_bundle_env_vars() {
+        let with_ca = BoxProxyBridge {
+            proxy_port: 31280,
+            proxy_auth: Some(("u".into(), "p".into())),
+            bridge_port: 18080,
+            bridge_gateway_ip: "172.28.0.1".into(),
+            ca_pem: Some(b"PEM".to_vec()),
+        };
+        let env = with_ca.exec_env();
+        assert_eq!(ferret_net::tls::BUNDLE_ENV.len(), 7);
+        for key in ferret_net::tls::BUNDLE_ENV {
+            assert!(
+                env.iter().any(|(k, v)| k == key && v == CA_CONTAINER_PATH),
+                "exec_env missing {key}={CA_CONTAINER_PATH}: {env:?}"
+            );
+        }
+        let without_ca = BoxProxyBridge { ca_pem: None, ..with_ca };
+        let plain_env = without_ca.exec_env();
+        for key in ferret_net::tls::BUNDLE_ENV {
+            assert!(!plain_env.iter().any(|(k, _)| k == key), "unexpected {key} when ca_pem is None");
+        }
+    }
+
+    #[test]
+    fn proxy_bridge_host_gateway_iptables_rules_scope_input_and_forwarded_host_ip() {
+        let t = Tables::new();
+        let n = names("m-hostgw");
+        let port = "18080";
+        let allowed: BTreeSet<Allowed> =
+            [Allowed { ip: "203.0.113.7".parse().unwrap(), port: Some(443) }].into_iter().collect();
+        let hosts_file = t.dir.join("hosts.test");
+        std::fs::write(
+            &hosts_file,
+            "# comment\n127.0.0.1 localhost\n192.168.65.254 host.docker.internal gateway.docker.internal\n",
+        )
+        .unwrap();
+
+        let run_hgw = |script: &str, stdin: &str| -> bool {
+            use std::io::Write;
+            let mut child = std::process::Command::new("/bin/sh")
+                .arg("-c")
+                .arg(script)
+                .arg("_")
+                .arg(&n.chain)
+                .arg(&n.iface)
+                .arg(HOST_DOCKER_INTERNAL)
+                .arg(port)
+                .env_clear()
+                .env("PATH", format!("{}:/usr/bin:/bin", t.dir.display()))
+                .env("FERRET_HOSTS_FILE", &hosts_file)
+                .stdin(Stdio::piped())
+                .spawn()
+                .unwrap();
+            child.stdin.take().unwrap().write_all(stdin.as_bytes()).unwrap();
+            child.wait().unwrap().success()
+        };
+
+        assert!(run_hgw(RULES_APPLY_BRIDGE_HOSTGW, &rules_text(&n, &allowed)));
+        assert_eq!(
+            t.chain("iptables", "INPUT"),
+            [format!("-i {} -p tcp --dport {port} -j ACCEPT", n.iface), "-i fb-+ -j DROP".to_string()]
+        );
+        let own = t.chain("iptables", &n.chain);
+        assert_eq!(own.first().unwrap(), &format!("-d 192.168.65.254/32 -p tcp -m tcp --dport {port} -j ACCEPT"));
+        assert_eq!(own.last().unwrap(), "-j DROP");
+        assert!(run_hgw(RULES_CHECK_BRIDGE_HOSTGW, ""));
+
+        // Re-applying is idempotent and never duplicates either INPUT or FERRET-<short> rules.
+        assert!(run_hgw(RULES_APPLY_BRIDGE_HOSTGW, &rules_text(&n, &allowed)));
+        assert_eq!(t.chain("iptables", "INPUT").len(), 2);
+        assert_eq!(
+            t.chain("iptables", &n.chain)
+                .iter()
+                .filter(|r| r.contains("192.168.65.254/32"))
+                .count(),
+            1
+        );
+
+        // Removing via rules_remove_args_with_bridge (which delegates to RULES_REMOVE) cleans INPUT and FERRET-<short>.
+        assert!(t.run(RULES_REMOVE, &n, ""));
+        assert_eq!(t.chain("iptables", "INPUT"), ["-i fb-+ -j DROP"]);
+        assert!(t.chain("iptables", &n.chain).is_empty());
+        assert!(!run_hgw(RULES_CHECK_BRIDGE_HOSTGW, ""));
+    }
+
+    #[tokio::test]
+    async fn local_proxy_bridge_eaddrnotavail_falls_back_to_loopback_and_host_docker_internal() {
+        use axum::{routing::get, Router};
+        use ferret_core::SessionId;
+
+        // 1. Real target server + real `ferret-net::Proxy` on loopback.
+        let target_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let target_addr = target_listener.local_addr().unwrap();
+        let target_app = Router::new().route("/vm", get(|| async { "proxied-via-macos-vm-fallback" }));
+        let target_srv = tokio::spawn(async move { axum::serve(target_listener, target_app).await.unwrap() });
+
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let proxy = ferret_net::proxy::Proxy::start(0, tx).await.unwrap();
+        let net_cfg = NetworkCfg {
+            mode: NetworkMode::Allowlist,
+            allow_private: vec!["127.0.0.0/8".into()],
+            allow: vec![format!("127.0.0.1:{}", target_addr.port())],
+            ..NetworkCfg::default()
+        };
+        let pol = Policy::new(&net_cfg).unwrap();
+        let grant = proxy.grant(&SessionId::from("s-vm-fallback"), pol).unwrap();
+
+        // 2. Configure FakeDocker in local socket mode with a non-local bridge gateway (`198.51.100.1`, RFC 5737),
+        //    so `TcpListener::bind(("198.51.100.1", bridge_port))` deterministically fails with `AddrNotAvailable`
+        //    (`EADDRNOTAVAIL`), matching macOS OrbStack / Docker Desktop / Colima where `172.x.x.1` lives inside the VM.
+        let dir = tempfile::tempdir().unwrap();
+        let f = FakeDocker::new(dir.path());
+        std::fs::write(f.dir.join("net.gateway"), "198.51.100.1").unwrap();
+        let bridge_port = free_loopback_port();
+        let pem = b"-----BEGIN CERTIFICATE-----\nMIIFakeBundle==\n-----END CERTIFICATE-----\n".to_vec();
+        let bridge = BoxProxyBridge {
+            proxy_port: grant.port,
+            proxy_auth: Some((grant.user.clone(), grant.password.clone())),
+            bridge_port,
+            bridge_gateway_ip: String::new(),
+            ca_pem: Some(pem),
+        };
+        let b = MissionBox::new_with_bridge(f.host(), "m-vm-fallback", source(&["203.0.113.7"]), Some(bridge));
+        b.ready().await.unwrap();
+
+        // 3. Resolved bridge fell back to `host.docker.internal:<bridge_port>`.
+        let resolved = b.resolved_proxy_bridge().expect("resolved bridge");
+        assert!(resolved.uses_host_gateway());
+        assert_eq!(resolved.bridge_gateway_ip, HOST_DOCKER_INTERNAL);
+        let want_proxy_url = format!("http://{}:{}@host.docker.internal:{bridge_port}", grant.user, grant.password);
+        assert_eq!(resolved.proxy_url(), want_proxy_url);
+
+        // 4. Container `docker run` received `--add-host=host.docker.internal:host-gateway` and helper used HOSTGW script.
+        let runs = f.sub("run");
+        let helper = &runs[0];
+        assert!(helper.iter().any(|a| a == RULES_APPLY_BRIDGE_HOSTGW), "{helper:?}");
+        assert!(helper.iter().any(|a| a == HOST_GATEWAY_ADD_HOST), "{helper:?}");
+        let container = &runs[1];
+        assert!(container.iter().any(|a| a == HOST_GATEWAY_ADD_HOST), "{container:?}");
+
+        // Granted host attempting to shadow `host.docker.internal` is stripped in host-gateway mode.
+        let mut shadow_hosts = Hosts::new();
+        shadow_hosts.entry("host.docker.internal".into()).or_default().insert("203.0.113.99".parse().unwrap());
+        shadow_hosts.entry("ok.test".into()).or_default().insert("203.0.113.5".parse().unwrap());
+        let shadow_args = run_args_with_bridge(&f.cfg(), b.names(), "H", &shadow_hosts, None, Some(&resolved));
+        assert!(shadow_args.iter().any(|a| a == HOST_GATEWAY_ADD_HOST), "{shadow_args:?}");
+        assert!(!shadow_args.iter().any(|a| a.contains("203.0.113.99")), "{shadow_args:?}");
+        assert!(shadow_args.windows(2).any(|w| w == ["--add-host", "ok.test:203.0.113.5"]), "{shadow_args:?}");
+
+        // 5. Container `exec` injects `host.docker.internal` proxy URL and all 7 BUNDLE_ENV CA variables.
+        let launch = b.launch("call-vm", None, "true").unwrap();
+        let argv = &launch.launcher.args;
+        assert!(argv.windows(2).any(|w| w == ["--env", &format!("HTTP_PROXY={want_proxy_url}")]), "{argv:?}");
+        for key in ferret_net::tls::BUNDLE_ENV {
+            let pair = format!("{key}={CA_CONTAINER_PATH}");
+            assert!(argv.windows(2).any(|w| w == ["--env", pair.as_str()]), "missing {pair} in {argv:?}");
+        }
+
+        // 6. Real HTTP traffic through the `127.0.0.1:<bridge_port>` fallback forwarder reaches `ferret-net::Proxy` -> target.
+        let loopback_proxy = format!("http://{}:{}@127.0.0.1:{bridge_port}", grant.user, grant.password);
+        let client = reqwest::Client::builder()
+            .no_proxy()
+            .proxy(reqwest::Proxy::all(loopback_proxy).unwrap())
+            .build()
+            .unwrap();
+        let resp = client.get(format!("http://{target_addr}/vm")).send().await.unwrap();
+        assert_eq!(resp.status().as_u16(), 200);
+        assert_eq!(resp.text().await.unwrap(), "proxied-via-macos-vm-fallback");
+
+        // 7. Warm `ready()` and `reset()` preserve the fallback listener and `host.docker.internal` wiring.
+        b.ready().await.unwrap();
+        b.reset().await.unwrap();
+        assert_eq!(b.resolved_proxy_bridge().unwrap().bridge_gateway_ip, HOST_DOCKER_INTERNAL);
+        let resp2 = client.get(format!("http://{target_addr}/vm")).send().await.unwrap();
+        assert_eq!(resp2.status().as_u16(), 200);
+
+        // 8. Non-AddrNotAvailable bind errors (such as AddrInUse on 127.0.0.1:<occupied_port>) still fail closed.
+        let occupied = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let occupied_port = occupied.local_addr().unwrap().port();
+        let dir2 = tempfile::tempdir().unwrap();
+        let f2 = FakeDocker::new(dir2.path());
+        let bad_bridge = BoxProxyBridge {
+            proxy_port: grant.port,
+            proxy_auth: None,
+            bridge_port: occupied_port,
+            bridge_gateway_ip: "127.0.0.1".into(),
+            ca_pem: None,
+        };
+        let b_busy = MissionBox::new_with_bridge(f2.host(), "m-busy", source(&[]), Some(bad_bridge));
+        let busy_err = b_busy.ready().await.unwrap_err();
+        assert!(busy_err.contains("Binding the local box proxy bridge listener"), "{busy_err}");
+
+        // 9. Teardown stops the fallback listener cleanly.
+        b.teardown().await;
+        assert!(
+            tokio::net::TcpStream::connect(("127.0.0.1", bridge_port)).await.is_err(),
+            "fallback loopback listener must close on teardown"
+        );
+        drop(occupied);
+        proxy.shutdown();
+        target_srv.abort();
     }
 }

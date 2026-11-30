@@ -289,7 +289,47 @@ Set up the host once:
    itself (the tools you want, with `bash`; it runs as user 1000), and `helper_image`, a small image
    with `sh`, `iptables`, `iptables-restore` and `ip6tables` (the alpine `iptables` package has all of
    them) that ferret runs with `NET_ADMIN` on the host network to install the per-mission egress rules. The
-   Docker VM's kernel must have the iptables and ip6tables filter tables.
+   Docker VM's kernel must have the iptables and ip6tables filter tables. When building a Kali or Debian
+   `image`, apply three image-build fixes so tools work cleanly under `--cap-drop ALL`, cross-arch
+   emulation, and offline `deny_all` runs without pulling the multi-gigabyte `seclists` package:
+   - **Strip `nmap` file capabilities (`EPERM` under `--cap-drop ALL`)**: Kali ships `/usr/lib/nmap/nmap`
+     with `cap_net_bind_service,cap_net_admin,cap_net_raw=eip`. Because `cap_net_admin` lies outside the
+     container's capability bounding set, `execve(2)` fails with `EPERM` unless file capabilities are
+     removed at build time (`RUN setcap -r /usr/lib/nmap/nmap && nmap --version >/dev/null`).
+   - **Create `qemu-*-static` symlinks**: current `qemu-user-static` packages install `/usr/bin/qemu-<arch>`
+     without `-static` aliases; link them so scripts expecting `qemu-x86_64-static`, `qemu-aarch64-static`,
+     `qemu-arm-static`, or `qemu-i386-static` resolve cleanly:
+     ```dockerfile
+     RUN for bin in /usr/bin/qemu-*; do \
+           base="${bin##*/}"; case "$base" in *-static) continue ;; esac; \
+           [ -e "/usr/bin/${base}-static" ] || ln -s "$base" "/usr/bin/${base}-static"; \
+         done
+     ```
+   - **Bake SHA-pinned sparse SecLists under `/opt/knowledge/wordlists`**: fetch only the seven high-signal
+     wordlists pinned to commit `8f4c1846cdb02a7024bd09decce1afc1ef5df46b` via blobless sparse checkout:
+     ```dockerfile
+     ARG SECLISTS_SHA=8f4c1846cdb02a7024bd09decce1afc1ef5df46b
+     RUN mkdir -p /opt/knowledge/wordlists \
+       && git -C /opt/knowledge/wordlists init -q \
+       && git -C /opt/knowledge/wordlists remote add origin https://github.com/danielmiessler/SecLists.git \
+       && git -C /opt/knowledge/wordlists sparse-checkout set --no-cone \
+            '/Discovery/Web-Content/common.txt' \
+            '/Discovery/Web-Content/raft-small-directories.txt' \
+            '/Discovery/Web-Content/raft-medium-directories.txt' \
+            '/Passwords/Common-Credentials/10k-most-common.txt' \
+            '/Passwords/Common-Credentials/100k-most-used-passwords-NCSC.txt' \
+            '/Usernames/top-usernames-shortlist.txt' \
+            '/Usernames/cirt-default-usernames.txt' \
+       && git -C /opt/knowledge/wordlists fetch -q --depth 1 --filter=blob:none origin "$SECLISTS_SHA" \
+       && git -C /opt/knowledge/wordlists checkout -q --detach FETCH_HEAD \
+       && mkdir -p /opt/knowledge/wordlists/web /opt/knowledge/wordlists/passwords /opt/knowledge/wordlists/usernames \
+       && mv /opt/knowledge/wordlists/Discovery/Web-Content/*.txt /opt/knowledge/wordlists/web/ \
+       && mv /opt/knowledge/wordlists/Passwords/Common-Credentials/*.txt /opt/knowledge/wordlists/passwords/ \
+       && mv /opt/knowledge/wordlists/Usernames/*.txt /opt/knowledge/wordlists/usernames/ \
+       && rm -rf /opt/knowledge/wordlists/.git /opt/knowledge/wordlists/Discovery \
+                 /opt/knowledge/wordlists/Passwords /opt/knowledge/wordlists/Usernames \
+       && chmod -R a+r /opt/knowledge/wordlists
+     ```
 4. Set `enabled = true`.
 
 What the box can reach is the mission's grants: exact hosts and IP addresses given with
@@ -322,13 +362,19 @@ gateway (`fb-<short>`) via `docker network inspect`, forwards traffic to the mis
 proxy listener with per-session proxy authentication in **both** remote SSH (`-R`) and local Docker socket
 modes (via a supervised local TCP forwarder), inserts a single tightly-scoped
 `INPUT 1 -i fb-<short> -p tcp -d <gateway> --dport <port> -j ACCEPT` rule ahead of the unconditional
-`INPUT -i fb-+ -j DROP` (IPv6 `FERRET-ALL6` remains dropped; per-mission `INPUT` `ACCEPT` rules are swept
-cleanly on teardown and reconcile), stages the mission's MITM CA certificate into the container at
-`/tmp/ferret-ca.pem` (`0444`) via `/tmp` tmpfs `docker exec ... tar` before first execution and after
-`box_reset`, and injects `HTTP_PROXY`, `HTTPS_PROXY`, `NO_PROXY`, `SSL_CERT_FILE`, `NODE_EXTRA_CA_CERTS`,
-`REQUESTS_CA_BUNDLE`, and `CURL_CA_BUNDLE` into `box_exec`. Containerized tools (`nuclei`, `ffuf`, `sqlmap`,
-`curl`, Playwright, Python, etc.) therefore automatically obey mission scope, noise pacing, credential
-injection, rewrite rules, HTTPS MITM capture, and passive signal analysis.
+`INPUT -i fb-+ -j DROP` (or, when `docker_socket` runs against a local Linux VM such as macOS OrbStack,
+Docker Desktop, or Colima where `172.x.x.1` returns `EADDRNOTAVAIL` on the host, binds the forwarder on
+`127.0.0.1:<port>`, passes `--add-host=host.docker.internal:host-gateway` to the container, points the
+container proxy URL at `host.docker.internal:<port>`, and scopes the VM `INPUT` and `FERRET-<short>` TCP
+`<port>` rules accordingly; IPv6 `FERRET-ALL6` remains dropped and per-mission rules are swept cleanly on
+teardown and reconcile), stages the mission's CA bundle (WebPKI roots + MITM CA certificate) into the
+container at `/tmp/ferret-ca.pem` (`0444`) via `/tmp` tmpfs `docker exec ... tar` before first execution and
+after `box_reset`, and injects `HTTP_PROXY`, `HTTPS_PROXY`, `ALL_PROXY` (plus lowercase variants),
+`NO_PROXY`, and all seven `ferret_net::tls::BUNDLE_ENV` variables (`SSL_CERT_FILE`, `REQUESTS_CA_BUNDLE`,
+`CURL_CA_BUNDLE`, `NODE_EXTRA_CA_CERTS`, `GIT_SSL_CAINFO`, `PIP_CERT`, and `AWS_CA_BUNDLE`) into
+`box_exec`. Containerized tools (`nuclei`, `ffuf`, `sqlmap`, `curl`, `git`, `pip`, AWS CLI, Playwright,
+Python, etc.) therefore automatically obey mission scope, noise pacing, credential injection, rewrite
+rules, HTTPS MITM capture, `intercept_passthrough` verification, and passive signal analysis.
 
 Notes. The box needs the OS sandbox: `[sandbox] mode = "none"` and a `sandbox.unix_sockets` entry that
 names the box's socket (or anything in `<ferret home>/keys`) are refused. `docker_cli` and `ssh` are looked
