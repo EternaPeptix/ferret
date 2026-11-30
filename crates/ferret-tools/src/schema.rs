@@ -24,13 +24,27 @@
 //!   one-element array;
 //! - anything else → problem ``argument `name` must be TYPE; received KIND: PREVIEW`` (preview ≤ 80
 //!   characters);
-//! - `enum`, `minimum`, `maximum` violations → problems that state the allowed values / bound.
+//! - `enum`, `minimum`, `maximum` violations → problems that state the allowed values / bound; for
+//!   `enum`, a string input of at most 40 characters that unambiguously matches one allowed value via
+//!   [`suggest_non_antonym`] appends `` — did you mean `value`?``.
 //!
 //! Arguments not in the schema → problem ``unknown argument `nam` — did you mean `name`?`` when
-//! exactly one property is within edit distance 2 (or is a prefix/suffix match), otherwise
+//! [`suggest_non_antonym`] identifies a single non-conflicting property name, otherwise
 //! ``unknown argument `x`; this tool takes: a, b, c``. Unknown arguments are never silently dropped.
 //! All problems are collected (not just the first). Notes are returned only on success.
 //! The order of `args` is the schema's property order.
+//!
+//! ## `suggest_non_antonym(submitted, allowed)` and `negation_or_antonym_conflict(a, b)`
+//! Suggests at most one candidate from `allowed` for `submitted` (returning `None` when `submitted`
+//! is empty or exceeds 40 characters, or when candidates tie/conflict): exact case/separator match,
+//! curated synonyms, and unambiguous edit-distance ≤ 2 / length-≥-3 containment (containment is
+//! disabled when allowed values nest inside one another or when `submitted` conflicts with any
+//! allowed value). Every candidate is gated by `negation_or_antonym_conflict`, which vetoes explicit
+//! antonym pairs (`confirmed`↔`refuted`/`disproven`/`rejected`, `pass`↔`fail`, `source`↔`sink`,
+//! `allow`↔`deny`, `high`↔`low`, `supported`↔`refuted`, `true`↔`false`, `ignore`↔`no_ignore`, …) and
+//! negation-prefix flips (`un`, `in`, `im`, `non`, `no_`, `not_`, `dis`), while permitting 1–2 edit
+//! typos when both strings share the same negation prefix (such as `unreachble` → `unreachable` or
+//! `not_aplicable` → `not_applicable`).
 //!
 //! ## `describe(schema)`
 //! One line per property: ``- `name` (type, required|optional[, default X]): description``.
@@ -40,7 +54,8 @@
 //!
 //! Tests required: every rule above, accepted and refused; several problems reported together;
 //! strings preserved byte-for-byte (leading/trailing whitespace, unicode, embedded newlines); nested
-//! arrays of strings; `describe` output; `distance`.
+//! arrays of strings; `describe` output; `distance`; negation/antonym vetoes, `ignore` vs `no_ignore`
+//! regression, >40-char hint suppression, and single-edit corruption non-flip property across enums.
 
 use serde_json::{Map, Number, Value};
 
@@ -563,28 +578,238 @@ fn wrong_type(name: &str, spec: &Value, v: &Value) -> Vec<String> {
     )]
 }
 
-fn unknown_argument(key: &str, props: &Map<String, Value>) -> String {
-    let near: Vec<&String> = props
-        .keys()
-        .filter(|p| {
-            !key.is_empty()
-                && (distance(key, p) <= 2
-                    || p.starts_with(key)
-                    || key.starts_with(p.as_str())
-                    || p.ends_with(key)
-                    || key.ends_with(p.as_str()))
+/// Maximum character count of `submitted` for which [`suggest_non_antonym`] offers a hint.
+const MAX_HINT_INPUT_CHARS: usize = 40;
+
+/// Symmetric antonym pairs (stored in [`canon_token`] form) that must never be suggested for one another.
+const ANTONYM_PAIRS: &[(&str, &str)] = &[
+    ("confirmed", "refuted"),
+    ("confirmed", "disproven"),
+    ("confirmed", "rejected"),
+    ("pass", "fail"),
+    ("passed", "failed"),
+    ("pass", "failed"),
+    ("passed", "fail"),
+    ("source", "sink"),
+    ("allow", "deny"),
+    ("allowed", "denied"),
+    ("allow_all", "deny_all"),
+    ("high", "low"),
+    ("supported", "refuted"),
+    ("supported", "contradicted"),
+    ("true", "false"),
+    ("ignore", "no_ignore"),
+    ("yes", "no"),
+    ("enable", "disable"),
+    ("enabled", "disabled"),
+    ("approved", "rejected"),
+    ("duplicate", "distinct"),
+    ("include", "exclude"),
+    ("active", "withdrawn"),
+    ("public", "private"),
+    ("open", "closed"),
+    ("read", "write"),
+    ("implicit", "explicit"),
+    ("internal", "external"),
+];
+
+/// Unambiguous synonyms `(submitted_canon, target_canon)` consulted when `target_canon` is in `allowed`.
+const SYNONYMS: &[(&str, &str)] = &[
+    ("moderate", "medium"),
+    ("very_high", "high"),
+    ("reproducer", "local_reproducer"),
+    ("source", "entrypoint"),
+    ("not_confirmed", "rejected"),
+    ("not_duplicate", "distinct"),
+    ("unique", "distinct"),
+    ("bypass", "bypass_found"),
+    ("correct", "approved"),
+    ("success", "passed"),
+    ("successful", "passed"),
+    ("failure", "failed"),
+    ("undetermined", "unknown"),
+    ("indeterminate", "unknown"),
+    ("informational", "info"),
+];
+
+/// Negation prefixes in [`canon_token`] form (longest first): `(prefix, family, min_stem_chars)`.
+const NEGATION_PREFIXES: &[(&str, &str, usize)] = &[
+    ("not_a_", "not_a", 2),
+    ("is_not_", "is_not", 2),
+    ("isnt_", "is_not", 2),
+    ("isn't_", "is_not", 2),
+    ("not_", "not_", 2),
+    ("no_", "no_", 2),
+    ("non_", "non", 2),
+    ("non", "non", 3),
+    ("dis_", "dis", 2),
+    ("dis", "dis", 3),
+    ("un_", "un", 2),
+    ("un", "un", 2),
+    ("in_", "in", 2),
+    ("in", "in", 3),
+    ("im_", "im", 2),
+    ("im", "im", 3),
+];
+
+fn canon_token(s: &str) -> String {
+    let mut out = String::new();
+    let mut prev_sep = false;
+    for ch in s.trim().chars() {
+        if ch == '_' || ch == '-' || ch.is_whitespace() {
+            if !prev_sep && !out.is_empty() {
+                out.push('_');
+            }
+            prev_sep = true;
+        } else {
+            for lower in ch.to_lowercase() {
+                out.push(lower);
+            }
+            prev_sep = false;
+        }
+    }
+    if out.ends_with('_') {
+        out.pop();
+    }
+    out
+}
+
+fn antonym_pair(ca: &str, cb: &str) -> bool {
+    ANTONYM_PAIRS.iter().any(|(x, y)| (*x == ca && *y == cb) || (*x == cb && *y == ca))
+}
+
+fn strip_negation_prefix(canon: &str) -> Option<(&'static str, &str)> {
+    for (prefix, family, min_stem) in NEGATION_PREFIXES {
+        if let Some(rest) = canon.strip_prefix(prefix) {
+            let stem = rest.trim_start_matches('_');
+            if stem.chars().count() >= *min_stem {
+                return Some((*family, stem));
+            }
+        }
+    }
+    None
+}
+
+fn one_negates_other(neg: &str, pos: &str) -> bool {
+    let Some((family, stem)) = strip_negation_prefix(neg) else {
+        return false;
+    };
+    if let Some((pos_family, pos_stem)) = strip_negation_prefix(pos) {
+        if pos_family == family || distance(stem, pos_stem) <= 2 {
+            return antonym_pair(stem, pos_stem);
+        }
+    }
+    let stem_dist = distance(stem, pos);
+    let full_dist = distance(neg, pos);
+    if stem_dist <= 2 && stem_dist < full_dist {
+        return true;
+    }
+    matches!(family, "no_" | "not_" | "not_a" | "is_not" | "non")
+        && (stem.starts_with(&format!("{pos}_")) || pos.starts_with(&format!("{stem}_")))
+}
+
+/// True when `a` and `b` carry opposite polarity via an antonym pair or a negation prefix (`un`,
+/// `in`, `im`, `non`, `no_`, `not_`, `dis`), while allowing 1–2 edit typos when both start with the
+/// same negation prefix.
+pub fn negation_or_antonym_conflict(a: &str, b: &str) -> bool {
+    let (ca, cb) = (canon_token(a), canon_token(b));
+    if ca.is_empty() || cb.is_empty() || ca == cb {
+        return false;
+    }
+    antonym_pair(&ca, &cb) || one_negates_other(&ca, &cb) || one_negates_other(&cb, &ca)
+}
+
+/// Suggests a single unambiguous candidate from `allowed` for `submitted`, vetoing antonym and
+/// negation-prefix inversions and suppressing hints when `submitted.chars().count() > 40`.
+pub fn suggest_non_antonym<'a>(submitted: &str, allowed: &[&'a str]) -> Option<&'a str> {
+    if submitted.chars().count() > MAX_HINT_INPUT_CHARS {
+        return None;
+    }
+    let trimmed = submitted.trim();
+    if trimmed.is_empty() || allowed.is_empty() {
+        return None;
+    }
+    let exact_ci: Vec<&'a str> = allowed
+        .iter()
+        .copied()
+        .filter(|c| c.eq_ignore_ascii_case(trimmed) && !negation_or_antonym_conflict(trimmed, c))
+        .collect();
+    if let [only] = exact_ci.as_slice() {
+        return Some(only);
+    }
+    let needle_canon = canon_token(trimmed);
+    if !needle_canon.is_empty() {
+        let exact_canon: Vec<&'a str> = allowed
+            .iter()
+            .copied()
+            .filter(|c| canon_token(c) == needle_canon && !negation_or_antonym_conflict(trimmed, c))
+            .collect();
+        if let [only] = exact_canon.as_slice() {
+            let other_close = allowed
+                .iter()
+                .any(|c| *c != *only && !negation_or_antonym_conflict(trimmed, c) && distance(trimmed, c) <= 1);
+            if !other_close {
+                return Some(only);
+            }
+        }
+        if !allowed.iter().any(|c| canon_token(c) == needle_canon) {
+            let syn: Vec<&'a str> = SYNONYMS
+                .iter()
+                .filter(|(k, _)| *k == needle_canon.as_str())
+                .filter_map(|(_, target)| {
+                    allowed
+                        .iter()
+                        .copied()
+                        .find(|c| c.eq_ignore_ascii_case(target) && !negation_or_antonym_conflict(trimmed, c))
+                })
+                .collect();
+            if let [only] = syn.as_slice() {
+                return Some(only);
+            }
+        }
+    }
+
+    let needle_lower = trimmed.to_ascii_lowercase();
+    let allow_containment = trimmed.chars().count() >= 3
+        && !allowed.iter().any(|c| negation_or_antonym_conflict(trimmed, c))
+        && !allowed.iter().any(|v| {
+            let vl = v.to_ascii_lowercase();
+            !vl.is_empty()
+                && allowed.iter().any(|other| {
+                    !other.eq_ignore_ascii_case(v) && other.to_ascii_lowercase().contains(&vl)
+                })
+        });
+
+    let near: Vec<&'a str> = allowed
+        .iter()
+        .copied()
+        .filter(|c| !negation_or_antonym_conflict(trimmed, c))
+        .filter(|c| {
+            if distance(trimmed, c) <= 2 {
+                return true;
+            }
+            if allow_containment {
+                let cl = c.to_ascii_lowercase();
+                return !cl.is_empty() && (cl.contains(&needle_lower) || needle_lower.contains(&cl));
+            }
+            false
         })
         .collect();
     match near.as_slice() {
-        [one] => format!("unknown argument `{key}` — did you mean `{one}`?"),
-        _ => {
-            let names: Vec<&str> = props.keys().map(String::as_str).collect();
-            if names.is_empty() {
-                format!("unknown argument `{key}`; this tool takes no arguments")
-            } else {
-                format!("unknown argument `{key}`; this tool takes: {}", names.join(", "))
-            }
-        }
+        [only] => Some(only),
+        _ => None,
+    }
+}
+
+fn unknown_argument(key: &str, props: &Map<String, Value>) -> String {
+    let names: Vec<&str> = props.keys().map(String::as_str).collect();
+    if let Some(one) = suggest_non_antonym(key, &names) {
+        return format!("unknown argument `{key}` — did you mean `{one}`?");
+    }
+    if names.is_empty() {
+        format!("unknown argument `{key}`; this tool takes no arguments")
+    } else {
+        format!("unknown argument `{key}`; this tool takes: {}", names.join(", "))
     }
 }
 
@@ -730,8 +955,14 @@ fn constrain(name: &str, spec: &Value, v: &Value) -> Result<(), Vec<String>> {
                     other => format!("`{other}`"),
                 })
                 .collect();
+            let allowed_strs: Vec<&str> = allowed.iter().filter_map(Value::as_str).collect();
+            let hint = v
+                .as_str()
+                .and_then(|s| suggest_non_antonym(s, &allowed_strs))
+                .map(|one| format!(" — did you mean `{one}`?"))
+                .unwrap_or_default();
             return Err(vec![format!(
-                "argument `{name}` must be one of {}; received {}",
+                "argument `{name}` must be one of {}; received {}{hint}",
                 list.join(", "),
                 crate::preview(&v.to_string(), 80)
             )]);
@@ -1087,5 +1318,185 @@ mod tests {
         let checked = check(&s, &args).unwrap();
         assert_eq!(checked.args["timeout_s"], 600);
         assert!(notes.len() >= 2, "{notes:?}");
+    }
+
+    #[test]
+    fn unknown_argument_ignore_never_suggests_no_ignore_on_glob_or_grep() {
+        use crate::Tool as _;
+        let glob_spec = crate::search::Glob.spec().parameters;
+        let p = check(&glob_spec, &json!({"pattern": "*.rs", "ignore": true})).unwrap_err();
+        assert_eq!(p.len(), 1);
+        assert!(!p[0].contains("did you mean"), "{p:?}");
+        assert!(p[0].contains("unknown argument `ignore`; this tool takes:"), "{p:?}");
+
+        let grep_spec = crate::search::Grep.spec().parameters;
+        let p = check(&grep_spec, &json!({"pattern": "fn ", "ignore": true})).unwrap_err();
+        assert_eq!(p.len(), 1);
+        assert!(!p[0].contains("did you mean"), "{p:?}");
+        assert!(p[0].contains("unknown argument `ignore`; this tool takes:"), "{p:?}");
+
+        // Genuine typos of `no_ignore` and `ignore_case` still suggest the intended parameter.
+        let p = check(&glob_spec, &json!({"pattern": "*.rs", "no_ignor": true})).unwrap_err();
+        assert_eq!(p, ["unknown argument `no_ignor` — did you mean `no_ignore`?"]);
+        let p = check(&grep_spec, &json!({"pattern": "fn ", "ignore_cas": true})).unwrap_err();
+        assert_eq!(p, ["unknown argument `ignore_cas` — did you mean `ignore_case`?"]);
+    }
+
+    #[test]
+    fn antonym_and_negation_vetoes_and_same_prefix_typos() {
+        for (a, b) in [
+            ("confirmed", "refuted"),
+            ("confirmed", "disproven"),
+            ("pass", "fail"),
+            ("source", "sink"),
+            ("allow", "deny"),
+            ("high", "low"),
+            ("supported", "refuted"),
+            ("true", "false"),
+            ("ignore", "no_ignore"),
+            ("reachable", "unreachable"),
+            ("valid", "invalid"),
+            ("possible", "impossible"),
+            ("blocking", "nonblocking"),
+            ("blocking", "non_blocking"),
+            ("cache", "no_cache"),
+            ("applicable", "not_applicable"),
+            ("proven", "disproven"),
+        ] {
+            assert!(negation_or_antonym_conflict(a, b), "{a} vs {b}");
+            assert!(negation_or_antonym_conflict(b, a), "{b} vs {a}");
+            assert_eq!(suggest_non_antonym(a, &[b]), None, "{a} must not suggest {b}");
+            assert_eq!(suggest_non_antonym(b, &[a]), None, "{b} must not suggest {a}");
+        }
+
+        // Same negation prefix with 1-2 edit typos is permitted, not vetoed.
+        assert!(!negation_or_antonym_conflict("unreachble", "unreachable"));
+        assert!(!negation_or_antonym_conflict("not_aplicable", "not_applicable"));
+        assert!(!negation_or_antonym_conflict("not_aplicble", "not_applicable"));
+        assert_eq!(suggest_non_antonym("unreachble", &["unreachable", "confirmed", "refuted"]), Some("unreachable"));
+        let outcomes = ["reported", "no_issue_found", "ruled_out", "not_applicable", "needs_follow_up"];
+        assert_eq!(suggest_non_antonym("not_aplicable", &outcomes), Some("not_applicable"));
+        assert_eq!(suggest_non_antonym("not_aplicble", &outcomes), Some("not_applicable"));
+
+        // Synonyms and veto interplay (`source` -> `entrypoint`, never `sink`).
+        assert_eq!(suggest_non_antonym("source", &["entrypoint", "propagation", "sink"]), Some("entrypoint"));
+        assert_eq!(suggest_non_antonym("source", &["propagation", "sink"]), None);
+        assert_eq!(suggest_non_antonym("moderate", &["low", "medium", "high", "critical"]), Some("medium"));
+
+        // `constrain` wires enum hints and suppresses vetoes / >40-char inputs.
+        let s = json!({
+            "type": "object",
+            "properties": {
+                "verdict": {"type": "string", "enum": ["confirmed", "refuted", "unreachable"]},
+                "long_opt": {"type": "string", "enum": ["aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"]}
+            },
+            "additionalProperties": false
+        });
+        let p = check(&s, &json!({"verdict": "unreachble"})).unwrap_err();
+        assert_eq!(
+            p,
+            ["argument `verdict` must be one of `confirmed`, `refuted`, `unreachable`; received \"unreachble\" — did you mean `unreachable`?"]
+        );
+        let p = check(&s, &json!({"verdict": "unconfirmed"})).unwrap_err();
+        assert!(!p[0].contains("did you mean"), "{p:?}");
+
+        let forty = "a".repeat(39) + "b";
+        assert_eq!(forty.chars().count(), 40);
+        assert_eq!(suggest_non_antonym(&forty, &["aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"]), Some("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"));
+        let forty_one = "a".repeat(41);
+        assert_eq!(suggest_non_antonym(&forty_one, &["aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"]), None);
+        let unicode_forty_one = "é".repeat(41);
+        assert_eq!(suggest_non_antonym(&unicode_forty_one, &["éééééééééééééééééééééééééééééééééééééééé"]), None);
+    }
+
+    fn single_edits(value: &str, alphabet: &str) -> Vec<String> {
+        let chars: Vec<char> = value.chars().collect();
+        let mut out = Vec::new();
+        for i in 0..chars.len() {
+            let mut deleted = chars.clone();
+            deleted.remove(i);
+            out.push(deleted.into_iter().collect());
+        }
+        for i in 0..chars.len() {
+            for replacement in alphabet.chars() {
+                let mut swapped = chars.clone();
+                swapped[i] = replacement;
+                out.push(swapped.into_iter().collect());
+            }
+        }
+        for i in 0..=chars.len() {
+            for inserted in alphabet.chars() {
+                let mut grown = chars.clone();
+                grown.insert(i, inserted);
+                out.push(grown.into_iter().collect());
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn no_single_edit_corruption_flips_any_security_or_tool_enum() {
+        const ALPHABET: &str = "abcdefghijklmnopqrstuvwxyz_- ";
+        let enum_groups: &[&[&str]] = &[
+            &["confirmed", "refuted"],
+            &["confirmed", "disproven", "unreachable"],
+            &["confirmed", "rejected"],
+            &["supported", "refuted", "withdrawn"],
+            &["todo", "doing", "done", "dropped"],
+            &["duplicate", "distinct"],
+            &["entrypoint", "propagation", "sink"],
+            &["critical", "high", "medium", "low", "info"],
+            &["informational", "low", "medium", "high", "critical"],
+            &["trivial", "low", "medium", "high"],
+            &["active", "withdrawn"],
+            &["reported", "no_issue_found", "ruled_out", "not_applicable", "needs_follow_up"],
+            &["http_cross_tenant", "local_reproducer", "static_proof", "source_only"],
+            &["bypass_found", "patch_holds", "blocked"],
+            &["passed", "failed", "blocked"],
+            &["pass", "fail"],
+            &["allow", "deny"],
+            &["true", "false", "unknown"],
+            &["ignore", "no_ignore"],
+            &["content", "files", "count"],
+            &["shared", "copy"],
+        ];
+
+        let mut flips = Vec::new();
+        for group in enum_groups {
+            for value in *group {
+                for typo in single_edits(value, ALPHABET) {
+                    if group.iter().any(|v| v.eq_ignore_ascii_case(typo.trim())) {
+                        continue;
+                    }
+                    if let Some(hint) = suggest_non_antonym(&typo, group) {
+                        if !hint.eq_ignore_ascii_case(value) {
+                            flips.push(format!("{value:?} typed as {typo:?} -> {hint:?} in {group:?}"));
+                        }
+                    }
+                }
+            }
+        }
+        for spec in crate::Registry::builtin().specs() {
+            let Some(props) = spec.parameters.get("properties").and_then(Value::as_object) else { continue };
+            let names: Vec<&str> = props.keys().map(String::as_str).collect();
+            for value in &names {
+                for typo in single_edits(value, ALPHABET) {
+                    if names.iter().any(|v| v.eq_ignore_ascii_case(typo.trim())) {
+                        continue;
+                    }
+                    if let Some(hint) = suggest_non_antonym(&typo, &names) {
+                        if !hint.eq_ignore_ascii_case(value) {
+                            flips.push(format!("tool {} param {value:?} typed as {typo:?} -> {hint:?}", spec.name));
+                        }
+                    }
+                }
+            }
+        }
+        assert!(
+            flips.is_empty(),
+            "{} flipped hint(s); first few:\n{}",
+            flips.len(),
+            flips.iter().take(10).cloned().collect::<Vec<_>>().join("\n")
+        );
     }
 }

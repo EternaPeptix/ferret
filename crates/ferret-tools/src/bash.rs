@@ -38,6 +38,10 @@
 //!      writing through a grace period); status `Error`, outcome `stopped: output passed {limit}
 //!      bytes`, the first `{limit}` bytes of the output (a fact gives the file's true size). No output
 //!      is ever read back beyond `max_output_bytes`.
+//!    - too much memory (`ctx.jobs.max_memory_bytes()` exceeded) → `terminate_within` stops the
+//!      process group; status `Error`, outcome `stopped: memory limit`, header fact `killed: memory
+//!      limit ({measured} MiB exceeded {limit} MiB — harness guard, not target OOM evidence)`, and
+//!      meta limit `memory limit`.
 //!    - After a foreground call that ended by exit status or signal (not a timeout, not cancelled, not
 //!      one that became a job, not `background`) the `FERRET_SHELL_CWD` file is read (trimmed, absolute,
 //!      a directory) and deleted. When the directory differs from where the call started, it becomes
@@ -229,8 +233,11 @@ fn render(ctx: &ToolCtx, view: JobView, outcome: Option<String>) -> ToolOutput {
             format!("complete output stored as {}", blob.handle())
         });
     }
-    // Why it ended, when that needs saying: stopped for its output, output discarded, storage failure.
+    // Why it ended, when that needs saying: stopped for its output/memory, output discarded, storage failure.
     if let Some(detail) = ctx.jobs.detail(&info.id) {
+        if detail.contains("killed: memory limit (") {
+            crate::add_limit(&mut out.meta, "memory limit");
+        }
         out = out.with_more(detail);
     }
     out = out.with_meta(META_JOB, json!(info.id));
@@ -996,6 +1003,7 @@ async fn run_command_in_shell(
             ));
         }
     };
+    running.set_max_memory_bytes(ctx.jobs.max_memory_bytes());
 
     if background {
         let watched = watch.as_ref().map(|w| format!("; {}", watched_fact(w))).unwrap_or_default();
@@ -1201,6 +1209,37 @@ async fn run_command_in_shell(
             let mut facts = vec![format!("the command's own status after it was stopped: {}", ended.outcome())];
             facts.extend(note);
             finish(Finish { ctx, status, outcome, ended: &ended, output, elapsed, facts, job: None, sandboxed })
+        }
+        WaitEnd::TooMuchMemory { measured_bytes, limit_bytes } => {
+            let ended = running.terminate_within(grace, limit).await;
+            let (output, note) = match read_all(&running, limit) {
+                Ok(o) => o,
+                Err(e) => {
+                    remove_records(&running);
+                    return ToolOutput::error(e);
+                }
+            };
+            remove_files(&running);
+            if let Some(file) = &shell_file {
+                let _ = std::fs::remove_file(file);
+            }
+            let mut facts = vec![
+                proc::memory_limit_fact(measured_bytes, limit_bytes),
+                format!("the command's own status after it was stopped: {}", ended.outcome()),
+            ];
+            facts.extend(note);
+            finish(Finish {
+                ctx,
+                status: ToolStatus::Error,
+                outcome: "stopped: memory limit".to_string(),
+                ended: &ended,
+                output,
+                elapsed,
+                facts,
+                job: None,
+                sandboxed,
+            })
+            .with_limit("memory limit")
         }
     }
 }
@@ -2067,5 +2106,47 @@ mod tests {
             assert_eq!(r.status, ToolStatus::Ok, "{}", r.text);
             assert!(r.text.contains("via-bash-tool-heredoc"), "{}", r.text);
         }
+    }
+
+    #[tokio::test]
+    async fn foreground_and_background_bash_enforce_memory_limit_with_guard_fact() {
+        let e = bash_env(ToolsCfg { dialect: ferret_core::config::Dialect::Ferret, ..ToolsCfg::default() });
+        e.ctx.jobs.set_max_memory_bytes(Some(8 * 1024 * 1024));
+
+        let r = e
+            .call(
+                "bash",
+                json!({
+                    "command": "echo before; x=0123456789abcdef0123456789abcdef; for ((i=0; i<20; i++)); do x=\"$x$x\"; done; sleep 30"
+                }),
+            )
+            .await;
+        assert_eq!(r.status, ToolStatus::Error, "{}", r.text);
+        assert!(
+            header(&r).contains("killed: memory limit (")
+                && header(&r).contains("exceeded 8 MiB — harness guard, not target OOM evidence)"),
+            "{}",
+            r.text
+        );
+        assert!(crate::limits_of(&r.meta).contains(&"memory limit".to_string()), "{:?}", r.meta);
+
+        let bg = e
+            .call(
+                "bash",
+                json!({
+                    "command": "x=0123456789abcdef0123456789abcdef; for ((i=0; i<20; i++)); do x=\"$x$x\"; done; sleep 30",
+                    "background": true
+                }),
+            )
+            .await;
+        let job_id = bg.meta.get(META_JOB).and_then(|v| v.as_str()).expect("job id").to_string();
+        let waited = e.call("job_wait", json!({"job": job_id, "timeout_s": 15})).await;
+        assert!(
+            header(&waited).contains("killed: memory limit (")
+                && header(&waited).contains("exceeded 8 MiB — harness guard, not target OOM evidence)"),
+            "{}",
+            waited.text
+        );
+        assert!(crate::limits_of(&waited.meta).contains(&"memory limit".to_string()), "{:?}", waited.meta);
     }
 }

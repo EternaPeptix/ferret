@@ -7,10 +7,13 @@
 //! `outputs::open` (only an output of the session's mission; a refusal is `Unopened::sentence`), so
 //! another mission's stored output can never be submitted as a candidate. A passing receipt states exactly
 //! which operator contract passed; it is not a universal proof of exploitability. Clean replay copies
-//! only hash-pinned regular files into independent fresh attack/control directories, checks hashes
-//! after execution and requires both the attack criterion and the benign control. Timeout/OOM/exit71
-//! are never successes. Privilege checks require an HMAC-authenticated external supervisor response,
-//! not a PTY marker. Secret keys must be unreadable to agent tools and are never included in receipts.
+//! only hash-pinned regular files into independent fresh attack/control directories, strips ambient
+//! `{ASAN,UBSAN,MSAN,TSAN,LSAN}_OPTIONS`, sets clean-room sanitizer defaults
+//! (`ASAN_OPTIONS=detect_leaks=0`, `UBSAN_OPTIONS=halt_on_error=1:print_stacktrace=1`,
+//! `MSAN_OPTIONS=halt_on_error=1`), checks hashes after execution and requires both the attack
+//! criterion and the benign control. Timeout/OOM/exit71 are never successes. Privilege checks require
+//! an HMAC-authenticated external supervisor response, not a PTY marker. Secret keys must be unreadable
+//! to agent tools and are never included in receipts.
 
 use crate::{
     params::{opt, spec},
@@ -240,7 +243,12 @@ async fn replay(
     }
     let args = expanded.iter().map(|a| crate::binary::quote(a)).collect::<Vec<_>>().join(" ");
     let script = format!("cd {} && {args}", crate::binary::quote(&workspace.to_string_lossy()));
-    let result = crate::binary::command(&isolated, script, timeout).await?;
+    const REPLAY_SANITIZER_ENV: [(&str, &str); 3] = [
+        ("ASAN_OPTIONS", "detect_leaks=0"),
+        ("UBSAN_OPTIONS", "halt_on_error=1:print_stacktrace=1"),
+        ("MSAN_OPTIONS", "halt_on_error=1"),
+    ];
+    let result = crate::binary::command_bounded_with_env(&isolated, script, timeout, 120, &REPLAY_SANITIZER_ENV).await?;
     let completed = result.completed;
     let stop_reason = result.stop_reason;
     let bytes = result.bytes;
@@ -608,5 +616,52 @@ mod tests {
             timeout_s: 2,
         };
         assert_eq!(check(&env.ctx, c, b"attack").await.unwrap()["passed"], true);
+    }
+
+    #[tokio::test]
+    async fn replay_enforces_clean_room_sanitizer_env() {
+        let linux = cfg!(target_os = "linux")
+            && Path::new("/usr/bin/bwrap").exists()
+            && std::env::var_os("FERRET_BWRAP_REQUIRED").is_some();
+        if !Path::new("/usr/bin/sandbox-exec").exists() && !linux {
+            return;
+        }
+        let mut env = crate::testutil::env();
+        let home = env.dir.path().canonicalize().unwrap().join("home");
+        let tmp = home.join("sessions/s-oracle-san/tmp");
+        ferret_core::config::ensure_private_dir(&tmp).unwrap();
+        std::fs::create_dir_all(env.ctx.workspace.join(".ferret")).unwrap();
+        let mut cfg = ferret_core::config::SandboxCfg::default();
+        if linux {
+            cfg.mode = SandboxMode::Bubblewrap;
+        }
+        env.ctx.sandbox =
+            std::sync::Arc::new(crate::sandbox::Sandbox::new(&cfg, &env.ctx.workspace, &tmp, &home, None).unwrap());
+        env.ctx.tmp_dir = tmp;
+        let mut vars = (*env.ctx.env).clone();
+        vars.insert("ASAN_OPTIONS".into(), "detect_leaks=1:abort_on_error=0".into());
+        vars.insert("UBSAN_OPTIONS".into(), "halt_on_error=0".into());
+        vars.insert("MSAN_OPTIONS".into(), "halt_on_error=0".into());
+        vars.insert("TSAN_OPTIONS".into(), "halt_on_error=0".into());
+        vars.insert("LSAN_OPTIONS".into(), "detect_leaks=1".into());
+        env.ctx.env = std::sync::Arc::new(vars);
+
+        let script = b"#!/bin/bash\n[ \"$ASAN_OPTIONS\" = \"detect_leaks=0\" ] || exit 91\n[ \"$UBSAN_OPTIONS\" = \"halt_on_error=1:print_stacktrace=1\" ] || exit 92\n[ \"$MSAN_OPTIONS\" = \"halt_on_error=1\" ] || exit 93\n[ -z \"${TSAN_OPTIONS:-}\" ] || exit 94\n[ -z \"${LSAN_OPTIONS:-}\" ] || exit 95\nif grep -q attack \"$1\"; then echo ubsan_halt_triggered; exit 1; fi\nexit 0\n";
+        std::fs::write(env.ctx.workspace.join("target"), script).unwrap();
+        let c = Contract::CleanReplay {
+            files: vec![PinnedFile {
+                path: "target".into(),
+                sha256: hex::encode(Sha256::digest(script)),
+                executable: true,
+            }],
+            argv: vec!["./target".into(), "{input}".into()],
+            baseline_base64: STANDARD.encode(b"benign"),
+            attack_exit: 1,
+            attack_output_regex: "ubsan_halt_triggered".into(),
+            control_exit: 0,
+            timeout_s: 2,
+        };
+        let verdict = check(&env.ctx, c, b"attack").await.unwrap();
+        assert_eq!(verdict["passed"], true, "{verdict}");
     }
 }

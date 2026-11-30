@@ -4,7 +4,8 @@
 //!
 //! ## The file set
 //! Walk `path` (default: the workspace; `ctx.sandbox.resolve` + `check_read`; a file is allowed and
-//! is then the only member) with the `ignore` crate: `.gitignore`/`.ignore`/global git excludes are
+//! is then the only member; a missing `path` names the deepest existing sandbox-readable ancestor
+//! directory and any `similar_names` there) with the `ignore` crate: `.gitignore`/`.ignore`/global git excludes are
 //! respected and hidden files skipped, unless `no_ignore` / `hidden` are set; `.git` directories are
 //! always skipped; symlinks are not followed; entries the sandbox makes unreadable are skipped and counted
 //! (fact `{k} entries unreadable in the sandbox were skipped`, limit `unreadable skipped`; a result cut by the
@@ -204,11 +205,25 @@ impl Scan {
         let given = path.map(str::trim).filter(|p| !p.is_empty()).unwrap_or(".");
         let root = ctx.sandbox.check_read(&ctx.sandbox.resolve(given)).map_err(|m| Box::new(ToolOutput::denied(m)))?;
         let meta = std::fs::metadata(&root).map_err(|e| {
-            Box::new(ToolOutput::error(format!(
-                "Cannot search {}: {e}. Check the path (relative paths are taken from the workspace {}) and call again.",
-                root.display(),
+            let mut msg = format!("Cannot search {}: {e}.", root.display());
+            if e.kind() == std::io::ErrorKind::NotFound {
+                let readable = |real: &Path| ctx.sandbox.check_read(real).map(|_| ());
+                if let Some(hint) = crate::fstools::missing_path_hint(&root, &readable) {
+                    let shown = crate::fstools::shown_relative_dir(&hint.deepest_dir, &ctx.workspace);
+                    msg.push_str(&format!(" Deepest existing directory: `{shown}`."));
+                    if !hint.similar.is_empty() {
+                        msg.push_str(&format!(
+                            " Files with a similar name in that directory: {}.",
+                            hint.similar.join(", ")
+                        ));
+                    }
+                }
+            }
+            msg.push_str(&format!(
+                " Check the path (relative paths are taken from the workspace {}) and call again.",
                 ctx.workspace.display()
-            )))
+            ));
+            Box::new(ToolOutput::error(msg))
         })?;
         // The root is judged again as the directory that is opened: a link swapped in after the check leads nowhere.
         if meta.is_dir() {
@@ -1719,5 +1734,26 @@ mod tests {
         assert!(!r.text.contains("4: hit three"), "{}", r.text);
         assert!(r.text.contains("2 of 3 matching lines"), "{}", r.text);
         assert!(r.text.contains("narrow the pattern or read ranges with read"), "{}", r.text);
+    }
+
+    #[tokio::test]
+    async fn missing_search_path_reports_deepest_readable_ancestor_and_similar_names() {
+        let e = env();
+        std::fs::create_dir_all(e.ctx.workspace.join("crates/ferret-tools/src")).unwrap();
+        put(&e, "crates/ferret-tools/src/lib.rs", "pub fn ok() {}\n");
+
+        let r = e.call("glob", json!({"pattern": "*.rs", "path": "crates/ferret-tool/src/missing"})).await;
+        assert_eq!(r.status, crate::ToolStatus::Error, "{}", r.text);
+        assert!(r.text.contains("Deepest existing directory: `crates`."), "{}", r.text);
+        assert!(r.text.contains("ferret-tools"), "{}", r.text);
+
+        // Symlink pointing into protected ferret home yields no ancestor oracle.
+        let secret = e.dir.path().canonicalize().unwrap().join("home/sessions/other");
+        std::fs::create_dir_all(secret.join("sub")).unwrap();
+        std::os::unix::fs::symlink(&secret, e.ctx.workspace.join("escape")).unwrap();
+        let a = e.call("grep", json!({"pattern": "x", "path": "escape/sub/missing"})).await;
+        let b = e.call("grep", json!({"pattern": "x", "path": "escape/absent/missing"})).await;
+        assert!(!a.text.contains("Deepest existing directory"), "{}", a.text);
+        assert_eq!(a.text.replace("sub", "SEG"), b.text.replace("absent", "SEG"));
     }
 }

@@ -33,9 +33,13 @@
 //! has returned `Some`, it keeps returning the same value.
 //!
 //! ## `wait`
-//! Polls every 50 ms (25 ms for the first second) until the command ends, `cancel` fires, `deadline`
-//! elapses, or the output file is larger than `max_bytes` — whichever happens first — and says
-//! which. It never kills anything.
+//! Polls every 50 ms (`POLL`, 25 ms for the first second) until the command ends, `cancel` fires,
+//! `deadline` elapses, the output file is larger than `max_bytes`, or — when `max_memory_bytes` is set
+//! (`Running::with_max_memory_bytes` / `Running::set_max_memory_bytes` / `Running::wait_bounded`, or
+//! `FERRET_MAX_MEMORY_BYTES` > 0) — the process group's resident physical footprint
+//! (`group_memory_bytes`: macOS `proc_pid_rusage(..., RUSAGE_INFO_V2).ri_phys_footprint` summed over
+//! `group_pids(pgid)`, Linux `/proc/<pid>/smaps_rollup` `Pss:` falling back to `/proc/<pid>/statm` RSS)
+//! exceeds `max_memory_bytes` — whichever happens first — and says which. It never kills anything.
 //!
 //! ## Process groups
 //! A command is not over while its group has live members. `poll` and `wait` report the leader;
@@ -246,12 +250,30 @@ impl Ended {
     }
 }
 
+/// Steady-state poll cadence in [`Running::wait`], and first-second poll cadence.
+const POLL: Duration = Duration::from_millis(50);
+const FAST_POLL: Duration = Duration::from_millis(25);
+
+/// Default optional process-group memory ceiling from `FERRET_MAX_MEMORY_BYTES` (> 0 bytes), else `None`.
+pub fn default_max_memory_bytes() -> Option<u64> {
+    std::env::var("FERRET_MAX_MEMORY_BYTES").ok().and_then(|s| s.trim().parse::<u64>().ok()).filter(|n| *n > 0)
+}
+
+/// Header fact emitted when the harness stops a process group for exceeding `limit_bytes`.
+pub fn memory_limit_fact(measured_bytes: u64, limit_bytes: u64) -> String {
+    const MIB: u64 = 1024 * 1024;
+    let measured = measured_bytes.div_ceil(MIB);
+    let limit = limit_bytes / MIB;
+    format!("killed: memory limit ({measured} MiB exceeded {limit} MiB — harness guard, not target OOM evidence)")
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum WaitEnd {
     Ended(Ended),
     Deadline,
     Cancelled,
     TooMuchOutput,
+    TooMuchMemory { measured_bytes: u64, limit_bytes: u64 },
 }
 
 #[derive(Debug)]
@@ -274,6 +296,8 @@ pub struct Running {
     owner: Option<String>,
     /// Stops the command where it really runs, when that is not a process of this machine.
     remote_stop: Option<RemoteStop>,
+    /// Optional process-group resident memory ceiling in bytes checked on each poll tick.
+    max_memory_bytes: Option<u64>,
 }
 
 impl Drop for Running {
@@ -449,6 +473,64 @@ fn group_pids(pgid: u32) -> Vec<u32> {
         let _ = pgid;
         Vec::new()
     }
+}
+
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn parse_smaps_rollup_pss_bytes(text: &str) -> Option<u64> {
+    for line in text.lines() {
+        if let Some(rest) = line.strip_prefix("Pss:") {
+            let kb = rest.split_whitespace().next()?.parse::<u64>().ok()?;
+            return Some(kb.saturating_mul(1024));
+        }
+    }
+    None
+}
+
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn parse_statm_rss_bytes(text: &str, page_size: u64) -> Option<u64> {
+    let pages = text.split_whitespace().nth(1)?.parse::<u64>().ok()?;
+    Some(pages.saturating_mul(page_size))
+}
+
+/// Resident physical memory footprint of process `pid` in bytes, or `None` when `pid` is gone or
+/// cannot be inspected.
+pub fn process_memory_bytes(pid: u32) -> Option<u64> {
+    #[cfg(target_os = "macos")]
+    {
+        let p = target(pid)?;
+        // SAFETY: rusage_info_v2 consists of plain integer fields for which all-zero is valid.
+        let mut info: libc::rusage_info_v2 = unsafe { std::mem::zeroed() };
+        // SAFETY: proc_pid_rusage writes sizeof(rusage_info_v2) bytes directly into the buffer
+        // addressed by its third argument when flavor == RUSAGE_INFO_V2.
+        let rc = unsafe {
+            libc::proc_pid_rusage(p, libc::RUSAGE_INFO_V2, (&mut info as *mut libc::rusage_info_v2).cast())
+        };
+        (rc == 0).then_some(info.ri_phys_footprint)
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let _ = target(pid)?;
+        if let Ok(rollup) = std::fs::read_to_string(format!("/proc/{pid}/smaps_rollup")) {
+            if let Some(pss) = parse_smaps_rollup_pss_bytes(&rollup) {
+                return Some(pss);
+            }
+        }
+        let statm = std::fs::read_to_string(format!("/proc/{pid}/statm")).ok()?;
+        // SAFETY: sysconf(_SC_PAGESIZE) takes a plain integer constant and has no memory effects.
+        let page_size =
+            u64::try_from(unsafe { libc::sysconf(libc::_SC_PAGESIZE) }).ok().filter(|n| *n > 0).unwrap_or(4096);
+        parse_statm_rss_bytes(&statm, page_size)
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    {
+        let _ = pid;
+        None
+    }
+}
+
+/// Summed resident physical footprint in bytes across all live members of process group `pgid`.
+pub fn group_memory_bytes(pgid: u32) -> u64 {
+    group_pids(pgid).into_iter().filter_map(process_memory_bytes).fold(0u64, u64::saturating_add)
 }
 
 /// The live processes of group `pgid` with their start times: what identifies a group whose leader is gone.
@@ -776,6 +858,7 @@ fn spawn_with(how: How<'_>, spec: &Spawn) -> io::Result<Running> {
         members: Vec::new(),
         owner: Some(owner),
         remote_stop,
+        max_memory_bytes: default_max_memory_bytes(),
     };
     recorded(running, &pid_file)
 }
@@ -815,7 +898,24 @@ impl Running {
             members,
             owner,
             remote_stop: None,
+            max_memory_bytes: default_max_memory_bytes(),
         }
+    }
+
+    /// Configure the optional process-group memory limit checked during [`Running::wait`].
+    pub fn with_max_memory_bytes(mut self, max_memory_bytes: Option<u64>) -> Running {
+        self.max_memory_bytes = max_memory_bytes;
+        self
+    }
+
+    /// Update the optional process-group memory limit checked during [`Running::wait`].
+    pub fn set_max_memory_bytes(&mut self, max_memory_bytes: Option<u64>) {
+        self.max_memory_bytes = max_memory_bytes;
+    }
+
+    /// Current optional process-group memory limit in bytes.
+    pub fn max_memory_bytes(&self) -> Option<u64> {
+        self.max_memory_bytes
     }
 
     /// Ends the drop guard: the command's group is now somebody else's to stop.
@@ -925,7 +1025,18 @@ impl Running {
     }
 
     pub async fn wait(&mut self, cancel: &CancellationToken, deadline: Option<Duration>, max_bytes: u64) -> WaitEnd {
-        self.wait_with(cancel, deadline, max_bytes, false).await
+        self.wait_with(cancel, deadline, max_bytes, self.max_memory_bytes, false).await
+    }
+
+    /// Like [`Running::wait`], with an explicit optional process-group memory ceiling in bytes.
+    pub async fn wait_bounded(
+        &mut self,
+        cancel: &CancellationToken,
+        deadline: Option<Duration>,
+        max_bytes: u64,
+        max_memory_bytes: Option<u64>,
+    ) -> WaitEnd {
+        self.wait_with(cancel, deadline, max_bytes, max_memory_bytes, false).await
     }
 
     /// Like [`Running::wait`], but the command is over only when its whole process group is gone;
@@ -936,7 +1047,18 @@ impl Running {
         deadline: Option<Duration>,
         max_bytes: u64,
     ) -> WaitEnd {
-        self.wait_with(cancel, deadline, max_bytes, true).await
+        self.wait_with(cancel, deadline, max_bytes, self.max_memory_bytes, true).await
+    }
+
+    /// Like [`Running::wait_group`], with an explicit optional process-group memory ceiling in bytes.
+    pub async fn wait_group_bounded(
+        &mut self,
+        cancel: &CancellationToken,
+        deadline: Option<Duration>,
+        max_bytes: u64,
+        max_memory_bytes: Option<u64>,
+    ) -> WaitEnd {
+        self.wait_with(cancel, deadline, max_bytes, max_memory_bytes, true).await
     }
 
     async fn wait_with(
@@ -944,6 +1066,7 @@ impl Running {
         cancel: &CancellationToken,
         deadline: Option<Duration>,
         max_bytes: u64,
+        max_memory_bytes: Option<u64>,
         whole_group: bool,
     ) -> WaitEnd {
         let start = Instant::now();
@@ -965,7 +1088,13 @@ impl Running {
             if self.output_len() > max_bytes {
                 return WaitEnd::TooMuchOutput;
             }
-            let step = Duration::from_millis(if elapsed < Duration::from_secs(1) { 25 } else { 50 });
+            if let Some(limit_bytes) = max_memory_bytes {
+                let measured_bytes = group_memory_bytes(self.pid);
+                if measured_bytes > limit_bytes {
+                    return WaitEnd::TooMuchMemory { measured_bytes, limit_bytes };
+                }
+            }
+            let step = if elapsed < Duration::from_secs(1) { FAST_POLL } else { POLL };
             tokio::select! {
                 () = cancel.cancelled() => {}
                 () = tokio::time::sleep(step) => {}
@@ -1981,5 +2110,41 @@ mod tests {
         assert!(!recovered[0].left_running);
         assert!(!path.exists());
         tracked.over = true;
+    }
+
+    #[test]
+    fn linux_proc_memory_parsers_and_fact_format() {
+        let rollup = "00400000-7fff0000 ---p 00000000 00:00 0          [rollup]\nRss:               24576 kB\nPss:               12340 kB\nShared_Clean:      12236 kB\n";
+        assert_eq!(parse_smaps_rollup_pss_bytes(rollup), Some(12_340 * 1024));
+        assert_eq!(parse_smaps_rollup_pss_bytes("Rss: 100 kB\n"), None);
+        assert_eq!(parse_statm_rss_bytes("10000 2048 512 32 0 1500 0\n", 4096), Some(2048 * 4096));
+        assert_eq!(parse_statm_rss_bytes("10000\n", 4096), None);
+        assert_eq!(
+            memory_limit_fact(18 * 1024 * 1024 + 512, 8 * 1024 * 1024),
+            "killed: memory limit (19 MiB exceeded 8 MiB — harness guard, not target OOM evidence)"
+        );
+    }
+
+    #[tokio::test]
+    async fn process_group_memory_watchdog_detects_allocating_descendant() {
+        let f = fx();
+        let pidfile = f.pidfile();
+        let script = format!(
+            "(/bin/bash -c 'x=0123456789abcdef0123456789abcdef; for ((i=0; i<20; i++)); do x=\"$x$x\"; done; sleep 30') & echo $! > {}; wait",
+            pidfile.display()
+        );
+        let limit = 8 * 1024 * 1024;
+        let mut r = f.start(&script).with_max_memory_bytes(Some(limit));
+        let pids = read_pids(&pidfile, 1).await;
+        let end = r.wait(&never(), Some(Duration::from_secs(15)), u64::MAX).await;
+        match end {
+            WaitEnd::TooMuchMemory { measured_bytes, limit_bytes } => {
+                assert_eq!(limit_bytes, limit);
+                assert!(measured_bytes > limit, "measured {measured_bytes} <= {limit}");
+            }
+            other => panic!("expected TooMuchMemory, got {other:?}"),
+        }
+        r.terminate(Duration::from_secs(2)).await;
+        assert_gone(&pids).await;
     }
 }

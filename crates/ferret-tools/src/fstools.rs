@@ -39,9 +39,10 @@
 //! nothing once it has seen the cancellation.
 //!
 //! ## `read`
-//! A directory → error sentence suggesting `glob`. A missing file → error sentence; when files with
-//! a similar name exist in the same directory (edit distance ≤ 2, or same name ignoring case), name
-//! up to 3 of them. Otherwise: read the bytes, record them as seen, `view::store_text`, then exactly
+//! A directory → error sentence suggesting `glob`. A missing file → error sentence naming the deepest
+//! existing sandbox-readable ancestor directory (when an intermediate directory is missing or below the
+//! workspace root) and, when entries with a similar name exist in that directory (edit distance ≤ 2, or
+//! same name ignoring case), up to 3 of them. Otherwise: read the bytes, record them as seen, `view::store_text`, then exactly
 //! as `out_read` (window with `cfg.read_max_lines`, numbered lines, `max_line_chars` 20_000,
 //! `max_chars` = `ctx.view_chars`) and return `Body::View` of the stored text. Facts: the path as
 //! given, `view::range_fact(first, numbered.last, total)`, `view::ended_fact(numbered.last)` when the
@@ -760,11 +761,11 @@ fn list_dir(dir: File) -> std::io::Result<Vec<OsString>> {
 
 /// Names in the directory of `path` that are close to its file name. The directory is opened, and
 /// its names are read from that open directory only when `readable` accepts its real path.
-fn similar_names(path: &Path, readable: Readable<'_>) -> Vec<String> {
+pub(crate) fn similar_names(path: &Path, readable: Readable<'_>) -> Vec<String> {
     let (Some(dir), Some(name)) = (path.parent(), path.file_name().map(|n| n.to_string_lossy().into_owned())) else {
         return Vec::new();
     };
-    let flags = libc::O_DIRECTORY | libc::O_NONBLOCK;
+    let flags = libc::O_DIRECTORY | libc::O_NONBLOCK | libc::O_NOCTTY;
     let Ok(open) = std::fs::OpenOptions::new().read(true).custom_flags(flags).open(dir) else { return Vec::new() };
     if !real_path(open.as_fd()).is_ok_and(|real| readable(&real).is_ok()) {
         return Vec::new();
@@ -779,6 +780,64 @@ fn similar_names(path: &Path, readable: Readable<'_>) -> Vec<String> {
         .collect();
     near.sort();
     near.into_iter().take(3).map(|(_, n)| dir.join(n).display().to_string()).collect()
+}
+
+fn lexically_normalize_path(path: &Path) -> PathBuf {
+    use std::path::Component;
+    let mut out = PathBuf::new();
+    for comp in path.components() {
+        match comp {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                out.pop();
+            }
+            other => out.push(other.as_os_str()),
+        }
+    }
+    out
+}
+
+pub(crate) struct MissingPathHint {
+    pub deepest_dir: PathBuf,
+    pub parent_missing: bool,
+    pub similar: Vec<String>,
+}
+
+/// Walk `path.ancestors()` strictly inside sandbox-readable roots (`readable` + `open_dir_readable`
+/// on the opened descriptor's `real_path`) to locate the deepest existing readable directory and
+/// `similar_names` for the first missing segment. Returns `None` immediately if any ancestor lies
+/// outside `readable` or resolves through a link to an unreadable target.
+pub(crate) fn missing_path_hint(path: &Path, readable: Readable<'_>) -> Option<MissingPathHint> {
+    let normalized = lexically_normalize_path(path);
+    let mut probe = normalized.clone();
+    for (depth, ancestor) in normalized.ancestors().skip(1).enumerate() {
+        if ancestor.as_os_str().is_empty() || readable(ancestor).is_err() {
+            return None;
+        }
+        match crate::files::open_dir_readable(ancestor, readable) {
+            Ok(()) => {
+                let similar = similar_names(&probe, readable);
+                return Some(MissingPathHint {
+                    deepest_dir: ancestor.to_path_buf(),
+                    parent_missing: depth > 0,
+                    similar,
+                });
+            }
+            Err(NotOpened::Denied(_)) => return None,
+            Err(NotOpened::Io(_) | NotOpened::NotRegular(_)) => {
+                probe = ancestor.to_path_buf();
+            }
+        }
+    }
+    None
+}
+
+pub(crate) fn shown_relative_dir(dir: &Path, workspace: &Path) -> String {
+    match dir.strip_prefix(workspace) {
+        Ok(rel) if rel.as_os_str().is_empty() => ".".to_string(),
+        Ok(rel) => rel.display().to_string(),
+        Err(_) => dir.display().to_string(),
+    }
 }
 
 #[async_trait]
@@ -819,14 +878,27 @@ impl Tool for Read {
 
 /// Open the file `read` was asked for, once `readable` accepts the file opened, or say why it cannot
 /// be read.
-fn open_to_read(given: &str, path: &Path, readable: Readable<'_>) -> Result<(File, Metadata), Box<ToolOutput>> {
+fn open_to_read(
+    given: &str,
+    path: &Path,
+    workspace: &Path,
+    readable: Readable<'_>,
+) -> Result<(File, Metadata), Box<ToolOutput>> {
     let refusal = match open_readable(path, readable) {
         Ok(x) => return Ok(x),
         Err(NotOpened::Io(e)) if e.kind() == std::io::ErrorKind::NotFound => {
             let mut msg = format!("{given} does not exist.");
-            let near = similar_names(path, readable);
-            if !near.is_empty() {
-                msg.push_str(&format!(" Files with a similar name in that directory: {}.", near.join(", ")));
+            if let Some(hint) = missing_path_hint(path, readable) {
+                if hint.parent_missing || hint.deepest_dir != workspace {
+                    let shown = shown_relative_dir(&hint.deepest_dir, workspace);
+                    msg.push_str(&format!(" Deepest existing directory: `{shown}`."));
+                }
+                if !hint.similar.is_empty() {
+                    msg.push_str(&format!(
+                        " Files with a similar name in that directory: {}.",
+                        hint.similar.join(", ")
+                    ));
+                }
             }
             msg.push_str(" Check the path, or find the file with `glob`.");
             ToolOutput::error(msg)
@@ -867,7 +939,7 @@ fn read_content(
     end: Option<u64>,
     limits: ReadLimits,
 ) -> Worked {
-    let (file, meta) = match open_to_read(given, path, &readable_in(ctx)) {
+    let (file, meta) = match open_to_read(given, path, &ctx.workspace, &readable_in(ctx)) {
         Ok(x) => x,
         Err(refusal) => return (*refusal).into(),
     };
@@ -3538,5 +3610,30 @@ mod tests {
 
         let no_match = e.call("edit", json!({"path": "v.txt", "patch": "@@\n-missing\n+found"})).await;
         assert!(is_err(&no_match) && no_match.text.contains("could not be matched"), "{}", no_match.text);
+    }
+
+    #[tokio::test]
+    async fn enoent_hint_names_deepest_existing_sandbox_readable_ancestor_and_never_probes_denied_links() {
+        let dir = tempfile::tempdir().unwrap();
+        let (e, secret) = env_with_secret(&dir, "k.txt");
+        std::fs::create_dir_all(secret.join("secret_sub")).unwrap();
+        std::fs::create_dir_all(ws(&e, "src/auth/v1")).unwrap();
+        put(&e, "src/auth/v1/login.rs", b"fn login() {}\n");
+
+        let r = e.call("read", json!({"path": "src/auth/v2/deep/login.rs"})).await;
+        assert!(is_err(&r), "{}", r.text);
+        assert!(r.text.contains("Deepest existing directory: `src/auth`."), "{}", r.text);
+        assert!(r.text.contains("v1"), "{}", r.text);
+
+        // Symlink to unreadable directory must not act as an existence oracle for subdirectories inside it.
+        std::os::unix::fs::symlink(&secret, ws(&e, "leak")).unwrap();
+        let a = e.call("read", json!({"path": "leak/secret_sub/missing.txt"})).await;
+        let b = e.call("read", json!({"path": "leak/no_such_sub/missing.txt"})).await;
+        assert!(!a.text.contains("Deepest existing directory") && !a.text.contains("secret_sub\n"), "{}", a.text);
+        assert_eq!(
+            a.text.replace("secret_sub", "SUB"),
+            b.text.replace("no_such_sub", "SUB"),
+            "no existence oracle through unreadable symlink"
+        );
     }
 }

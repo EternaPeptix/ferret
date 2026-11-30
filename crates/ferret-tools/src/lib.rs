@@ -140,9 +140,9 @@ pub const META_IMAGES: &str = "\u{0}images";
 
 /// Meta `complete`: `false` when the result did not cover everything it was asked about; absent otherwise.
 pub const META_COMPLETE: &str = "complete";
-/// Meta `limits`: the short words (`cut`, `timeout`, `idle stop`, `output limit`, `net denied`,
-/// `unreadable skipped`, `search cap`, `child incomplete`) that say how. A tool may put its own words here;
-/// [`finalize`] adds the ones it can tell from the result and sets `complete`.
+/// Meta `limits`: the short words (`cut`, `timeout`, `idle stop`, `output limit`, `memory limit`,
+/// `net denied`, `unreadable skipped`, `search cap`, `child incomplete`) that say how. A tool may put
+/// its own words here; [`finalize`] adds the ones it can tell from the result and sets `complete`.
 pub const META_LIMITS: &str = "limits";
 /// Meta `net_denied`: how many proxy connections were denied during a `bash`/`box_exec` call.
 pub const META_NET_DENIED: &str = "net_denied";
@@ -775,6 +775,12 @@ fn finalize_plain(
         }
         if outcome_text.starts_with("stopped: output passed") {
             d.push("output limit");
+        }
+        if outcome_text == "stopped: memory limit"
+            || outcome_text.starts_with("killed: memory limit")
+            || facts.more.iter().any(|m| m.contains("killed: memory limit ("))
+        {
+            d.push("memory limit");
         }
         d
     };
