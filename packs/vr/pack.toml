@@ -3,6 +3,7 @@ description = "Vulnerability research on local and authorized targets: a researc
 default_role = "researcher"
 preamble = "harness.md"
 requires_restricted_network = true
+command_guard = "offensive"
 intercept = true
 
 # The engagement lead. Turns a broad scope into narrow experiments and hands them to scouts; does not
@@ -31,6 +32,7 @@ hidden_tools = ["out_read", "out_grep", "claim_update", "step", "wait", "conclud
 # establishes the primitive. Returns executed evidence or a blocker, never a narrative.
 [roles.scout]
 require_traffic = true
+max_steps = 40
 description = "Runs one experiment from the researcher and returns one atomic executed check with its conditions, the exact run, the observed response and a separate state check — or a blocker."
 prompt = "roles/scout.md"
 termination = "explicit"
@@ -52,6 +54,7 @@ description = "Checks a proposed scope against its programme page or tries to br
 prompt = "roles/judge.md"
 termination = "explicit"
 read_only = true
+max_steps = 15
 tools = [
   "bash", "job_wait", "job_list", "read", "glob", "grep", "out_read", "out_grep", "web_fetch",
   "ledger", "log_search", "security_query", "traffic_query", "traffic_diff",

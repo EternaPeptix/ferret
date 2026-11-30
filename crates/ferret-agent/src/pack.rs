@@ -44,12 +44,13 @@
 //! whitespace trimmed.
 //!
 //! ## Loading
-//! `Packs::load(dir)`: starts with the built-in `core` pack (embedded in the binary from
-//! `packs/core` of this repository via `include_str!`), then loads every sub-directory of `dir`
-//! that contains a `pack.toml`, in name order. A directory pack named `core` replaces the built-in
-//! one. A missing `dir` is not an error. Any invalid pack is an error naming the pack directory,
-//! the key or file, and what is wrong — the daemon refuses to start with a broken pack rather than
-//! run without it. `Packs::builtin()` is the built-in pack alone.
+//! `Packs::load(dir)`: starts with the built-in packs (`core`, `ctf`, `ctf-generalist`, `redteam`,
+//! `vr`, `webapp`, embedded in the binary from `packs/` of this repository via `include_str!`), then
+//! loads every sub-directory of `dir` that contains a `pack.toml`, in name order. A directory pack
+//! whose `name` matches a built-in pack replaces that built-in one; two directory packs with the same
+//! `name` are an error. A missing `dir` is not an error. Any invalid pack is an error naming the pack
+//! directory, the key or file, and what is wrong — the daemon refuses to start with a broken pack
+//! rather than run without it. `Packs::builtin()` returns the built-in packs alone.
 //!
 //! `Packs::role(pack, role)`: `pack` defaults to `core`; `role` defaults to the pack's
 //! `default_role`. An unknown name is an error listing the names that exist.
@@ -286,7 +287,8 @@ fn project_instructions_section(files: &[ProjectInstruction]) -> String {
 
 const CORE_TOML: &str = include_str!("../../../packs/core/pack.toml");
 const CORE_PREAMBLE: &str = include_str!("../../../packs/core/harness.md");
-const CORE_FILES: [(&str, &str); 4] = [
+const CORE_FILES: [(&str, &str); 5] = [
+    ("harness.md", CORE_PREAMBLE),
     ("roles/lead.md", include_str!("../../../packs/core/roles/lead.md")),
     ("roles/worker.md", include_str!("../../../packs/core/roles/worker.md")),
     ("roles/verifier.md", include_str!("../../../packs/core/roles/verifier.md")),
@@ -302,6 +304,51 @@ const WEBAPP_FILES: [(&str, &str); 6] = [
     ("roles/authz_tester.md", include_str!("../../../packs/webapp/roles/authz_tester.md")),
     ("roles/exploit_worker.md", include_str!("../../../packs/webapp/roles/exploit_worker.md")),
     ("roles/triage_judge.md", include_str!("../../../packs/webapp/roles/triage_judge.md")),
+];
+
+const VR_TOML: &str = include_str!("../../../packs/vr/pack.toml");
+const VR_PREAMBLE: &str = include_str!("../../../packs/vr/harness.md");
+const VR_FILES: [(&str, &str); 5] = [
+    ("harness.md", VR_PREAMBLE),
+    ("roles/researcher.md", include_str!("../../../packs/vr/roles/researcher.md")),
+    ("roles/scout.md", include_str!("../../../packs/vr/roles/scout.md")),
+    ("roles/judge.md", include_str!("../../../packs/vr/roles/judge.md")),
+    ("roles/chat.md", include_str!("../../../packs/vr/roles/chat.md")),
+];
+
+const CTF_TOML: &str = include_str!("../../../packs/ctf/pack.toml");
+const CTF_PREAMBLE: &str = include_str!("../../../packs/ctf/harness.md");
+const CTF_FILES: [(&str, &str); 8] = [
+    ("harness.md", CTF_PREAMBLE),
+    ("roles/dispatcher.md", include_str!("../../../packs/ctf/roles/dispatcher.md")),
+    ("roles/solver.md", include_str!("../../../packs/ctf/roles/solver.md")),
+    ("roles/web_solver.md", include_str!("../../../packs/ctf/roles/web_solver.md")),
+    ("roles/binary_solver.md", include_str!("../../../packs/ctf/roles/binary_solver.md")),
+    ("roles/crypto_solver.md", include_str!("../../../packs/ctf/roles/crypto_solver.md")),
+    ("roles/observer.md", include_str!("../../../packs/ctf/roles/observer.md")),
+    ("roles/flag_judge.md", include_str!("../../../packs/ctf/roles/flag_judge.md")),
+];
+
+const CTF_GENERALIST_TOML: &str = include_str!("../../../packs/ctf-generalist/pack.toml");
+const CTF_GENERALIST_PREAMBLE: &str = include_str!("../../../packs/ctf-generalist/harness.md");
+const CTF_GENERALIST_FILES: [(&str, &str); 5] = [
+    ("harness.md", CTF_GENERALIST_PREAMBLE),
+    ("roles/dispatcher.md", include_str!("../../../packs/ctf-generalist/roles/dispatcher.md")),
+    ("roles/solver.md", include_str!("../../../packs/ctf-generalist/roles/solver.md")),
+    ("roles/observer.md", include_str!("../../../packs/ctf-generalist/roles/observer.md")),
+    ("roles/flag_judge.md", include_str!("../../../packs/ctf-generalist/roles/flag_judge.md")),
+];
+
+const REDTEAM_TOML: &str = include_str!("../../../packs/redteam/pack.toml");
+const REDTEAM_PREAMBLE: &str = include_str!("../../../packs/redteam/harness.md");
+const REDTEAM_FILES: [(&str, &str); 7] = [
+    ("harness.md", REDTEAM_PREAMBLE),
+    ("roles/commander.md", include_str!("../../../packs/redteam/roles/commander.md")),
+    ("roles/recon_operator.md", include_str!("../../../packs/redteam/roles/recon_operator.md")),
+    ("roles/tactical_operator.md", include_str!("../../../packs/redteam/roles/tactical_operator.md")),
+    ("roles/lateral_operator.md", include_str!("../../../packs/redteam/roles/lateral_operator.md")),
+    ("roles/observer.md", include_str!("../../../packs/redteam/roles/observer.md")),
+    ("roles/op_judge.md", include_str!("../../../packs/redteam/roles/op_judge.md")),
 ];
 
 #[derive(Deserialize)]
@@ -594,37 +641,32 @@ fn parse_pack(
     })
 }
 
-fn builtin_pack() -> Result<Pack, String> {
+fn builtin_embedded(label: &str, toml: &str, preamble: &str, files: &[(&str, &str)]) -> Result<Pack, String> {
     let read = |rel: &str| -> Result<String, String> {
         let rel = rel.strip_prefix("./").unwrap_or(rel);
-        CORE_FILES
+        files
             .iter()
             .find(|(p, _)| *p == rel)
             .map(|(_, t)| (*t).to_string())
-            .ok_or_else(|| format!("pack <built-in core>: file {rel} is not embedded in the binary"))
+            .ok_or_else(|| format!("pack {label}: file {rel} is not embedded in the binary"))
     };
-    parse_pack("<built-in core>", CORE_TOML, CORE_PREAMBLE, &read)
-}
-
-fn builtin_webapp_pack() -> Result<Pack, String> {
-    let read = |rel: &str| -> Result<String, String> {
-        let rel = rel.strip_prefix("./").unwrap_or(rel);
-        WEBAPP_FILES
-            .iter()
-            .find(|(p, _)| *p == rel)
-            .map(|(_, t)| (*t).to_string())
-            .ok_or_else(|| format!("pack <built-in webapp>: file {rel} is not embedded in the binary"))
-    };
-    parse_pack("<built-in webapp>", WEBAPP_TOML, WEBAPP_PREAMBLE, &read)
+    parse_pack(label, toml, preamble, &read)
 }
 
 impl Packs {
     pub fn builtin() -> Result<Packs, String> {
-        let core = builtin_pack()?;
-        let webapp = builtin_webapp_pack()?;
         let mut packs = BTreeMap::new();
-        packs.insert(core.name.clone(), core);
-        packs.insert(webapp.name.clone(), webapp);
+        for (label, toml, preamble, files) in [
+            ("<built-in core>", CORE_TOML, CORE_PREAMBLE, &CORE_FILES[..]),
+            ("<built-in ctf>", CTF_TOML, CTF_PREAMBLE, &CTF_FILES[..]),
+            ("<built-in ctf-generalist>", CTF_GENERALIST_TOML, CTF_GENERALIST_PREAMBLE, &CTF_GENERALIST_FILES[..]),
+            ("<built-in redteam>", REDTEAM_TOML, REDTEAM_PREAMBLE, &REDTEAM_FILES[..]),
+            ("<built-in vr>", VR_TOML, VR_PREAMBLE, &VR_FILES[..]),
+            ("<built-in webapp>", WEBAPP_TOML, WEBAPP_PREAMBLE, &WEBAPP_FILES[..]),
+        ] {
+            let pack = builtin_embedded(label, toml, preamble, files)?;
+            packs.insert(pack.name.clone(), pack);
+        }
         Ok(Packs { packs })
     }
 
@@ -800,7 +842,17 @@ mod tests {
     #[test]
     fn builtin_loads() {
         let p = Packs::builtin().unwrap();
-        assert_eq!(p.names(), vec!["core".to_string(), "webapp".to_string()]);
+        assert_eq!(
+            p.names(),
+            vec![
+                "core".to_string(),
+                "ctf".to_string(),
+                "ctf-generalist".to_string(),
+                "redteam".to_string(),
+                "vr".to_string(),
+                "webapp".to_string(),
+            ]
+        );
         let core = p.get("core").unwrap();
         for r in ["lead", "worker", "verifier", "chat"] {
             assert!(!core.roles[r].prompt.is_empty());
@@ -811,6 +863,22 @@ mod tests {
         assert!(core.roles["lead"].verify_finish);
         assert_eq!(core.roles["lead"].verifier.as_deref(), Some("verifier"));
         assert_eq!(p.role(None, None).unwrap().name, "lead");
+
+        for sec in ["ctf", "ctf-generalist", "redteam", "vr", "webapp"] {
+            let pack = p.get(sec).unwrap();
+            assert!(pack.requires_restricted_network, "{sec} should require restricted network");
+            assert!(pack.command_guard, "{sec} should enable offensive command_guard");
+            assert!(!pack.preamble.is_empty(), "{sec} preamble empty");
+            for (rname, role) in &pack.roles {
+                assert!(!role.prompt.is_empty(), "{sec}/{rname} prompt empty");
+            }
+        }
+
+        let vr = p.get("vr").unwrap();
+        assert_eq!(vr.default_role, "researcher");
+        assert_eq!(vr.roles["scout"].max_steps, Some(40));
+        assert_eq!(vr.roles["judge"].max_steps, Some(15));
+        assert!(!vr.roles["scout"].prompt.contains("Mark it `execution`"));
 
         let webapp = p.get("webapp").unwrap();
         assert_eq!(webapp.default_role, "lead");
@@ -826,13 +894,25 @@ mod tests {
         assert!(webapp.roles["triage_judge"].read_only);
         assert_eq!(webapp.roles["lead"].verifier.as_deref(), Some("triage_judge"));
         p.check_tools(&crate::rtools::known_tools()).unwrap();
+        p.check_profiles(&BTreeMap::new()).unwrap();
     }
 
     #[test]
     fn directory_pack_loads_with_defaults() {
         let d = mk(GOOD);
         let p = Packs::load(d.path()).unwrap();
-        assert_eq!(p.names(), vec!["core".to_string(), "mine".to_string(), "webapp".to_string()]);
+        assert_eq!(
+            p.names(),
+            vec![
+                "core".to_string(),
+                "ctf".to_string(),
+                "ctf-generalist".to_string(),
+                "mine".to_string(),
+                "redteam".to_string(),
+                "vr".to_string(),
+                "webapp".to_string(),
+            ]
+        );
         let a = p.role(Some("mine"), None).unwrap();
         assert_eq!(a.prompt, "Role A.");
         assert_eq!(a.termination, Termination::Explicit);
@@ -868,7 +948,10 @@ mod tests {
     #[test]
     fn missing_dir_is_fine_and_core_can_be_replaced() {
         let d = tempfile::tempdir().unwrap();
-        assert_eq!(Packs::load(&d.path().join("nope")).unwrap().names(), vec!["core", "webapp"]);
+        assert_eq!(
+            Packs::load(&d.path().join("nope")).unwrap().names(),
+            vec!["core", "ctf", "ctf-generalist", "redteam", "vr", "webapp"]
+        );
         let c = d.path().join("c");
         fs::create_dir(&c).unwrap();
         fs::write(
@@ -878,10 +961,23 @@ mod tests {
         .unwrap();
         fs::write(c.join("x.md"), "X").unwrap();
         fs::write(c.join("p.md"), "Pre\n").unwrap();
+        // Disk packs can also override embedded security packs such as `vr`.
+        let v = d.path().join("custom-vr");
+        fs::create_dir(&v).unwrap();
+        fs::write(
+            v.join("pack.toml"),
+            "name=\"vr\"\ndefault_role=\"custom_lead\"\npreamble=\"vp.md\"\n[roles.custom_lead]\nprompt=\"vl.md\"\ntools=[\"read\"]\n",
+        )
+        .unwrap();
+        fs::write(v.join("vl.md"), "Custom VR lead").unwrap();
+        fs::write(v.join("vp.md"), "Custom VR preamble\n").unwrap();
         let p = Packs::load(d.path()).unwrap();
         let core = p.get("core").unwrap();
         assert_eq!(core.roles.keys().collect::<Vec<_>>(), vec!["x"]);
         assert_eq!(core.preamble, "Pre");
+        let vr = p.get("vr").unwrap();
+        assert_eq!(vr.roles.keys().collect::<Vec<_>>(), vec!["custom_lead"]);
+        assert_eq!(vr.preamble, "Custom VR preamble");
         // dirs without pack.toml are ignored
         fs::create_dir(d.path().join("empty")).unwrap();
         assert!(Packs::load(d.path()).is_ok());

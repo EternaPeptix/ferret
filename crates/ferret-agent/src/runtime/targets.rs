@@ -363,13 +363,16 @@ impl Inner {
     }
 }
 
-/// Curated vulnerability-class tokens used when a finding has no explicit CWE.
+/// Curated vulnerability-class tokens used when a finding has no explicit CWE (aligned with
+/// `ferret_core::security_state` and `ferret_core::sarif`).
 const VULN_CLASS_TOKENS: &[(&str, &str)] = &[
     ("missing authentication", "missing_authentication"),
     ("missing authorization", "missing_authorization"),
     ("broken access control", "broken_access_control"),
     ("incorrect authorization", "incorrect_authorization"),
     ("default credentials", "default_credentials"),
+    ("default admin", "default_credentials"),
+    ("default password", "default_credentials"),
     ("hardcoded credentials", "hardcoded_credentials"),
     ("hardcoded secret", "hardcoded_secret"),
     ("hardcoded password", "hardcoded_password"),
@@ -385,12 +388,27 @@ const VULN_CLASS_TOKENS: &[(&str, &str)] = &[
     ("ssti", "template_injection"),
     ("xpath injection", "xpath_injection"),
     ("ldap injection", "ldap_injection"),
+    ("log injection", "log_injection"),
+    ("header injection", "header_injection"),
+    ("crlf injection", "header_injection"),
+    ("csv injection", "csv_injection"),
+    ("prompt injection", "prompt_injection"),
     ("deserialization", "deserialization"),
+    ("buffer overflow", "buffer_overflow"),
+    ("heap overflow", "buffer_overflow"),
+    ("stack overflow", "buffer_overflow"),
+    ("use after free", "use_after_free"),
+    ("use-after-free", "use_after_free"),
+    ("out of bounds", "out_of_bounds"),
+    ("out-of-bounds", "out_of_bounds"),
+    ("integer overflow", "integer_overflow"),
+    ("null pointer", "null_pointer_dereference"),
     ("ssrf", "ssrf"),
     ("server-side request forgery", "ssrf"),
     ("xss", "xss"),
     ("cross-site scripting", "xss"),
     ("csrf", "csrf"),
+    ("xml external entity", "xxe"),
     ("xxe", "xxe"),
     ("race condition", "race_condition"),
     ("toctou", "race_condition"),
@@ -399,8 +417,39 @@ const VULN_CLASS_TOKENS: &[(&str, &str)] = &[
     ("idor", "idor"),
     ("bola", "bola"),
     ("bfla", "bfla"),
+    ("cross-tenant", "tenant_bypass"),
+    ("cross-project", "tenant_bypass"),
+    ("tenant bypass", "tenant_bypass"),
     ("auth bypass", "auth_bypass"),
+    ("rate limiting", "missing_rate_limiting"),
+    ("rate limit", "missing_rate_limiting"),
+    ("weak cryptography", "weak_cryptography"),
+    ("weak hash", "weak_cryptography"),
+    ("weak random", "weak_cryptography"),
+    ("insecure random", "weak_cryptography"),
+    ("tls verification", "improper_certificate_validation"),
+    ("certificate verification", "improper_certificate_validation"),
+    ("regex denial of service", "redos"),
+    ("redos", "redos"),
+    ("denial of service", "denial_of_service"),
+    ("supply chain", "supply_chain"),
 ];
+
+/// Select the sink `CodeLocation` (last location whose `label` contains `"sink"` case-insensitively),
+/// else `code_locations.last()` so source traces ordered entrypoint -> propagation -> sink deduplicate
+/// on the vulnerable sink rather than on shared entrypoints.
+fn select_sink_or_last(code_locations: &[CodeLocation]) -> Option<&CodeLocation> {
+    code_locations
+        .iter()
+        .rfind(|loc| loc.label.as_deref().is_some_and(|l| l.to_ascii_lowercase().contains("sink")))
+        .or_else(|| code_locations.last())
+}
+
+fn format_code_sink(loc: &CodeLocation) -> String {
+    let file = ferret_core::security_state::validate_relative_posix_path(&loc.file)
+        .unwrap_or_else(|_| loc.file.trim().to_string());
+    format!("{file}:{}", loc.start_line)
+}
 
 /// Compute the 3-axis `(vuln_class, surface, param_or_sink)` tuple shared by `GraphLine::SecurityFinding`
 /// writes and cross-mission `TargetStore::find_duplicate_findings` lookups.
@@ -412,7 +461,14 @@ pub(crate) fn finding_dedup_axes(
     code_locations: &[CodeLocation],
 ) -> (String, String, String) {
     let vuln_class = if let Some(raw) = cwe.map(str::trim).filter(|s| !s.is_empty()) {
-        raw.to_string()
+        let digits: String = raw.chars().filter(char::is_ascii_digit).collect();
+        if !digits.is_empty() {
+            let trimmed = digits.trim_start_matches('0');
+            let canon = if trimmed.is_empty() { "0" } else { trimmed };
+            format!("cwe_{canon}")
+        } else {
+            raw.to_string()
+        }
     } else {
         let low = title.to_ascii_lowercase();
         VULN_CLASS_TOKENS
@@ -460,7 +516,14 @@ pub(crate) fn finding_dedup_axes(
             }
         }
         Some(ep) => ep.split(['?', '#']).next().unwrap_or(ep).to_string(),
-        None => target.trim().to_string(),
+        None => {
+            let t = target.trim();
+            if !code_locations.is_empty() && url::Url::parse(t).is_err() {
+                "workspace".to_string()
+            } else {
+                t.to_string()
+            }
+        }
     };
 
     let param_or_sink = if let Some(ep) = raw_ep {
@@ -476,13 +539,13 @@ pub(crate) fn finding_dedup_axes(
             keys.sort();
             keys.dedup();
             keys.join(",")
-        } else if let Some(loc) = code_locations.first() {
-            format!("{}:{}", loc.file.trim(), loc.start_line)
+        } else if let Some(loc) = select_sink_or_last(code_locations) {
+            format_code_sink(loc)
         } else {
             String::new()
         }
-    } else if let Some(loc) = code_locations.first() {
-        format!("{}:{}", loc.file.trim(), loc.start_line)
+    } else if let Some(loc) = select_sink_or_last(code_locations) {
+        format_code_sink(loc)
     } else {
         String::new()
     };
@@ -693,5 +756,55 @@ fn security_lines(l: &mut Lines, op: &SecurityOp, state: &LedgerState) {
             }
         }
         _ => {}
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn loc(file: &str, start_line: u32, label: Option<&str>) -> CodeLocation {
+        CodeLocation {
+            file: file.into(),
+            start_line,
+            end_line: start_line,
+            snippet: None,
+            label: label.map(str::to_string),
+            fix_before: None,
+            fix_after: None,
+        }
+    }
+
+    #[test]
+    fn finding_dedup_axes_normalizes_cwe_memory_classes_workspace_and_sink_last() {
+        // CWE-089 and CWE-89 normalize identically to `cwe_89`.
+        let a = finding_dedup_axes(Some("CWE-089"), "Query issue", "https://api.acme.test", Some("/v1/q"), &[]);
+        let b = finding_dedup_axes(Some("CWE-89"), "Other title", "https://api.acme.test", Some("/v1/q"), &[]);
+        assert_eq!(a, ("cwe_89".into(), "https://api.acme.test/v1/q".into(), String::new()));
+        assert_eq!(a, b);
+
+        // Memory-safety and SARIF classes match when CWE is omitted; workspace constant + sink-last apply.
+        let trace_labeled = vec![
+            loc("./src/api/entry.c", 12, Some("entrypoint")),
+            loc("src/core/decode.c", 88, Some("vulnerable sink")),
+            loc("src/core/cleanup.c", 140, Some("post")),
+        ];
+        let (cls1, surf1, sink1) = finding_dedup_axes(
+            None,
+            "Heap Buffer Overflow in frame decoder",
+            "src/api/entry.c",
+            None,
+            &trace_labeled,
+        );
+        assert_eq!((cls1.as_str(), surf1.as_str(), sink1.as_str()), ("buffer_overflow", "workspace", "src/core/decode.c:88"));
+
+        // Without an explicit `sink` label, falls back to `code_locations.last()`, not `.first()`.
+        let trace_unlabeled = vec![loc("src/cli.c", 25, None), loc("./src/alloc.c", 204, None)];
+        let (cls2, surf2, sink2) =
+            finding_dedup_axes(None, "Use After Free on teardown", "./src/cli.c", None, &trace_unlabeled);
+        assert_eq!((cls2.as_str(), surf2.as_str(), sink2.as_str()), ("use_after_free", "workspace", "src/alloc.c:204"));
+
+        let (cls3, _, _) = finding_dedup_axes(None, "Out of bounds read in table", "local workspace", None, &trace_unlabeled);
+        assert_eq!(cls3, "out_of_bounds");
     }
 }

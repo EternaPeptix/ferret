@@ -47,6 +47,10 @@
 //!      {shape(action)}. Nothing was recorded."
 //!    - D2 batch element: "Operation {i} of {n} in the batch ({action}): correct it before retrying:
 //!      {serde error}. {action} takes {shape(action)}. Nothing was recorded."
+//!    - When `{serde error}` is an `unknown variant` naming expected enum variants, `sanitize` adds
+//!      `(did you mean \`{hint}\`?)` from `suggest_enum_value` (synonyms, binary-enum negation
+//!      complement, and bounded edit distance, strictly vetoed by `negation_forbids` and
+//!      `ENUM_ANTONYMS` so negations/antonyms never suggest their affirmative opposite).
 //!
 //! Strings quoted back into a note or a refusal are cut to 80 characters on a character boundary
 //! (with "…" appended when cut). A locator holding URL user information (`user@` or `user:pass@`)
@@ -293,7 +297,10 @@ fn refuse(p: &str, message: &str) -> String {
 }
 
 /// A serde error without any string value it would echo (a wrongly placed secret must not come back).
+/// When serde reports `unknown variant \`x\`, expected one of \`a\`, \`b\`, …`, appends a veto-checked
+/// `(did you mean \`y\`?)` hint only when [`suggest_enum_value`] finds a safe match.
 fn sanitize(error: &str) -> String {
+    let hint = extract_unknown_variant_hint(error);
     let mut text = error.to_string();
     if let Ok(re) = regex::Regex::new(r#"string "(?:[^"\\]|\\.)*""#) {
         text = re.replace_all(&text, "a string").into_owned();
@@ -303,11 +310,28 @@ fn sanitize(error: &str) -> String {
             .replace_all(&text, |c: &regex::Captures<'_>| {
                 let kind = c.get(1).map_or("", |m| m.as_str());
                 let name = c.get(2).map_or("", |m| m.as_str());
-                format!("unknown {kind} `{}`", cut(name, 40))
+                match (kind, &hint) {
+                    ("variant", Some(suggested)) => {
+                        format!("unknown variant `{}` (did you mean `{suggested}`?)", cut(name, 40))
+                    }
+                    _ => format!("unknown {kind} `{}`", cut(name, 40)),
+                }
             })
             .into_owned();
     }
     cut(&text, 400)
+}
+
+fn extract_unknown_variant_hint(error: &str) -> Option<String> {
+    let (_, after_variant) = error.split_once("unknown variant `")?;
+    let (submitted, rest) = after_variant.split_once('`')?;
+    let (_, expected_part) = rest.split_once("expected ")?;
+    let expected_clause = expected_part.split('.').next().unwrap_or(expected_part);
+    let permitted: Vec<&str> = expected_clause.split('`').skip(1).step_by(2).collect();
+    if permitted.is_empty() {
+        return None;
+    }
+    suggest_enum_value(submitted, &permitted).map(str::to_string)
 }
 
 fn decode(value: Value, action: &str, loc: Loc) -> Result<SecurityOp, String> {
@@ -755,6 +779,182 @@ fn normalize_conditions_action(
     Ok(())
 }
 
+const ENUM_SYNONYMS: &[(&str, &str)] = &[
+    ("moderate", "medium"),
+    ("very high", "high"),
+    ("very_high", "high"),
+    ("informational", "info"),
+    ("none", "info"),
+    ("retracted", "withdrawn"),
+    ("revoked", "withdrawn"),
+    ("needs_followup", "needs_follow_up"),
+    ("follow_up", "needs_follow_up"),
+    ("na", "not_applicable"),
+    ("n/a", "not_applicable"),
+    ("source", "entrypoint"),
+    ("not confirmed", "rejected"),
+    ("not_confirmed", "rejected"),
+    ("not duplicate", "distinct"),
+    ("not_duplicate", "distinct"),
+];
+
+const ENUM_ANTONYMS: &[(&str, &str)] = &[
+    ("source", "sink"),
+    ("sink", "source"),
+    ("unconfirmed", "confirmed"),
+    ("not confirmed", "confirmed"),
+    ("not_confirmed", "confirmed"),
+    ("not duplicate", "duplicate"),
+    ("not_duplicate", "duplicate"),
+    ("no_follow_up", "needs_follow_up"),
+    ("no_followup", "needs_follow_up"),
+    ("no follow up", "needs_follow_up"),
+    ("no follow-up", "needs_follow_up"),
+    ("not_needs_follow_up", "needs_follow_up"),
+    ("untested", "tested"),
+    ("not_tested", "tested"),
+    ("not tested", "tested"),
+    ("unreported", "reported"),
+    ("not_reported", "reported"),
+    ("not reported", "reported"),
+    ("not_ruled_out", "ruled_out"),
+    ("not ruled out", "ruled_out"),
+    ("inactive", "active"),
+    ("not_active", "active"),
+    ("not active", "active"),
+    ("ignore", "no_ignore"),
+    ("no_ignore", "ignore"),
+];
+
+const NEGATION_PREFIXES: &[&str] = &[
+    "not_a_", "not a ", "not-a-", "is_not_", "is not ", "isnt_", "isn't_", "isnt ", "not_", "not ",
+    "not-", "non_", "non-", "non", "no_", "no ", "no-", "un_", "un-", "un",
+];
+
+fn norm_enum_token(s: &str) -> String {
+    s.trim().to_ascii_lowercase()
+}
+
+fn fold_enum_sep(s: &str) -> String {
+    norm_enum_token(s)
+        .replace('-', "_")
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join("_")
+}
+
+fn edit_distance(a: &str, b: &str) -> usize {
+    let b_chars: Vec<char> = b.chars().collect();
+    let mut prev: Vec<usize> = (0..=b_chars.len()).collect();
+    for (i, ca) in a.chars().enumerate() {
+        let mut cur = Vec::with_capacity(b_chars.len() + 1);
+        cur.push(i + 1);
+        for (j, cb) in b_chars.iter().enumerate() {
+            let sub = prev.get(j).copied().unwrap_or(0) + usize::from(ca != *cb);
+            let del = prev.get(j + 1).copied().unwrap_or(0) + 1;
+            let ins = cur.get(j).copied().unwrap_or(0) + 1;
+            cur.push(sub.min(del).min(ins));
+        }
+        prev = cur;
+    }
+    prev.last().copied().unwrap_or(0)
+}
+
+fn negated_value<'a>(submitted: &str, permitted: &[&'a str]) -> Option<&'a str> {
+    let needle = norm_enum_token(submitted);
+    let stem = NEGATION_PREFIXES
+        .iter()
+        .find_map(|prefix| needle.strip_prefix(prefix))?
+        .trim_start_matches(['_', '-', ' ']);
+    if stem.is_empty() {
+        return None;
+    }
+    let stem_fold = fold_enum_sep(stem);
+    permitted.iter().copied().find(|value| edit_distance(&stem_fold, &fold_enum_sep(value)) <= 2)
+}
+
+/// True when `submitted` negates `candidate` (or `candidate` negates `submitted`, e.g. `ignore` vs `no_ignore`).
+pub(crate) fn negation_forbids(submitted: &str, candidate: &str, permitted: &[&str]) -> bool {
+    if negated_value(submitted, permitted).is_some_and(|neg| neg.eq_ignore_ascii_case(candidate)) {
+        return true;
+    }
+    negated_value(candidate, &[submitted]).is_some_and(|neg| neg.eq_ignore_ascii_case(submitted))
+}
+
+/// True when suggesting or normalizing `submitted` -> `candidate` is explicitly vetoed as an antonym.
+pub(crate) fn is_enum_vetoed(submitted: &str, candidate: &str) -> bool {
+    let sub_norm = norm_enum_token(submitted);
+    let sub_fold = fold_enum_sep(submitted);
+    let cand_norm = norm_enum_token(candidate);
+    let cand_fold = fold_enum_sep(candidate);
+    ENUM_ANTONYMS.iter().any(|(k, forbidden)| {
+        (*k == sub_norm.as_str() || *k == sub_fold.as_str())
+            && (*forbidden == cand_norm.as_str() || *forbidden == cand_fold.as_str())
+    })
+}
+
+fn dictionary_suggestion<'a>(submitted: &str, permitted: &[&'a str]) -> Option<&'a str> {
+    let sub_norm = norm_enum_token(submitted);
+    let sub_fold = fold_enum_sep(submitted);
+    ENUM_SYNONYMS
+        .iter()
+        .filter(|(k, _)| *k == sub_norm.as_str() || *k == sub_fold.as_str())
+        .filter_map(|(_, target)| permitted.iter().copied().find(|p| p.eq_ignore_ascii_case(target)))
+        .find(|cand| !is_enum_vetoed(submitted, cand) && !negation_forbids(submitted, cand, permitted))
+}
+
+fn negation_complement<'a>(submitted: &str, permitted: &[&'a str]) -> Option<&'a str> {
+    if permitted.len() != 2 {
+        return None;
+    }
+    let negated = negated_value(submitted, permitted)?;
+    permitted
+        .iter()
+        .copied()
+        .find(|v| !v.eq_ignore_ascii_case(negated) && !is_enum_vetoed(submitted, v))
+}
+
+/// Suggest a permitted enum value for `submitted`, consulting curated synonyms, binary-enum negation
+/// complements, and bounded lexical matching while strictly vetoing negations and antonyms.
+pub(crate) fn suggest_enum_value<'a>(submitted: &str, permitted: &[&'a str]) -> Option<&'a str> {
+    let sub_fold = fold_enum_sep(submitted);
+    if sub_fold.is_empty() {
+        return None;
+    }
+    if let Some(exact) = permitted.iter().copied().find(|p| fold_enum_sep(p) == sub_fold) {
+        if !is_enum_vetoed(submitted, exact) && !negation_forbids(submitted, exact, permitted) {
+            return Some(exact);
+        }
+    }
+    if let Some(syn) = dictionary_suggestion(submitted, permitted) {
+        return Some(syn);
+    }
+    if let Some(comp) = negation_complement(submitted, permitted) {
+        return Some(comp);
+    }
+    let allowed_cands: Vec<&'a str> = permitted
+        .iter()
+        .copied()
+        .filter(|cand| !is_enum_vetoed(submitted, cand) && !negation_forbids(submitted, cand, permitted))
+        .collect();
+    let mut best: Option<(&'a str, usize, bool)> = None;
+    for cand in allowed_cands {
+        let cf = fold_enum_sep(cand);
+        let dist = edit_distance(&sub_fold, &cf);
+        let contained = (sub_fold.len() >= 4 && cf.contains(&sub_fold)) || (cf.len() >= 4 && sub_fold.contains(&cf));
+        if dist > 2 && !contained {
+            continue;
+        }
+        match best {
+            None => best = Some((cand, dist, false)),
+            Some((_, prev_dist, _)) if dist < prev_dist => best = Some((cand, dist, false)),
+            Some((prev_cand, prev_dist, _)) if dist == prev_dist => best = Some((prev_cand, prev_dist, true)),
+            Some(_) => {}
+        }
+    }
+    best.and_then(|(cand, _, tied)| (!tied).then_some(cand))
+}
+
 /// Normalize near-miss fields for `coverage_record` and `coverage_update`.
 fn normalize_coverage_action(m: &mut Map<String, Value>, action: &str, l: &str, notes: &mut Vec<String>) {
     if action == "coverage_update" && !m.contains_key("id") {
@@ -775,24 +975,20 @@ fn normalize_coverage_action(m: &mut Map<String, Value>, action: &str, l: &str, 
             }
         }
     }
+    const OUTCOMES: &[&str] = &["reported", "no_issue_found", "ruled_out", "not_applicable", "needs_follow_up"];
     if let Some(raw) = m.get("outcome").and_then(Value::as_str).map(str::to_string) {
-        let norm = raw
-            .trim()
-            .to_ascii_lowercase()
-            .replace('-', "_")
-            .split_whitespace()
-            .collect::<Vec<_>>()
-            .join("_");
-        let canonical = match norm.as_str() {
-            "reported" | "no_issue_found" | "ruled_out" | "not_applicable" | "needs_follow_up" => Some(norm),
-            "needs_followup" | "follow_up" => Some("needs_follow_up".to_string()),
-            "na" | "n/a" => Some("not_applicable".to_string()),
-            _ => None,
-        };
-        if let Some(canon) = canonical {
-            if canon != raw {
-                m.insert("outcome".into(), Value::String(canon.clone()));
-                notes.push(format!("In {l}, outcome `{}` was read as `{canon}`.", cut(&raw, QUOTE)));
+        if !is_enum_vetoed(&raw, &fold_enum_sep(&raw)) {
+            let folded = fold_enum_sep(&raw);
+            let canonical = OUTCOMES
+                .iter()
+                .copied()
+                .find(|o| *o == folded.as_str() && !negation_forbids(&raw, o, OUTCOMES) && !is_enum_vetoed(&raw, o))
+                .or_else(|| dictionary_suggestion(&raw, OUTCOMES));
+            if let Some(canon) = canonical {
+                if canon != raw {
+                    m.insert("outcome".into(), Value::String(canon.to_string()));
+                    notes.push(format!("In {l}, outcome `{}` was read as `{canon}`.", cut(&raw, QUOTE)));
+                }
             }
         }
     }
@@ -821,23 +1017,21 @@ fn normalize_finding_fields(w: &mut Map<String, Value>, is_update: bool, l: &str
         ("confidence", &["high", "medium", "low"][..]),
         ("fix_effort", &["trivial", "low", "medium", "high"][..]),
         ("status", &["active", "withdrawn"][..]),
+        ("severity", &["critical", "high", "medium", "low", "info"][..]),
     ] {
         if let Some(raw) = w.get(field).and_then(Value::as_str).map(str::to_string) {
-            let norm = raw.trim().to_ascii_lowercase();
-            if norm != raw && allowed.contains(&norm.as_str()) {
-                w.insert(field.into(), Value::String(norm.clone()));
-                notes.push(format!("In {l}, `{field}` was normalized to `{norm}`."));
+            let folded = fold_enum_sep(&raw);
+            let canonical = allowed
+                .iter()
+                .copied()
+                .find(|a| *a == folded.as_str() && !negation_forbids(&raw, a, allowed) && !is_enum_vetoed(&raw, a))
+                .or_else(|| dictionary_suggestion(&raw, allowed));
+            if let Some(canon) = canonical {
+                if canon != raw {
+                    w.insert(field.into(), Value::String(canon.to_string()));
+                    notes.push(format!("In {l}, `{field}` was normalized to `{canon}`."));
+                }
             }
-        }
-    }
-    if let Some(raw) = w.get("severity").and_then(Value::as_str).map(str::to_string) {
-        let mut norm = raw.trim().to_ascii_lowercase();
-        if norm == "informational" || norm == "none" {
-            norm = "info".to_string();
-        }
-        if norm != raw && ["critical", "high", "medium", "low", "info"].contains(&norm.as_str()) {
-            w.insert("severity".into(), Value::String(norm.clone()));
-            notes.push(format!("In {l}, `severity` was normalized to `{norm}`."));
         }
     }
     if let Some(raw) = w.get("method").and_then(Value::as_str).map(str::to_string) {
@@ -1931,6 +2125,64 @@ mod tests {
             assert!(e.starts_with("A condition is a typed prerequisite"), "{op}: {e}");
         }
         assert!(err(lead(json!({"action": "blocked_on", "target": "c1", "reason": "502"}))).contains("report_blocker"));
+    }
+
+    #[test]
+    fn enum_hints_and_normalizations_veto_negations_and_antonyms() {
+        // Table self-consistency: no synonym may also be listed as an antonym for the same pair.
+        for (key, value) in ENUM_SYNONYMS {
+            assert!(!is_enum_vetoed(key, value), "synonym ({key}, {value}) collides with ENUM_ANTONYMS");
+        }
+
+        // Antonyms and structural negations must NEVER suggest their affirmative opposite.
+        let trace = &["entrypoint", "propagation", "sink"];
+        assert_eq!(suggest_enum_value("source", trace), Some("entrypoint"));
+        assert_eq!(suggest_enum_value("source", &["sink", "propagation"]), None);
+
+        let outcomes = &["reported", "no_issue_found", "ruled_out", "not_applicable", "needs_follow_up"];
+        for bad in ["not_reported", "unreported", "not_ruled_out", "no_follow_up", "no_followup", "no follow up"] {
+            assert_eq!(suggest_enum_value(bad, outcomes), None, "`{bad}` must not suggest its opposite");
+        }
+        assert_eq!(suggest_enum_value("rueld_out", outcomes), Some("ruled_out"));
+
+        // Reverse negation veto (`ignore` vs `no_ignore`) and `untested` vs `tested`.
+        assert!(negation_forbids("ignore", "no_ignore", &["path", "no_ignore", "hidden"]));
+        assert_eq!(suggest_enum_value("ignore", &["path", "no_ignore", "hidden"]), None);
+        assert_eq!(suggest_enum_value("untested", &["tested", "deferred", "skipped"]), None);
+
+        // Binary domain complement works safely (`not_active` -> `withdrawn`, `untested` -> `deferred`).
+        assert_eq!(suggest_enum_value("not_active", &["active", "withdrawn"]), Some("withdrawn"));
+        assert_eq!(suggest_enum_value("untested", &["tested", "deferred"]), Some("deferred"));
+
+        // Safe synonyms normalize in finding_record / finding_update (`moderate` -> `medium`, `retracted` -> `withdrawn`).
+        let r = ok(lead(json!({
+            "action": "finding_update",
+            "id": "fn-1234",
+            "reason": "triage",
+            "confidence": "moderate",
+            "status": "retracted"
+        })));
+        let encoded = json_of(&r.op);
+        assert_eq!(encoded["update"]["confidence"], "medium");
+        assert_eq!(encoded["update"]["status"], "withdrawn");
+
+        // Refused coverage_record with negated outcome `not_reported` does NOT suggest `reported`,
+        // while a genuine typo `rueld_out` gets `(did you mean \`ruled_out\`?)`.
+        let neg_err = err(lead(json!({
+            "action": "coverage_record",
+            "surface": "POST /login",
+            "risk_area": "sqli",
+            "outcome": "not_reported"
+        })));
+        assert!(!neg_err.contains("did you mean `reported`"), "{neg_err}");
+
+        let typo_err = err(lead(json!({
+            "action": "coverage_record",
+            "surface": "POST /login",
+            "risk_area": "sqli",
+            "outcome": "rueld_out"
+        })));
+        assert!(typo_err.contains("did you mean `ruled_out`?"), "{typo_err}");
     }
 
     /// Replays logged operations (a JSON array of {"tools", "operation"}) named by the

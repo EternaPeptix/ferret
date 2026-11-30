@@ -4185,26 +4185,31 @@ impl Inner {
                         // A result the child synced before the fault is its settlement, and it ends the
                         // session as that result says (`record_settlement`); only without one is the
                         // child failed on its own account.
-                        let done = if is_child {
-                            read_records(&self.paths.session_log(id))
-                                .ok()
-                                .and_then(|log| completed_settlement(&log.records, id))
-                        } else {
-                            None
-                        };
+                        let log = if is_child { read_records(&self.paths.session_log(id)).ok() } else { None };
+                        let done = log.as_ref().and_then(|log| completed_settlement(&log.records, id));
                         if is_child && done.is_none() {
                             self.mark_failed(id);
                         }
                         is_child.then(|| {
-                            done.unwrap_or_else(|| Settlement {
-                                child: id.clone(),
-                                role,
-                                outcome: ChildOutcome::Failed,
-                                report: texts::failed_report(&e, ""),
-                                full: None,
-                                payload: serde_json::Value::Null,
-                                steps,
-                                usage: Usage::default(),
+                            done.unwrap_or_else(|| {
+                                let mut report = texts::failed_report(&e, "");
+                                if let Some(salvage) = log
+                                    .as_ref()
+                                    .and_then(|l| texts::child_salvage_section(own_records(&l.records)))
+                                {
+                                    report.push_str("\n\n");
+                                    report.push_str(&salvage);
+                                }
+                                Settlement {
+                                    child: id.clone(),
+                                    role,
+                                    outcome: ChildOutcome::Failed,
+                                    report,
+                                    full: None,
+                                    payload: serde_json::Value::Null,
+                                    steps,
+                                    usage: Usage::default(),
+                                }
                             })
                         })
                     }
@@ -8841,7 +8846,10 @@ mod tests {
         })
         .await;
         let packs = e.rt.packs();
-        assert_eq!(packs.iter().map(|p| p.name.as_str()).collect::<Vec<_>>(), ["core", "aaa", "webapp"]);
+        assert_eq!(
+            packs.iter().map(|p| p.name.as_str()).collect::<Vec<_>>(),
+            ["core", "aaa", "ctf", "ctf-generalist", "redteam", "vr", "webapp"]
+        );
         let aaa = &packs[1];
         assert_eq!((aaa.description.as_str(), aaa.default_role.as_str(), aaa.intercept), ("Test pack.", "mid", true));
         let names: Vec<_> = aaa.roles.iter().map(|r| r.name.as_str()).collect();

@@ -43,17 +43,22 @@
 //!   `wait` when you have nothing else to do until then.`
 //!
 //! ## `agent_fanout`
-//! `agents` is a list of 2 to `S.agents.max_children` assignment objects (fewer than 2: `Use
-//! agent_spawn for a single assignment.`). Every element is checked with [`assignment`] before
-//! anything is started; errors are reported together, each prefixed `agents[{i}]: ` (1-based).
-//! With `running` = the number of running children: when `running + n > max_children` → `This would
-//! make {running + n} agents running at once; the limit is {max}. Send at most {max - running} in one
-//! call.`
-//! All are spawned `awaited: true`, in order. If a spawn fails, the ones already started are stopped
-//! and the error is returned with `No agent was left running.` appended. Then all are joined
-//! concurrently. On cancellation: stop all, error `Interrupted while waiting for {n} agents; they
-//! were stopped.` Result body (`Body::Raw`): first the line `FANOUT_LEGEND` and a blank line, then for
-//! each agent in the order given:
+//! `agents` is a list of 2 to [`MAX_FANOUT_BATCH`] (64) assignment objects (fewer than 2: `Use
+//! agent_spawn for a single assignment.`; more than `MAX_FANOUT_BATCH`: an error naming the cap).
+//! Every element is checked with [`assignment`] before anything is started; errors are reported
+//! together, each prefixed `agents[{i}]: ` (1-based). With `running` = the number of running
+//! children and `slots = max_children.saturating_sub(running)`: when `slots == 0`, refuses because
+//! all child slots are occupied by background agents. Otherwise spawns lazily up to `slots` active
+//! `awaited: true` children at a time, starting the next queued item as each active child settles
+//! (and checking `ctx.cancel` before each spawn so `workcopy::make` runs only per active slot and
+//! stops immediately on cancellation). A per-slot `spawn` error is recorded in that agent's slot as
+//! `failed` (`0 steps`) without discarding reports from earlier or sibling slots. On cancellation:
+//! stop all started children; if none settled, error `Interrupted while waiting for {n} agents; they
+//! were stopped.`; otherwise include already-settled reports.
+//! Result body (`Body::Raw`): first a compact `Summary ({outcome}):` table listing every slot's id,
+//! role, outcome, steps and stored `out:` report handle (`settlement.full` when present, else the
+//! stored report blob recorded in `meta[META_ALSO_STORED]`), a blank line, `FANOUT_LEGEND` and a
+//! blank line, then for each agent in the order given:
 //! `===== agent {i} of {n}: {id} ({role}) — {outcome}, {steps} steps =====`, the report, a blank line.
 //! A report is an agent's text, so it cannot be allowed to forge a header: each of its lines that starts
 //! with `=====` (after leading whitespace) is prefixed with `> ` (`tagsafe::quote_lines_starting`, which
@@ -73,8 +78,10 @@
 //! - no change: `It changed no file of its copy, so there is nothing to adopt. …`;
 //! - else `{n} file(s) differ from your workspace as it was when the copy was made: {counts}.`, the
 //!   paths one per line with `A`/`M`/`D` first (at most `CHANGED_SHOWN`, then `… and {k} more …`),
-//!   where the copy is, and how to adopt it (`counts`: `2 modified, 1 added, 1 removed`, zero kinds
-//!   omitted);
+//!   where the copy is, bounded unified diff + up to `COPY_ADDED_BLOBS_MAX` added UTF-8 files stored
+//!   in `BlobStore` (and listed in `meta[META_ALSO_STORED]` so `out_read` / `verdict.opened` /
+//!   `poc_handle` can cite them even when the copy directory is hidden or later archived), and how
+//!   to adopt it (`counts`: `2 modified, 1 added, 1 removed`, zero kinds omitted);
 //! - when the child's log shows commands it ran to their end with `bash` (`ChildCopy::runs`), the last
 //!   `RUNS_SHOWN` of them: `- exit {code}: `{first line, ≤ 160 chars}`[, output {handle}]`, with
 //!   ` — started before the agent's last change to a file` when a changed file is newer than the start
@@ -228,6 +235,8 @@ const COPY_LEGEND: &str = "The agent worked in its own copy of your workspace. T
 /// First line of an `attempt` result.
 const ATTEMPT_LEGEND: &str = "Each attempt worked in its own copy of your workspace and has its own section. The harness writes the section headers, which are the lines that start with \"=====\", and the `check:` and `changed:` parts, from what it ran and compared itself. A line that starts with \"|\" is output of the check command; the text after `report:` is the attempt's own and unverified, and a line of it that starts with \">\" is never a header.";
 
+/// Most assignments accepted in one `agent_fanout` call; queued across `max_children` active slots.
+pub const MAX_FANOUT_BATCH: usize = 64;
 /// Most changed paths listed in a result that is not a preview.
 const CHANGED_SHOWN: usize = 30;
 /// Most changed paths a preview lists.
@@ -236,6 +245,12 @@ const PREVIEW_SHOWN: usize = 400;
 const RUNS_SHOWN: usize = 5;
 /// Characters of a command shown in such a line.
 const RUN_COMMAND_CHARS: usize = 160;
+/// Maximum bytes of unified diff stored for a `Workspace::Copy` child's changes.
+const COPY_DIFF_MAX_BYTES: usize = 256 * 1024;
+/// Maximum bytes read from a single UTF-8 file when building copy salvage blobs.
+const COPY_FILE_MAX_BYTES: u64 = 128 * 1024;
+/// Maximum added UTF-8 files stored as individual blobs for a `Workspace::Copy` child.
+const COPY_ADDED_BLOBS_MAX: usize = 8;
 /// Lines of a check's output shown with an attempt, and characters kept of each.
 const CHECK_TAIL_LINES: usize = 15;
 const CHECK_LINE_CHARS: usize = 300;
@@ -318,9 +333,229 @@ fn runs_text(copy: &ChildCopy, changes: &Changes) -> Option<String> {
     Some(format!("Commands the agent ran itself, most recent last:\n{}", lines.join("\n")))
 }
 
+fn safe_rel_path(rel: &str) -> bool {
+    let p = std::path::Path::new(rel);
+    !rel.is_empty()
+        && p.components().all(|c| matches!(c, std::path::Component::Normal(_)))
+        && p.components().next().is_some()
+}
+
+fn read_copy_utf8_file(
+    root: &std::path::Path,
+    canon_root: &std::path::Path,
+    rel: &str,
+    sandbox: Option<&ferret_tools::sandbox::Sandbox>,
+) -> Option<String> {
+    if !safe_rel_path(rel) {
+        return None;
+    }
+    let full = root.join(rel);
+    let meta = std::fs::symlink_metadata(&full).ok()?;
+    if !meta.file_type().is_file() || meta.len() > COPY_FILE_MAX_BYTES {
+        return None;
+    }
+    let real = std::fs::canonicalize(&full).ok()?;
+    if !real.starts_with(canon_root) {
+        return None;
+    }
+    if let Some(sb) = sandbox {
+        sb.check_read(&real).ok()?;
+    }
+    let bytes = std::fs::read(&real).ok()?;
+    if bytes.len() as u64 > COPY_FILE_MAX_BYTES {
+        return None;
+    }
+    String::from_utf8(bytes).ok()
+}
+
+fn append_bounded(buf: &mut String, truncated: &mut bool, chunk: &str, limit: usize) {
+    if *truncated || chunk.is_empty() {
+        return;
+    }
+    let rem = limit.saturating_sub(buf.len());
+    if chunk.len() <= rem {
+        buf.push_str(chunk);
+        return;
+    }
+    let mut end = rem;
+    while end > 0 && !chunk.is_char_boundary(end) {
+        end -= 1;
+    }
+    if let Some(head) = chunk.get(..end) {
+        buf.push_str(head);
+    }
+    *truncated = true;
+}
+
+fn render_unified_hunk(old: &str, new: &str) -> String {
+    let old_lines: Vec<&str> = old.lines().collect();
+    let new_lines: Vec<&str> = new.lines().collect();
+    let mut pre = 0usize;
+    while pre < old_lines.len() && pre < new_lines.len() && old_lines.get(pre) == new_lines.get(pre) {
+        pre += 1;
+    }
+    let mut suf = 0usize;
+    while suf < old_lines.len().saturating_sub(pre)
+        && suf < new_lines.len().saturating_sub(pre)
+        && old_lines.get(old_lines.len() - 1 - suf) == new_lines.get(new_lines.len() - 1 - suf)
+    {
+        suf += 1;
+    }
+    if pre == old_lines.len() && pre == new_lines.len() {
+        return String::new();
+    }
+    let ctx_before = pre.min(3);
+    let ctx_after = suf.min(3);
+    let old_start = pre - ctx_before;
+    let new_start = pre - ctx_before;
+    let old_end = old_lines.len() - suf + ctx_after;
+    let new_end = new_lines.len() - suf + ctx_after;
+    let old_count = old_end.saturating_sub(old_start);
+    let new_count = new_end.saturating_sub(new_start);
+    let old_line_no = if old_count == 0 { 0 } else { old_start.saturating_add(1) };
+    let new_line_no = if new_count == 0 { 0 } else { new_start.saturating_add(1) };
+
+    let mut out = format!("@@ -{old_line_no},{old_count} +{new_line_no},{new_count} @@\n");
+    for l in old_lines.get(old_start..pre).unwrap_or_default() {
+        out.push(' ');
+        out.push_str(l);
+        out.push('\n');
+    }
+    for l in old_lines.get(pre..old_lines.len().saturating_sub(suf)).unwrap_or_default() {
+        out.push('-');
+        out.push_str(l);
+        out.push('\n');
+    }
+    for l in new_lines.get(pre..new_lines.len().saturating_sub(suf)).unwrap_or_default() {
+        out.push('+');
+        out.push_str(l);
+        out.push('\n');
+    }
+    for l in new_lines.get(new_lines.len().saturating_sub(suf)..new_end).unwrap_or_default() {
+        out.push(' ');
+        out.push_str(l);
+        out.push('\n');
+    }
+    out
+}
+
+/// Store a bounded unified diff and up to `COPY_ADDED_BLOBS_MAX` added UTF-8 files from `copy` into
+/// `blobs`, returning `(copy_section_block, stored_blob_ids)`.
+fn store_copy_artifacts(
+    blobs: &ferret_core::blob::BlobStore,
+    copy: &ChildCopy,
+    changes: &Changes,
+) -> (Option<String>, Vec<String>) {
+    if changes.is_empty() {
+        return (None, Vec::new());
+    }
+    let source_dir = std::path::Path::new(&copy.manifest.source);
+    let canon_source = std::fs::canonicalize(source_dir).ok();
+    let Ok(canon_copy) = std::fs::canonicalize(&copy.dir) else {
+        return (None, Vec::new());
+    };
+
+    let mut diff = String::new();
+    let mut truncated = false;
+    let mut added_notes: Vec<String> = Vec::new();
+    let mut added_blob_ids: Vec<String> = Vec::new();
+
+    for rel in &changes.modified {
+        let old = canon_source
+            .as_deref()
+            .and_then(|cs| read_copy_utf8_file(source_dir, cs, rel, None));
+        let new = read_copy_utf8_file(&copy.dir, &canon_copy, rel, Some(&copy.sandbox));
+        append_bounded(&mut diff, &mut truncated, &format!("--- a/{rel}\n+++ b/{rel}\n"), COPY_DIFF_MAX_BYTES);
+        match (old, new) {
+            (Some(o), Some(n)) => {
+                let hunk = render_unified_hunk(&o, &n);
+                if !hunk.is_empty() {
+                    append_bounded(&mut diff, &mut truncated, &hunk, COPY_DIFF_MAX_BYTES);
+                }
+            }
+            _ => append_bounded(
+                &mut diff,
+                &mut truncated,
+                "@@ binary, symlink, or >128 KiB modified entry @@\n",
+                COPY_DIFF_MAX_BYTES,
+            ),
+        }
+    }
+
+    for rel in &changes.added {
+        append_bounded(&mut diff, &mut truncated, &format!("--- /dev/null\n+++ b/{rel}\n"), COPY_DIFF_MAX_BYTES);
+        match read_copy_utf8_file(&copy.dir, &canon_copy, rel, Some(&copy.sandbox)) {
+            Some(text) => {
+                let n_lines = text.lines().count();
+                if n_lines > 0 {
+                    append_bounded(&mut diff, &mut truncated, &format!("@@ -0,0 +1,{n_lines} @@\n"), COPY_DIFF_MAX_BYTES);
+                    for l in text.lines() {
+                        append_bounded(&mut diff, &mut truncated, "+", COPY_DIFF_MAX_BYTES);
+                        append_bounded(&mut diff, &mut truncated, l, COPY_DIFF_MAX_BYTES);
+                        append_bounded(&mut diff, &mut truncated, "\n", COPY_DIFF_MAX_BYTES);
+                    }
+                }
+                if added_blob_ids.len() < COPY_ADDED_BLOBS_MAX && !text.is_empty() {
+                    if let Ok((blob, _)) = ferret_tools::view::store_text(blobs, text.as_bytes()) {
+                        let lw = if blob.lines == 1 { "line" } else { "lines" };
+                        added_notes.push(format!("- added `{rel}`: {} ({} {lw})", blob.handle(), blob.lines));
+                        added_blob_ids.push(blob.id.as_str().to_string());
+                    }
+                }
+            }
+            None => append_bounded(
+                &mut diff,
+                &mut truncated,
+                "@@ binary, symlink, or >128 KiB added entry @@\n",
+                COPY_DIFF_MAX_BYTES,
+            ),
+        }
+    }
+
+    for rel in &changes.deleted {
+        append_bounded(&mut diff, &mut truncated, &format!("--- a/{rel}\n+++ /dev/null\n"), COPY_DIFF_MAX_BYTES);
+        if let Some(old) = canon_source
+            .as_deref()
+            .and_then(|cs| read_copy_utf8_file(source_dir, cs, rel, None))
+        {
+            let n_lines = old.lines().count();
+            if n_lines > 0 {
+                append_bounded(&mut diff, &mut truncated, &format!("@@ -1,{n_lines} +0,0 @@\n"), COPY_DIFF_MAX_BYTES);
+                for l in old.lines() {
+                    append_bounded(&mut diff, &mut truncated, "-", COPY_DIFF_MAX_BYTES);
+                    append_bounded(&mut diff, &mut truncated, l, COPY_DIFF_MAX_BYTES);
+                    append_bounded(&mut diff, &mut truncated, "\n", COPY_DIFF_MAX_BYTES);
+                }
+            }
+        }
+    }
+
+    if truncated {
+        diff.push_str("\n... [unified diff truncated at 256 KiB]\n");
+    }
+
+    let mut stored_ids: Vec<String> = Vec::new();
+    let mut lines: Vec<String> = Vec::new();
+    if !diff.is_empty() {
+        if let Ok((blob, _)) = ferret_tools::view::store_text(blobs, diff.as_bytes()) {
+            let lw = if blob.lines == 1 { "line" } else { "lines" };
+            lines.push(format!("- unified diff: {} ({} {lw})", blob.handle(), blob.lines));
+            stored_ids.push(blob.id.as_str().to_string());
+        }
+    }
+    lines.extend(added_notes);
+    stored_ids.extend(added_blob_ids);
+
+    if lines.is_empty() {
+        (None, stored_ids)
+    } else {
+        (Some(format!("Stored copy artifacts (readable with out_read):\n{}", lines.join("\n"))), stored_ids)
+    }
+}
+
 /// What the parent is told about a child's copy: what differs, where it is, what the child ran, and
 /// how to bring it over.
-fn copy_section(copy: &ChildCopy, changes: &Changes, max_paths: usize) -> String {
+fn copy_section(copy: &ChildCopy, changes: &Changes, max_paths: usize, stored_block: Option<&str>) -> String {
     let id = copy.agent.as_str();
     let mut parts: Vec<String> = Vec::new();
     if changes.is_empty() {
@@ -334,6 +569,9 @@ fn copy_section(copy: &ChildCopy, changes: &Changes, max_paths: usize) -> String
             changed_paths(changes, max_paths)
         ));
         parts.push(format!("The copy is {}: read its files there, under the same relative paths.", copy.dir.display()));
+        if let Some(block) = stored_block {
+            parts.push(block.to_string());
+        }
     }
     parts.extend(runs_text(copy, changes));
     if !changes.is_empty() {
@@ -345,16 +583,31 @@ fn copy_section(copy: &ChildCopy, changes: &Changes, max_paths: usize) -> String
     parts.join("\n")
 }
 
-/// The section a result carries for a child that worked in a copy; a copy that cannot be read is
-/// said in place of its changes.
-async fn copy_report(shared: &Shared, id: &SessionId) -> Option<String> {
+/// The section a result carries for a child that worked in a copy, plus any blob IDs stored from
+/// its changes; a copy that cannot be read is said in place of its changes.
+async fn copy_report(
+    shared: &Shared,
+    blobs: &ferret_core::blob::BlobStore,
+    id: &SessionId,
+) -> (Option<String>, Vec<String>) {
     match shared.orch.child_copy(&shared.session, id).await {
-        Ok(None) => None,
-        Ok(Some(copy)) => Some(match changes_of(&copy).await {
-            Ok(changes) => copy_section(&copy, &changes, CHANGED_SHOWN),
-            Err(e) => e,
-        }),
-        Err(e) => Some(e),
+        Ok(None) => (None, Vec::new()),
+        Ok(Some(copy)) => {
+            let blobs = blobs.clone();
+            let work = tokio::task::spawn_blocking(move || match workcopy::changes(&copy.manifest, &copy.dir) {
+                Ok(changes) => {
+                    let (stored_block, stored_ids) = store_copy_artifacts(&blobs, &copy, &changes);
+                    (copy_section(&copy, &changes, CHANGED_SHOWN, stored_block.as_deref()), stored_ids)
+                }
+                Err(e) => (e, Vec::new()),
+            })
+            .await;
+            match work {
+                Ok((section, stored_ids)) => (Some(section), stored_ids),
+                Err(e) => (Some(format!("The copy could not be compared: {e}")), Vec::new()),
+            }
+        }
+        Err(e) => (Some(e), Vec::new()),
     }
 }
 
@@ -726,7 +979,18 @@ impl Tool for AgentSpawn {
             Ok(s) => s,
             Err(out) => return *out,
         };
-        let copy = if workspace == Workspace::Copy { copy_report(shared, &id).await } else { None };
+        let (copy, mut stored) = if workspace == Workspace::Copy {
+            copy_report(shared, &ctx.blobs, &id).await
+        } else {
+            (None, Vec::new())
+        };
+        let full_fact = settlement.full.as_ref().map(|full| {
+            let fid = full.id.as_str().to_string();
+            if !stored.contains(&fid) {
+                stored.push(fid);
+            }
+            format!("full report {}", full.handle())
+        });
         let body = match copy {
             None => with_incomplete_header(&settlement.report, settlement.outcome, settlement.steps),
             Some(section) => format!(
@@ -741,17 +1005,29 @@ impl Tool for AgentSpawn {
             ToolOutput::ok(format!("agent {id} {}", outcome_word(settlement.outcome)), Body::Raw(body.into_bytes()))
                 .with_more(settlement.role.clone())
                 .with_more(format!("{} steps", settlement.steps));
+        if let Some(full) = full_fact {
+            out = out.with_more(full);
+        }
         if let Some(note) = role_note {
             out = out.with_more(note);
         }
         if let Some(fact) = lowered {
             out = out.with_more(fact);
         }
+        if !stored.is_empty() {
+            out = out.with_meta(META_ALSO_STORED, json!(stored));
+        }
         if settlement.outcome != ChildOutcome::Returned {
             out.status = ToolStatus::Error;
         }
         mark_child_incomplete(out, settlement.outcome)
     }
+}
+
+enum FanoutSlot {
+    Joined { id: SessionId, role: String, result: Result<Box<Settlement>, String> },
+    SpawnFailed { role: String, error: String },
+    NotStartedCancelled { role: String },
 }
 
 #[async_trait]
@@ -762,7 +1038,7 @@ impl Tool for AgentFanout {
         let items = ferret_tools::params::object(&item_params);
         spec(
             "agent_fanout",
-            "Give several independent assignments to agents that work at the same time, and get all their reports in one result. Use it when the pieces do not depend on each other. Each element of `agents` is one assignment with the same fields as agent_spawn.",
+            "Give several independent assignments to agents that work at the same time (batches larger than the active-agent slot cap are queued automatically as slots free), and get all their reports in one result. Use it when the pieces do not depend on each other. Each element of `agents` is one assignment with the same fields as agent_spawn.",
             ToolClass::State,
             &[
                 req("agents", "array", "The assignments, one object each.").with("items", items),
@@ -779,6 +1055,9 @@ impl Tool for AgentFanout {
         )
     }
     async fn run(&self, ctx: &ToolCtx, args: &Map<String, Value>) -> ToolOutput {
+        use futures_util::stream::{FuturesUnordered, StreamExt};
+        use std::collections::VecDeque;
+
         let shared = &*self.0;
         let Some(items) = args.get("agents").and_then(Value::as_array) else {
             return ToolOutput::error("`agents` must be a list of assignment objects.");
@@ -786,6 +1065,16 @@ impl Tool for AgentFanout {
         if items.len() < 2 {
             return ToolOutput::error("Use agent_spawn for a single assignment.");
         }
+        if items.len() > MAX_FANOUT_BATCH {
+            return ToolOutput::error(format!(
+                "agent_fanout accepts at most {MAX_FANOUT_BATCH} assignments in one call (received {}); split the batch across calls.",
+                items.len()
+            ));
+        }
+        let workspace = match workspace_arg(args) {
+            Ok(w) => w,
+            Err(e) => return ToolOutput::error(e),
+        };
         let mut parsed = Vec::new();
         let mut errors = Vec::new();
         let mut role_notes: Vec<String> = Vec::new();
@@ -817,22 +1106,18 @@ impl Tool for AgentFanout {
         let n = parsed.len();
         let max = usize::try_from(shared.agents.max_children).unwrap_or(usize::MAX);
         let running = shared.orch.children(&shared.session).await.iter().filter(|c| c.running).count();
-        if running.saturating_add(n) > max {
+        let slots = max.saturating_sub(running);
+        if slots == 0 {
             return ToolOutput::error(format!(
-                "This would make {} agents running at once; the limit is {max}. Send at most {} in one call.",
-                running.saturating_add(n),
-                max.saturating_sub(running)
+                "This session already has {running} agents running, which is the limit ({max}). Wait for one to finish (`job_wait` without `job`) or stop one before calling agent_fanout."
             ));
         }
-        let workspace = match workspace_arg(args) {
-            Ok(w) => w,
-            Err(e) => return ToolOutput::error(e),
-        };
+
         let (base_budget, mut lowered) = budget_for(shared, args);
         let ceiling_steps = shared.agents.child_max_steps;
         let ceiling_minutes = shared.agents.child_max_minutes;
-        let mut started: Vec<SessionId> = Vec::new();
-        for (role, brief, prerequisite, item_steps) in parsed {
+        let mut queue: VecDeque<(usize, String, SpawnReq)> = VecDeque::with_capacity(n);
+        for (idx, (role, brief, prerequisite, item_steps)) in parsed.into_iter().enumerate() {
             let mut budget = base_budget.clone();
             if let Some(steps) = item_steps {
                 if steps > ceiling_steps && lowered.is_none() {
@@ -840,37 +1125,71 @@ impl Tool for AgentFanout {
                 }
                 budget.max_steps = Some(steps.min(ceiling_steps));
             }
-            let mut req = request(ctx, role, SpawnMode::Fresh, brief, budget, true);
+            let mut req = request(ctx, role.clone(), SpawnMode::Fresh, brief, budget, true);
             req.prerequisite = prerequisite;
             req.workspace = workspace;
-            match shared.orch.spawn(&shared.session, req).await {
-                Ok(id) => started.push(id),
-                Err(e) => {
-                    for id in &started {
-                        let _ = shared.orch.stop_child(&shared.session, id).await;
+            queue.push_back((idx, role, req));
+        }
+
+        let mut started_ids: Vec<SessionId> = Vec::new();
+        let mut slot_outcomes: Vec<Option<FanoutSlot>> = (0..n).map(|_| None).collect();
+        let mut in_flight = FuturesUnordered::new();
+
+        loop {
+            while in_flight.len() < slots && !ctx.cancel.is_cancelled() {
+                let Some((idx, role, req)) = queue.pop_front() else { break };
+                match shared.orch.spawn(&shared.session, req).await {
+                    Ok(id) => {
+                        started_ids.push(id.clone());
+                        let join_id = id.clone();
+                        in_flight.push(async move {
+                            let res = shared.orch.join(&shared.session, &join_id, &ctx.cancel).await;
+                            (idx, join_id, role, res)
+                        });
                     }
-                    return ToolOutput::error(format!("{e} No agent was left running."));
+                    Err(error) => {
+                        if let Some(slot) = slot_outcomes.get_mut(idx) {
+                            *slot = Some(FanoutSlot::SpawnFailed { role, error });
+                        }
+                    }
                 }
             }
+            let Some((idx, id, role, result)) = in_flight.next().await else { break };
+            if let Some(slot) = slot_outcomes.get_mut(idx) {
+                *slot = Some(FanoutSlot::Joined { id, role, result: result.map(Box::new) });
+            }
         }
-        let joins = started.iter().map(|id| shared.orch.join(&shared.session, id, &ctx.cancel));
-        let results = futures_util::future::join_all(joins).await;
-        let cancelled = ctx.cancel.is_cancelled() && results.iter().any(Result::is_err);
+
+        let any_join_err = slot_outcomes
+            .iter()
+            .any(|s| matches!(s, Some(FanoutSlot::Joined { result: Err(_), .. })));
+        let cancelled = ctx.cancel.is_cancelled() && (any_join_err || !queue.is_empty());
+        while let Some((idx, role, _)) = queue.pop_front() {
+            if let Some(slot) = slot_outcomes.get_mut(idx) {
+                *slot = Some(FanoutSlot::NotStartedCancelled { role });
+            }
+        }
         if cancelled {
-            for id in &started {
+            for id in &started_ids {
                 let _ = shared.orch.stop_child(&shared.session, id).await;
             }
-            if results.iter().all(Result::is_err) {
+            let any_settled_ok = slot_outcomes
+                .iter()
+                .any(|s| matches!(s, Some(FanoutSlot::Joined { result: Ok(_), .. })));
+            if !any_settled_ok {
                 return ToolOutput::error(format!("Interrupted while waiting for {n} agents; they were stopped."));
             }
         }
-        let mut body = if cancelled {
-            format!(
-                "Interrupted while waiting for {n} agents; they were stopped. Already settled reports are included below.\n\n{FANOUT_LEGEND}\n\n"
-            )
-        } else {
-            format!("{FANOUT_LEGEND}\n\n")
-        };
+
+        struct RenderedAgent {
+            id_label: String,
+            role: String,
+            outcome: ChildOutcome,
+            steps: u32,
+            handle: Option<String>,
+            section: String,
+        }
+
         let mut counts = [0usize; 5];
         let order = [
             ChildOutcome::Returned,
@@ -880,32 +1199,94 @@ impl Tool for AgentFanout {
             ChildOutcome::Failed,
         ];
         let mut incomplete = false;
-        for (i, (id, result)) in started.iter().zip(results).enumerate() {
-            let (role, outcome, steps, report) = match result {
-                Ok(s) => (s.role, s.outcome, s.steps, s.report),
-                Err(text) => (
-                    String::from("unknown"),
-                    if cancelled { ChildOutcome::Stopped } else { ChildOutcome::Failed },
+        let mut stored: Vec<String> = Vec::new();
+        let push_stored = |id: &str, stored: &mut Vec<String>| {
+            if !id.is_empty() && !stored.iter().any(|x| x == id) {
+                stored.push(id.to_string());
+            }
+        };
+        let mut rendered: Vec<RenderedAgent> = Vec::with_capacity(n);
+
+        for (i, slot) in slot_outcomes.into_iter().enumerate() {
+            let number = i.saturating_add(1);
+            let (id_opt, id_label, role, outcome, steps, report, full_ref) = match slot {
+                Some(FanoutSlot::Joined { id, result: Ok(s), .. }) => {
+                    let label = id.as_str().to_string();
+                    (Some(id), label, s.role, s.outcome, s.steps, s.report, s.full)
+                }
+                Some(FanoutSlot::Joined { id, role, result: Err(text) }) => {
+                    let label = id.as_str().to_string();
+                    let outc = if cancelled { ChildOutcome::Stopped } else { ChildOutcome::Failed };
+                    (Some(id), label, role, outc, 0, text, None)
+                }
+                Some(FanoutSlot::SpawnFailed { role, error }) => (
+                    None,
+                    "not started".to_string(),
+                    role,
+                    ChildOutcome::Failed,
                     0,
-                    text,
+                    format!("Could not start agent: {error}"),
+                    None,
+                ),
+                Some(FanoutSlot::NotStartedCancelled { role }) => (
+                    None,
+                    "not started".to_string(),
+                    role,
+                    ChildOutcome::Stopped,
+                    0,
+                    "Interrupted before this queued assignment started.".to_string(),
+                    None,
+                ),
+                None => (
+                    None,
+                    "not started".to_string(),
+                    "unknown".to_string(),
+                    ChildOutcome::Failed,
+                    0,
+                    "Internal error: slot produced no outcome.".to_string(),
+                    None,
                 ),
             };
-            if let Some(slot) = order.iter().position(|o| *o == outcome).and_then(|p| counts.get_mut(p)) {
-                *slot += 1;
+            if let Some(pos) = order.iter().position(|o| *o == outcome).and_then(|p| counts.get_mut(p)) {
+                *pos += 1;
             }
-            body.push_str(&format!(
-                "===== agent {} of {n}: {id} ({role}) \u{2014} {}, {steps} steps =====\n{}\n\n",
-                i.saturating_add(1),
+            incomplete |= incomplete_header(outcome, steps).is_some();
+
+            let report_handle = if let Some(full) = full_ref {
+                push_stored(full.id.as_str(), &mut stored);
+                Some(full.handle())
+            } else if id_opt.is_some() && !report.is_empty() {
+                ferret_tools::view::store_text(&ctx.blobs, report.as_bytes()).ok().map(|(blob, _)| {
+                    push_stored(blob.id.as_str(), &mut stored);
+                    blob.handle()
+                })
+            } else {
+                None
+            };
+
+            let full_note = report_handle
+                .as_ref()
+                .map(|h| format!(" [report: {h}]"))
+                .unwrap_or_default();
+            let mut section = format!(
+                "===== agent {number} of {n}: {id_label} ({role}) \u{2014} {}, {steps} steps{full_note} =====\n{}\n\n",
                 outcome_word(outcome),
                 ferret_core::tagsafe::quote_lines_starting(&with_incomplete_header(&report, outcome, steps), "=====")
-            ));
-            incomplete |= incomplete_header(outcome, steps).is_some();
+            );
             if workspace == Workspace::Copy {
-                if let Some(section) = copy_report(shared, id).await {
-                    body.push_str(&format!("===== what agent {id} changed in its copy =====\n{section}\n\n"));
+                if let Some(id) = id_opt.as_ref() {
+                    let (copy_sec, copy_stored) = copy_report(shared, &ctx.blobs, id).await;
+                    for bid in copy_stored {
+                        push_stored(&bid, &mut stored);
+                    }
+                    if let Some(copy_sec) = copy_sec {
+                        section.push_str(&format!("===== what agent {id} changed in its copy =====\n{copy_sec}\n\n"));
+                    }
                 }
             }
+            rendered.push(RenderedAgent { id_label, role, outcome, steps, handle: report_handle, section });
         }
+
         let parts: Vec<String> = order
             .iter()
             .zip(counts)
@@ -917,12 +1298,40 @@ impl Tool for AgentFanout {
         } else {
             format!("{n} agents: {}", parts.join(", "))
         };
+
+        let mut summary = format!("Summary ({n} agents: {}):\n", parts.join(", "));
+        for (i, item) in rendered.iter().enumerate() {
+            let number = i.saturating_add(1);
+            let h = item.handle.as_deref().map(|h| format!(" \u{2014} {h}")).unwrap_or_default();
+            summary.push_str(&format!(
+                "- {number}/{n} {} ({}): {}, {} steps{h}\n",
+                item.id_label,
+                item.role,
+                outcome_word(item.outcome),
+                item.steps
+            ));
+        }
+
+        let mut body = if cancelled {
+            format!(
+                "Interrupted while waiting for {n} agents; they were stopped. Already settled reports are included below.\n\n{summary}\n{FANOUT_LEGEND}\n\n"
+            )
+        } else {
+            format!("{summary}\n{FANOUT_LEGEND}\n\n")
+        };
+        for item in rendered {
+            body.push_str(&item.section);
+        }
+
         let mut out = ToolOutput::ok(outcome, Body::Raw(body.into_bytes()));
         for note in role_notes {
             out = out.with_more(note);
         }
         if let Some(fact) = lowered {
             out = out.with_more(fact);
+        }
+        if !stored.is_empty() {
+            out = out.with_meta(META_ALSO_STORED, json!(stored));
         }
         if cancelled || counts.first().copied().unwrap_or(0) == 0 {
             out.status = ToolStatus::Error;
@@ -1276,7 +1685,7 @@ impl Tool for AgentAdopt {
             return match changes_of(&copy).await {
                 Ok(changes) => {
                     let outcome = format!("{} {} changed by {id}", changes.count(), files_word(changes.count()));
-                    ToolOutput::ok(outcome, Body::Raw(copy_section(&copy, &changes, PREVIEW_SHOWN).into_bytes()))
+                    ToolOutput::ok(outcome, Body::Raw(copy_section(&copy, &changes, PREVIEW_SHOWN, None).into_bytes()))
                 }
                 Err(e) => ToolOutput::error(e),
             };
@@ -1902,27 +2311,48 @@ mod tests {
         for i in 0..max.saturating_sub(1) {
             r.orch.running_child(&format!("s-run{i}"), "worker");
         }
+        // With 1 free slot (`max - 1` background agents running), a 2-agent fanout queues 1 at a time.
         let res = r.call("agent_fanout", json!({"agents":two()})).await;
-        assert_eq!(res.status, ToolStatus::Error);
-        assert!(
-            res.text.contains(&format!(
-                "This would make {} agents running at once; the limit is {max}. Send at most 1 in one call.",
-                max + 1
-            )),
-            "{}",
-            res.text
+        assert_eq!(res.status, ToolStatus::Ok, "{}", res.text);
+        assert_eq!(
+            r.orch.calls(),
+            vec!["spawn worker", "join s-kid1", "spawn verifier", "join s-kid2"]
         );
-        assert!(r.orch.calls().is_empty());
+
+        // When all `max` slots are occupied by background agents (`slots == 0`), refuses upfront.
+        let r2 = lead();
+        for i in 0..max {
+            r2.orch.running_child(&format!("s-run{i}"), "worker");
+        }
+        let res = r2.call("agent_fanout", json!({"agents":two()})).await;
+        assert_eq!(res.status, ToolStatus::Error);
+        assert!(res.text.contains(&format!("already has {max} agents running")), "{}", res.text);
+        assert!(r2.orch.calls().is_empty());
     }
 
     #[tokio::test]
-    async fn fanout_spawn_failure_stops_started() {
+    async fn fanout_spawn_failure_records_per_slot_error_without_dropping_settled_work() {
         let r = lead();
+        r.orch.settle("s-kid1", ChildOutcome::Returned, "wave one finding", Value::Null);
         r.orch.spawn_script.lock().unwrap().extend([Ok(()), Err("No capacity.".to_string())]);
         let res = r.call("agent_fanout", json!({"agents":two()})).await;
-        assert_eq!(res.status, ToolStatus::Error);
-        assert!(res.text.contains("No capacity. No agent was left running."), "{}", res.text);
-        assert_eq!(r.orch.calls(), vec!["spawn worker", "spawn verifier", "stop s-kid1"]);
+        assert_eq!(res.status, ToolStatus::Ok, "{}", res.text);
+        assert!(res.text.contains("2 agents: 1 returned, 1 failed"), "{}", res.text);
+        assert!(res.text.contains("wave one finding"), "{}", res.text);
+        assert!(res.text.contains("===== agent 2 of 2: not started (verifier) \u{2014} failed, 0 steps"), "{}", res.text);
+        assert!(res.text.contains("Could not start agent: No capacity."), "{}", res.text);
+        assert_eq!(r.orch.calls(), vec!["spawn worker", "spawn verifier", "join s-kid1"]);
+
+        // When every slot fails to spawn, status is Error.
+        let r2 = lead();
+        r2.orch
+            .spawn_script
+            .lock()
+            .unwrap()
+            .extend([Err("No capacity.".to_string()), Err("No capacity.".to_string())]);
+        let res2 = r2.call("agent_fanout", json!({"agents":two()})).await;
+        assert_eq!(res2.status, ToolStatus::Error);
+        assert!(res2.text.contains("2 agents: 2 failed"), "{}", res2.text);
     }
 
     #[tokio::test]
@@ -1934,9 +2364,10 @@ mod tests {
         let res = r.call("agent_fanout", json!({"agents":[{"question":"a"},{"question":"b"},{"question":"c"}]})).await;
         assert_eq!(res.status, ToolStatus::Ok);
         assert!(res.text.contains("3 agents: 2 returned, 1 blocked"), "{}", res.text);
-        let h1 = res.text.find("===== agent 1 of 3: s-kid1 (worker) \u{2014} blocked, 7 steps =====").unwrap();
-        let h2 = res.text.find("===== agent 2 of 3: s-kid2 (worker) \u{2014} returned, 7 steps =====").unwrap();
-        let h3 = res.text.find("===== agent 3 of 3: s-kid3 (worker) \u{2014} returned, 7 steps =====").unwrap();
+        assert!(res.text.contains("Summary (3 agents: 2 returned, 1 blocked):"), "{}", res.text);
+        let h1 = res.text.find("===== agent 1 of 3: s-kid1 (worker) \u{2014} blocked, 7 steps").unwrap();
+        let h2 = res.text.find("===== agent 2 of 3: s-kid2 (worker) \u{2014} returned, 7 steps").unwrap();
+        let h3 = res.text.find("===== agent 3 of 3: s-kid3 (worker) \u{2014} returned, 7 steps").unwrap();
         assert!(h1 < h2 && h2 < h3);
         assert!(res.text.find("stuck").unwrap() < res.text.find("done two").unwrap());
         assert!(spawned(&r).iter().all(|s| s.awaited));
@@ -2845,5 +3276,109 @@ mod tests {
         assert_eq!(res.status, ToolStatus::Ok, "{}", res.text);
         assert!(!res.text.contains("role alias:"), "{}", res.text);
         assert_eq!(spawned(&r_custom)[1].role, "judge");
+    }
+
+    #[tokio::test]
+    async fn fanout_queues_large_batches_lazily_preserves_full_handles_and_caps_batch_size() {
+        let cfg = AgentsCfg { max_children: 2, ..AgentsCfg::default() };
+        let r = rig_with(core_role("lead"), false, true, cfg.clone());
+
+        // Over MAX_FANOUT_BATCH is refused before spawning anything.
+        let oversized: Vec<Value> = (0..=MAX_FANOUT_BATCH)
+            .map(|i| json!({"question": format!("entry {i}")}))
+            .collect();
+        let bad = r.call("agent_fanout", json!({"agents": oversized})).await;
+        assert_eq!(bad.status, ToolStatus::Error);
+        assert!(bad.text.contains(&format!("at most {MAX_FANOUT_BATCH}")), "{}", bad.text);
+        assert!(r.orch.calls().is_empty());
+
+        // Set `settlement.full` on s-kid2 to verify `settlement.full` handle is surfaced directly.
+        let full_blob = r.env.ctx.blobs.put_bytes(b"complete uncut report for kid2\nline two\n").unwrap();
+        let mut s2 = Settlement {
+            child: SessionId::from("s-kid2"),
+            role: "worker".into(),
+            outcome: ChildOutcome::Returned,
+            report: "short excerpt two".into(),
+            full: Some(full_blob.clone()),
+            payload: Value::Null,
+            steps: 9,
+            usage: ferret_core::event::Usage::default(),
+        };
+        r.orch.settlements.lock().unwrap().insert(SessionId::from("s-kid2"), s2.clone());
+        s2.child = SessionId::from("s-kid2");
+
+        let batch: Vec<Value> = (1..=5).map(|i| json!({"question": format!("entrypoint {i}")})).collect();
+        let res = r.call("agent_fanout", json!({"agents": batch})).await;
+        assert_eq!(res.status, ToolStatus::Ok, "{}", res.text);
+        assert!(res.text.contains("5 agents: 5 returned"), "{}", res.text);
+        assert!(res.text.contains("Summary (5 agents: 5 returned):"), "{}", res.text);
+        assert!(res.text.contains(&full_blob.handle()), "{}", res.text);
+
+        // Verify lazy-slot scheduling: with max_children=2, spawn #3 happens ONLY after a join completes!
+        let calls = r.orch.calls();
+        let spawn_positions: Vec<usize> = calls
+            .iter()
+            .enumerate()
+            .filter_map(|(i, c)| c.starts_with("spawn").then_some(i))
+            .collect();
+        let first_join = calls.iter().position(|c| c.starts_with("join")).unwrap();
+        assert_eq!(spawn_positions.len(), 5, "{calls:?}");
+        assert!(spawn_positions[2] > first_join, "3rd spawn must wait for a slot to free: {calls:?}");
+
+        // Every summary handle (`settlement.full` and harness-stored report blobs) opens via `out_read`.
+        let opened = r.call("out_read", json!({"handle": full_blob.handle()})).await;
+        assert_eq!(opened.status, ToolStatus::Ok, "{}", opened.text);
+        assert!(opened.text.contains("complete uncut report for kid2"), "{}", opened.text);
+
+        // Cancellation while wave 1 (`s-kid1`, `s-kid2`) hangs must NOT spawn queued items 3..5!
+        let r_cancel = rig_with(core_role("lead"), false, true, cfg);
+        *r_cancel.orch.hang_all.lock().unwrap() = true;
+        let five: Vec<Value> = (1..=5).map(|i| json!({"question": format!("q{i}")})).collect();
+        let (cancelled_res, ()) = tokio::join!(r_cancel.call("agent_fanout", json!({"agents": five})), cancel_soon(&r_cancel));
+        assert_eq!(cancelled_res.status, ToolStatus::Error);
+        assert_eq!(spawned(&r_cancel).len(), 2, "queued items 3..5 must never spawn after cancel");
+    }
+
+    #[tokio::test]
+    async fn copy_salvage_stores_unified_diff_and_added_utf8_files_in_also_stored() {
+        let r = lead_with_files();
+        copy_for(&r, "s-kid1", |dir| {
+            write(dir, "a.txt", "patched line\n");
+            write(dir, "poc_repro.py", "#!/usr/bin/env python3\nprint('BOOM')\n");
+            std::fs::remove_file(dir.join("old.txt")).unwrap();
+        });
+        r.orch.settle("s-kid1", ChildOutcome::BudgetExhausted, "ran out of steps after writing poc", Value::Null);
+        let res = r.call("agent_spawn", json!({"question": "Write PoC", "workspace": "copy"})).await;
+        assert_eq!(res.status, ToolStatus::Error, "{}", res.text);
+        assert!(res.text.contains("Stored copy artifacts (readable with out_read):"), "{}", res.text);
+        assert!(res.text.contains("- unified diff: out:"), "{}", res.text);
+        assert!(res.text.contains("- added `poc_repro.py`: out:"), "{}", res.text);
+
+        let also: Vec<String> = res
+            .meta
+            .get(META_ALSO_STORED)
+            .and_then(Value::as_array)
+            .unwrap()
+            .iter()
+            .filter_map(|v| v.as_str().map(str::to_string))
+            .collect();
+        assert_eq!(also.len(), 2, "{also:?}");
+
+        let diff_handle = format!("out:{}", &also[0][..16]);
+        let diff_read = r.call("out_read", json!({"handle": diff_handle})).await;
+        assert_eq!(diff_read.status, ToolStatus::Ok, "{}", diff_read.text);
+        assert!(
+            diff_read.text.contains("--- a/a.txt")
+                && diff_read.text.contains("+patched line")
+                && diff_read.text.contains("+++ b/poc_repro.py")
+                && diff_read.text.contains("--- a/old.txt"),
+            "{}",
+            diff_read.text
+        );
+
+        let poc_handle = format!("out:{}", &also[1][..16]);
+        let poc_read = r.call("out_read", json!({"handle": poc_handle})).await;
+        assert_eq!(poc_read.status, ToolStatus::Ok, "{}", poc_read.text);
+        assert!(poc_read.text.contains("print('BOOM')"), "{}", poc_read.text);
     }
 }

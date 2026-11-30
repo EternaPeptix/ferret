@@ -81,6 +81,11 @@
 //! - Not looked at: `observe::unviewed(records, input.unviewed_min_lines)`; gaps as `a-b` joined by
 //!   `, `, at most 4 gaps then `, …`.
 //! - Repeated: `observe::repetitions(records, 3)`.
+//! - Failing tool streak: when the trailing `ToolResult` records end with `>= 4` consecutive
+//!   `Error | Invalid | Denied | Timeout` results for the same tool name, emit `Failing tool streak (1)
+//!   — read the refusal and change arguments or tool:` with `- {tool} — {n} consecutive non-ok calls
+//!   (latest: {status})`. Clears as soon as any call succeeds (`Ok`), is `Interrupted`, or uses a
+//!   different tool.
 //! - Out of date: `observe::stale(records)`. For `ExecBeforeWrite` the command shown is the `command`
 //!   argument of the `tool_call` at `Stale::seq` (first line, cut to 80 chars with `…`), or the tool
 //!   name when it has none. Entries are de-duplicated by (kind, path, command) keeping the newest,
@@ -115,6 +120,7 @@ use std::collections::HashSet;
 
 pub const MAX_ITEMS: usize = 8;
 pub const MAX_LINE: usize = 240;
+pub const NON_OK_STREAK_MIN: usize = 4;
 const RECENT_FILES_LIMIT: usize = 5;
 const RECENT_COMMANDS_LIMIT: usize = 3;
 
@@ -221,6 +227,15 @@ pub fn render(input: &HudInput<'_>) -> String {
         .map(|r| format!("- {} {} — {} times, same result", r.tool, r.args, r.count))
         .collect();
     push_list(&mut sections, "Repeated calls", " — the result will not change; do something different", repeated);
+
+    if let Some(streak) = trailing_non_ok_streak(input.records) {
+        push_list(
+            &mut sections,
+            "Failing tool streak",
+            " — read the refusal and change arguments or tool",
+            vec![streak],
+        );
+    }
 
     push_list(&mut sections, "Out of date", "", stale_lines(input.records));
 
@@ -344,6 +359,39 @@ fn cut(s: &str, max: usize) -> String {
     let mut out: String = s.chars().take(max.saturating_sub(1)).collect();
     out.push('…');
     out
+}
+
+/// Deterministic trailing streak warning when the latest `>= NON_OK_STREAK_MIN` `ToolResult` records
+/// all called the same tool and returned `Error | Invalid | Denied | Timeout`.
+fn trailing_non_ok_streak(records: &[Record]) -> Option<String> {
+    let is_streak_fail = |s: ToolStatus| {
+        matches!(s, ToolStatus::Error | ToolStatus::Invalid | ToolStatus::Denied | ToolStatus::Timeout)
+    };
+    let mut results = records.iter().rev().filter_map(|r| match &r.event {
+        Event::ToolResult(t) => Some(t),
+        _ => None,
+    });
+    let latest = results.next()?;
+    if !is_streak_fail(latest.status) {
+        return None;
+    }
+    let tool = latest.name.as_str();
+    let latest_word = match latest.status {
+        ToolStatus::Error => "error",
+        ToolStatus::Invalid => "invalid",
+        ToolStatus::Denied => "denied",
+        ToolStatus::Timeout => "timeout",
+        ToolStatus::Ok | ToolStatus::Interrupted => return None,
+    };
+    let mut count = 1usize;
+    for prev in results {
+        if prev.name == tool && is_streak_fail(prev.status) {
+            count = count.saturating_add(1);
+        } else {
+            break;
+        }
+    }
+    (count >= NON_OK_STREAK_MIN).then(|| format!("- {tool} — {count} consecutive non-ok calls (latest: {latest_word})"))
 }
 
 /// The "Out of date" entries: de-duplicated by (kind, path, command), newest kept, and a stale read
@@ -1269,5 +1317,54 @@ Waiting on the operator (1):\n- q2: Which branch should this target?",
 - `step_2 --flag` — signal TERM\n\
 - `step_3 --flag` — ok"
         );
+    }
+
+    #[test]
+    fn consecutive_non_ok_same_tool_streak_warns_at_four_and_clears_on_ok_or_tool_change() {
+        let non_ok = |seq: u64, name: &str, status: ToolStatus| {
+            rec(
+                seq,
+                Event::ToolResult(ToolResult {
+                    exchanges: Vec::new(),
+                    call_id: CallId::from(format!("c{seq}")),
+                    name: name.into(),
+                    status,
+                    text: format!("err {seq}"),
+                    output: None,
+                    cut: false,
+                    class: ToolClass::State,
+                    meta: Default::default(),
+                    duration_ms: 0,
+                    images: Vec::new(),
+                }),
+            )
+        };
+        let mut recs = vec![
+            non_ok(1, "security_record", ToolStatus::Invalid),
+            non_ok(2, "security_record", ToolStatus::Error),
+            non_ok(3, "security_record", ToolStatus::Denied),
+        ];
+        // 3 in a row: below threshold.
+        assert!(!render(&input(&recs)).contains("Failing tool streak"));
+
+        // 4th non-Ok on the same tool triggers the HUD section.
+        recs.push(non_ok(4, "security_record", ToolStatus::Timeout));
+        let out = render(&input(&recs));
+        assert!(
+            out.contains(
+                "Failing tool streak (1) — read the refusal and change arguments or tool:\n\
+- security_record — 4 consecutive non-ok calls (latest: timeout)"
+            ),
+            "{out}"
+        );
+
+        // Switching to a different tool resets the streak.
+        let mut switched = recs.clone();
+        switched.push(non_ok(5, "security_query", ToolStatus::Error));
+        assert!(!render(&input(&switched)).contains("Failing tool streak"));
+
+        // Succeeding on the same tool clears the streak immediately.
+        recs.push(result(5, "c5", "security_record", ToolClass::State, None, false, json!({})));
+        assert!(!render(&input(&recs)).contains("Failing tool streak"));
     }
 }

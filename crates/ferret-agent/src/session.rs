@@ -183,7 +183,8 @@
 //!   new replay policy re-renders the history, so the prefix guard is primed with the weave as it is
 //!   now. No turn. While a turn runs it is applied between steps, like a rule.
 //! - `Input::Stop`: a child appends `interrupted{REASON_PARENT}`, kills its jobs, stops its children
-//!   and settles `Stopped` with `texts::stopped_report(step)`, so its parent is not left waiting.
+//!   and settles `Stopped` with `texts::stopped_report(step)` (plus `texts::child_salvage_section`
+//!   when its own log holds ledger writes or `Exec`/`Read` outputs), so its parent is not left waiting.
 //!   Anything else: `jobs.kill_all`, `orch.stop_children(session)`. When the last turn ended `Waiting`
 //!   or `Yielded`, append `interrupted{REASON_OPERATOR}` and `turn_end{Stopped}`: the stop is sticky,
 //!   so the settlements and job ends it causes are recorded without starting a turn, and only a user
@@ -233,7 +234,9 @@
 //!    assignment's budget for a child, the session's own for a root). When the note was given and
 //!    `BUDGET_GRACE_STEPS` steps have run since, the child settles `BudgetExhausted` with
 //!    `texts::budget_exhausted_report(step, minutes, last_reply)` (`last_reply` = text of the last
-//!    own model response); a session that is not a child instead opens an inbox item (`Parked`,
+//!    own model response; incomplete child settlements `BudgetExhausted`, `Stopped` and `Failed` also
+//!    append `texts::child_salvage_section` when the child's own log holds ledger writes or `Exec`/`Read`
+//!    outputs); a session that is not a child instead opens an inbox item (`Parked`,
 //!    blocking, text `texts::turn_failed("The session's budget is used up.")`) and the turn ends
 //!    `BudgetExhausted`.
 //! 5. **Compaction** (CONTRACTS-COMPACTION Part K). `w = weave(records)` (a `Woven`), computed here
@@ -3093,8 +3096,14 @@ Name them when you start a new mission instead."
     }
 
     /// Sync the complete settlement before ending the child or returning it to the parent.
-    async fn settle(&mut self, d: Delivery) -> R<Settlement> {
+    async fn settle(&mut self, mut d: Delivery) -> R<Settlement> {
         self.discard_continuation("the child settled before the queued plan completed")?;
+        if matches!(d.outcome, ChildOutcome::BudgetExhausted | ChildOutcome::Stopped | ChildOutcome::Failed) {
+            if let Some(salvage) = texts::child_salvage_section(self.own()) {
+                d.report.push_str("\n\n");
+                d.report.push_str(&salvage);
+            }
+        }
         let (reason, outcome) = match d.outcome {
             ChildOutcome::Returned | ChildOutcome::Blocked => {
                 let r =
@@ -4296,8 +4305,15 @@ Name them when you start a new mission instead."
                     return Ok(flow);
                 }
             }
-            let dropped = c.tool_calls.iter().find(|t| !t.complete).map(|t| t.name.as_str());
-            let text = texts::output_cut(c.usage.completion_tokens, dropped, calls.ran);
+            let dropped = c.tool_calls.iter().find(|t| !t.complete);
+            let has_write_edit = w_tools.iter().any(|t| t.name == "write" || t.name == "edit");
+            let text = texts::output_cut_detail(
+                c.usage.completion_tokens,
+                dropped.map(|t| t.name.as_str()),
+                dropped.map(|t| t.arguments.as_str()),
+                calls.ran,
+                has_write_edit,
+            );
             self.note(Author::Harness, NoteKind::OutputCut, text)?;
             return Ok(Flow::Next);
         }
@@ -5287,7 +5303,7 @@ mod tests {
         assert_eq!(n.len(), 1);
         assert_eq!(
             n[0],
-            texts::output_cut(
+            texts::output_cut_detail(
                 rs.iter()
                     .find_map(|r| match &r.event {
                         Event::ModelResponse(m) => Some(m.usage.completion_tokens),
@@ -5295,7 +5311,9 @@ mod tests {
                     })
                     .unwrap(),
                 None,
-                0
+                None,
+                0,
+                true
             )
         );
         assert_eq!(turn_ends(&rs), vec![TurnEndReason::Yielded]);
@@ -9500,5 +9518,34 @@ mod tests {
             "second prose should fall through to normal gate nudge"
         );
         assert_eq!(turn_ends(&rs), vec![TurnEndReason::Blocked]);
+    }
+
+    #[tokio::test]
+    async fn budget_exhausted_child_appends_harness_authored_salvage_block() {
+        let script = seq(vec![
+            bash("echo salvaged_run_line").into(),
+            Reply::tool("claim", json!({"text": "parser accepts malformed header"}).to_string()).into(),
+            bash("echo second_observation").into(),
+            // Budget max_steps=3 triggers wrapup warning on step 4, then 2 grace steps (steps 4 and 5) -> BudgetExhausted.
+            Reply::tool("note", json!({"text": "still checking"}).to_string()).into(),
+            Reply::tool("note", json!({"text": "ran out of time"}).to_string()).into(),
+        ]);
+        let mut kid = Fx::new("worker", true, true, script).await;
+        kid.track_producers();
+        let budget = Budget { max_steps: Some(3), max_minutes: None };
+        let session = kid.create_with(budget, Some((SessionId::from("s-lead"), "Check header parser".into())));
+        let End::Settled(s) = run_with(session, vec![]).await else {
+            panic!("expected child to settle BudgetExhausted");
+        };
+        assert_eq!(s.outcome, ChildOutcome::BudgetExhausted);
+        assert!(
+            s.report.contains("Salvaged by the harness from this agent's log"),
+            "missing salvage block: {}",
+            s.report
+        );
+        assert!(s.report.contains("Ledger records written: c1"), "{}", s.report);
+        assert!(s.report.contains("Recent Exec/Read outputs (2):"), "{}", s.report);
+        assert!(s.report.contains("(bash, exit 0, 1 line): `echo salvaged_run_line`"), "{}", s.report);
+        assert!(s.report.contains("(bash, exit 0, 1 line): `echo second_observation`"), "{}", s.report);
     }
 }
