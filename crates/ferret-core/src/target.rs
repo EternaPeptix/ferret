@@ -16,8 +16,11 @@
 //!   security state's asset ids, statuses as T6 says (folding `NodeSeen`, `Edge`, `Coverage`, `Finding`,
 //!   `Resolves` with synthesized `Host`/`Ip` nodes, `SecurityFinding` promoting to `NodeStatus::Finding`,
 //!   `Disposition` promoting `ruled_out`/`no_issue_found` to `NodeStatus::Tested`, `DeadEnd`, and `Passive`),
-//!   `±5`-line sink-proximity matching in [`TargetStore::find_duplicate_findings`], and the summary text of
-//!   T5. Credential profiles live beside them under `creds/` (`crate::creds`, part S).
+//!   RFC 3986 unreserved percent-decoding (`ALPHA`, `DIGIT`, `-`, `.`, `_`, `~`, never `%2F`, `%3F`, `%23`,
+//!   or `%7B`/`%7D`) before path template and surface canonicalization so `/%61pi/v1` and `/api/v1` share
+//!   one `Endpoint` identity while reserved/brace escapes remain distinct, `±5`-line sink-proximity matching
+//!   in [`TargetStore::find_duplicate_findings`], and the summary text of T5. Credential profiles live beside
+//!   them under `creds/` (`crate::creds`, part S).
 
 use serde::{Deserialize, Serialize};
 use std::net::IpAddr;
@@ -494,11 +497,59 @@ pub fn registrable_domain(host: &str) -> Option<String> {
     Some(labels[n - take..].join("."))
 }
 
-/// A path with numeric and UUID-like segments replaced by `{id}` (T4); the query is dropped.
+fn is_rfc3986_unreserved(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_' | b'~')
+}
+
+fn hex_nibble(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
+/// Decode percent-encoded RFC 3986 unreserved ASCII characters (`ALPHA`, `DIGIT`, `-`, `.`, `_`, `~`)
+/// in a single pass, keeping reserved/delimiter escapes (`%2F`, `%3F`, `%23`, `%7B`, `%7D`, `%25`, etc.)
+/// intact so path boundaries and `{id}` templates cannot be spoofed.
+fn decode_unreserved_percent(raw: &str) -> String {
+    let bytes = raw.as_bytes();
+    let mut out = String::with_capacity(raw.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes.get(i) == Some(&b'%') {
+            if let (Some(&h_raw), Some(&l_raw)) = (bytes.get(i + 1), bytes.get(i + 2)) {
+                if let (Some(h), Some(l)) = (hex_nibble(h_raw), hex_nibble(l_raw)) {
+                    let b = (h << 4) | l;
+                    if is_rfc3986_unreserved(b) {
+                        out.push(char::from(b));
+                    } else {
+                        out.push('%');
+                        out.push(char::from(h_raw));
+                        out.push(char::from(l_raw));
+                    }
+                    i += 3;
+                    continue;
+                }
+            }
+        }
+        let Some(rest) = raw.get(i..) else { break };
+        let Some(ch) = rest.chars().next() else { break };
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
+/// A path with RFC 3986 unreserved percent-escapes decoded and numeric / UUID-like segments replaced
+/// by `{id}` (T4); the query and fragment are dropped.
 pub fn path_template(path: &str) -> String {
     let path = path.split(['?', '#']).next().unwrap_or("");
     let path = if path.is_empty() { "/" } else { path };
-    path.split('/')
+    let decoded = decode_unreserved_percent(path);
+    decoded
+        .split('/')
         .map(|seg| {
             let numeric = !seg.is_empty() && seg.chars().all(|c| c.is_ascii_digit());
             let uuid_like =
@@ -620,7 +671,7 @@ fn normalize_vuln_class(raw: &str) -> String {
 }
 
 fn normalize_path_part(path: &str) -> String {
-    let lower = path.to_ascii_lowercase().replace("%7b", "{").replace("%7d", "}");
+    let lower = decode_unreserved_percent(path).to_ascii_lowercase();
     let templated = path_template(&lower);
     let mut collapsed = String::with_capacity(templated.len());
     let mut prev_slash = false;
@@ -647,7 +698,16 @@ fn normalize_path_part(path: &str) -> String {
     }
 }
 
-fn normalize_surface(raw: &str) -> String {
+fn raw_url_path(without_method: &str) -> Option<&str> {
+    let (_, after_scheme) = without_method.split_once("://")?;
+    let before_qf = after_scheme.split(['?', '#']).next().unwrap_or(after_scheme);
+    match before_qf.find('/') {
+        Some(idx) => before_qf.get(idx..),
+        None => Some("/"),
+    }
+}
+
+pub(crate) fn normalize_surface(raw: &str) -> String {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         return String::new();
@@ -682,7 +742,8 @@ fn normalize_surface(raw: &str) -> String {
                     }
                     None => host,
                 };
-                let p = normalize_path_part(u.path());
+                let raw_path = raw_url_path(without_method).unwrap_or_else(|| u.path());
+                let p = normalize_path_part(raw_path);
                 return format!("{host_port}{p}");
             }
         }
@@ -2289,5 +2350,85 @@ mod tests {
             )
             .unwrap();
         assert!(far.is_empty());
+    }
+
+    #[test]
+    fn unreserved_percent_escapes_canonicalize_endpoints_while_reserved_and_brace_escapes_stay_distinct() {
+        // RFC 3986 unreserved characters (ALPHA, DIGIT, '-', '.', '_', '~') decode before templating.
+        assert_eq!(normalize_path_part("/%61pi"), "/api");
+        assert_eq!(normalize_path_part("/%61pi/v1/"), normalize_path_part("/api/v1"));
+        assert_eq!(normalize_path_part("/%41PI/%76%31"), normalize_path_part("/api/v1"));
+        assert_eq!(
+            normalize_path_part("/static/app%2Dbundle%2E1%5F0%7Emin.js"),
+            normalize_path_part("/static/app-bundle.1_0~min.js")
+        );
+        assert_eq!(normalize_path_part("/users/%34%32/profile"), "/users/{id}/profile");
+
+        // Endpoint locators built via path_template share the exact same Endpoint node_id.
+        let ep_encoded = format!("GET https://api.acme.test:443{}", path_template("/%61pi/v1"));
+        let ep_plain = format!("GET https://api.acme.test:443{}", path_template("/api/v1"));
+        assert_eq!(ep_encoded, ep_plain);
+        assert_eq!(node_id(NodeKind::Endpoint, &ep_encoded), node_id(NodeKind::Endpoint, &ep_plain));
+
+        // Reserved delimiters (%2F '/', %3F '?', %23 '#'), template braces (%7B '{', %7D '}'),
+        // and double-encoding (%2561) are NEVER decoded into structural characters.
+        assert_ne!(normalize_path_part("/%2f"), normalize_path_part("/"));
+        assert_eq!(normalize_path_part("/v1/%2f/admin"), "/v1/%2f/admin");
+        assert_ne!(normalize_path_part("/v1/%2f/admin"), normalize_path_part("/v1/admin"));
+        assert_eq!(normalize_path_part("/v1/%3f/x"), "/v1/%3f/x");
+        assert_eq!(normalize_path_part("/v1/%23/x"), "/v1/%23/x");
+        assert_eq!(normalize_path_part("/%7b"), "/%7b");
+        assert_ne!(normalize_path_part("/%7b"), normalize_path_part("/{"));
+        assert_eq!(normalize_path_part("/%7bid%7d"), "/%7bid%7d");
+        assert_ne!(normalize_path_part("/%7bid%7d"), normalize_path_part("/{id}"));
+        assert_eq!(normalize_path_part("/%2561pi"), "/%2561pi");
+        assert_ne!(normalize_path_part("/%2561pi"), normalize_path_part("/api"));
+
+        assert_eq!(
+            normalize_surface("GET https://api.acme.test/%61pi/v1"),
+            normalize_surface("GET https://api.acme.test/api/v1")
+        );
+        assert_ne!(
+            normalize_surface("GET https://api.acme.test/v1/%7bid%7d"),
+            normalize_surface("GET https://api.acme.test/v1/42")
+        );
+        assert_ne!(
+            normalize_surface("GET https://api.acme.test/v1/%2fadmin"),
+            normalize_surface("GET https://api.acme.test/v1/admin")
+        );
+
+        // TargetStore folds findings recorded against `/%61pi/v1` onto `/api/v1` Endpoint node,
+        // while keeping `/%2f` and `/%7b` surfaces separate.
+        let d = tempfile::tempdir().unwrap();
+        let s = store(&d);
+        let api_ep = format!("GET https://api.acme.test:443{}", path_template("/api/v1"));
+        let pct_slash_ep = format!("GET https://api.acme.test:443{}", path_template("/api/%2fv1"));
+        let pct_brace_ep = format!("GET https://api.acme.test:443{}", path_template("/api/%7bid%7d"));
+        s.append(
+            "acme",
+            vec![
+                seen(NodeKind::Endpoint, &api_ep, "m-1", 10),
+                seen(NodeKind::Endpoint, &pct_slash_ep, "m-1", 11),
+                seen(NodeKind::Endpoint, &pct_brace_ep, "m-1", 12),
+                GraphLine::SecurityFinding {
+                    id: "fn-pct".into(),
+                    mission: "m-2".into(),
+                    title: "SQLi on api v1".into(),
+                    vuln_class: "CWE-89".into(),
+                    surface: "GET https://api.acme.test/%61pi/%76%31".into(),
+                    param_or_sink: "q".into(),
+                    severity: "high".into(),
+                    confidence: "high".into(),
+                    at_ms: 20,
+                    prev: String::new(),
+                },
+            ],
+        )
+        .unwrap();
+        let nodes = s.nodes("acme").unwrap();
+        let by = |loc: &str| nodes.iter().find(|n| n.locator == loc).unwrap();
+        assert_eq!(by(&api_ep).status, NodeStatus::Finding);
+        assert_eq!(by(&pct_slash_ep).status, NodeStatus::Untested);
+        assert_eq!(by(&pct_brace_ep).status, NodeStatus::Untested);
     }
 }

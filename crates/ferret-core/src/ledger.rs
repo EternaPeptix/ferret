@@ -490,7 +490,11 @@ pub struct LedgerState {
 // - `PlanUpdate` to `Done` requires a non-empty `note` or at least one evidence id, and every
 //   evidence id must exist; to `Dropped` requires a non-empty `note`;
 // - `ClaimUpdate` to `Supported` requires the claim to have at least one evidence record with
-//   `supports == true` and `attested == true`; to `Refuted`/`Withdrawn` requires a non-empty note;
+//   `supports == true` and `attested == true`; to `Refuted`/`Withdrawn` requires a non-empty note and
+//   is refused while any `Active` structured `Finding` in `security.findings` links to that claim
+//   (`claim == Some(&id)`), naming the `fn-…` IDs to withdraw or update first;
+// - `LedgerState::claim_is_live(claim_id)` is `true` iff `claim_id` exists in `claims` and its status is
+//   neither `Refuted` nor `Withdrawn`;
 // - `EvidenceAdd` requires the claim id to exist and a non-empty `note`; when `grade` is present it must agree
 //   with `kind` (`Execution` exactly when the grade is `Run`), else refused with a sentence saying the
 //   harness recorded a grade that contradicts the kind (a harness fault, not the model's: nothing to fix
@@ -508,7 +512,8 @@ pub struct LedgerState {
 // `GoalMetSet` with `Open` is refused by `validate` and ignored by `apply`), so the model can move the
 // claim toward a conclusion but never retract it. `validate` requires: a goal is set; the target is
 // `Supported` or `Refuted`; a non-blank `note`; at least one named evidence id, every id existing, every
-// one attested and supporting; at least one of them of kind `Execution`, i.e. a run (a quote of analysis
+// one attested, supporting, and attached to a live claim (`claim_is_live`, not `Refuted` or `Withdrawn`);
+// at least one of them of kind `Execution`, i.e. a run (a quote of analysis
 // output, of a read, or of reference data alone is refused: run the target and cite the run). That refusal
 // reads: `None of the cited evidence is a run: {labels}.`
 // where `{labels}` is `LedgerState::evidence_labels` of the cited ids, then, for each grade present among
@@ -875,6 +880,7 @@ impl LedgerState {
             LedgerOp::ClaimAdd { text, assets } => {
                 let id = next_id("c", self.claims.len());
                 self.claim_sessions.push(entry.session.clone());
+                self.security.set_claim_status(&id, ClaimStatus::Open);
                 self.claims.push(Claim {
                     id,
                     text: text.clone(),
@@ -888,6 +894,7 @@ impl LedgerState {
                 if let Some(c) = self.claims.iter_mut().find(|c| &c.id == id) {
                     c.status = *status;
                     c.note = note.clone();
+                    self.security.set_claim_status(id, *status);
                 }
             }
             LedgerOp::EvidenceAdd(input) => {
@@ -989,6 +996,15 @@ impl LedgerState {
             }
         }
         out
+    }
+
+    /// Whether `claim_id` names an existing claim whose status is `Open` or `Supported`
+    /// (not `Refuted` or `Withdrawn`).
+    pub fn claim_is_live(&self, claim_id: &str) -> bool {
+        self.claims
+            .iter()
+            .find(|c| c.id == claim_id)
+            .is_some_and(|c| !matches!(c.status, ClaimStatus::Refuted | ClaimStatus::Withdrawn))
     }
 
     fn push_step(&mut self, text: &str) {
@@ -1130,13 +1146,32 @@ impl LedgerState {
                             ));
                         }
                     }
-                    ClaimStatus::Refuted | ClaimStatus::Withdrawn if blank(note) => {
-                        return Err(format!(
-                            "Claim {id} cannot be marked {} without a note. Call claim_update again with a `note` saying what showed it false or why you are withdrawing it.",
-                            if *status == ClaimStatus::Refuted { "refuted" } else { "withdrawn" }
-                        ));
+                    ClaimStatus::Refuted | ClaimStatus::Withdrawn => {
+                        let label = if *status == ClaimStatus::Refuted { "refuted" } else { "withdrawn" };
+                        if blank(note) {
+                            return Err(format!(
+                                "Claim {id} cannot be marked {label} without a note. Call claim_update again with a `note` saying what showed it false or why you are withdrawing it."
+                            ));
+                        }
+                        let linked: Vec<&str> = self
+                            .security
+                            .findings
+                            .values()
+                            .filter(|f| {
+                                f.status == crate::security_state::FindingStatus::Active
+                                    && f.claim.as_deref() == Some(id.as_str())
+                            })
+                            .map(|f| f.id.as_str())
+                            .collect();
+                        if !linked.is_empty() {
+                            return Err(format!(
+                                "Claim {id} cannot be marked {label} while active security finding {} links to it. Withdraw or update {} with `security_record` (`finding_update` with `status: \"withdrawn\"`) first, then update claim {id}.",
+                                linked.join(", "),
+                                linked.join(", "),
+                            ));
+                        }
                     }
-                    _ => {}
+                    ClaimStatus::Open => {}
                 }
             }
             LedgerOp::EvidenceAdd(input) => {
@@ -1350,6 +1385,12 @@ impl LedgerState {
             return Err(format!(
                 "Evidence {} is not attested evidence that supports the conclusion, so it cannot back it. Cite only attested, supporting evidence records.",
                 e.id
+            ));
+        }
+        if let Some(e) = cited.iter().find(|e| !self.claim_is_live(&e.input.claim)) {
+            return Err(format!(
+                "Evidence {} belongs to claim {}, which was refuted or withdrawn, so it cannot back the goal-met conclusion. Cite attested, supporting execution evidence on an open or supported claim.",
+                e.id, e.input.claim
             ));
         }
         let executed: Vec<&&Evidence> = cited.iter().filter(|e| e.input.kind == EvidenceKind::Execution).collect();
@@ -3596,5 +3637,141 @@ mod tests {
         assert!(goal_at < finish_at && finish_at < sec_at && sec_at < json_at, "{md}");
         assert!(md.contains("- assets: 1 (0 tested, 0 deferred, 1 untested)"), "{md}");
         assert!(md.contains("\"locator\": \"app.example.test\""), "{md}");
+    }
+
+    #[test]
+    fn claim_is_live_goal_met_dead_claim_exclusion_and_claim_update_active_finding_guard() {
+        use crate::security_state::{
+            FindingConfidence, FindingInput, FindingSeverity, FindingStatus, FindingUpdateInput, SecurityOp,
+        };
+
+        let mut s = build(vec![
+            LedgerOp::GoalSet { text: "Verify auth bypass".into() },
+            LedgerOp::ClaimAdd { text: "Endpoint allows unauth read".into(), assets: Vec::new() },
+            LedgerOp::EvidenceAdd(ev("c1", true, true)),
+            LedgerOp::ClaimAdd { text: "Secondary check".into(), assets: Vec::new() },
+            LedgerOp::EvidenceAdd(static_ev("c2")),
+        ]);
+        assert!(!s.claim_is_live("c999"));
+        assert!(s.claim_is_live("c1"));
+        assert!(s.claim_is_live("c2"));
+
+        // Supported claim remains live.
+        let sup = LedgerOp::ClaimUpdate { id: "c1".into(), status: ClaimStatus::Supported, note: String::new() };
+        assert!(s.validate(&sup, false).is_ok());
+        s.apply(&entry(6, sup));
+        assert!(s.claim_is_live("c1"));
+
+        // Link an active structured finding to c1.
+        let finding = FindingInput {
+            title: "Missing authentication on export".into(),
+            description: "Unauthenticated GET returns full export.".into(),
+            impact: "Cross-tenant data disclosure.".into(),
+            target: "https://api.acme.test".into(),
+            evidence: vec!["e1".into()],
+            counterevidence: "Checked upstream proxy rules.".into(),
+            confidence: FindingConfidence::High,
+            confidence_rationale: None,
+            severity_change_conditions: "None.".into(),
+            cvss_breakdown: None,
+            severity: Some(FindingSeverity::High),
+            technical_analysis: None,
+            remediation_steps: None,
+            assumptions: None,
+            poc_description: None,
+            poc_handle: None,
+            fix_effort: None,
+            endpoint: Some("/v1/export".into()),
+            method: Some("GET".into()),
+            cve: None,
+            cwe: Some("CWE-306".into()),
+            code_locations: Vec::new(),
+            fix_verification: None,
+            http_exchanges: Vec::new(),
+            asset: None,
+            claim: Some("c1".into()),
+        };
+        let fid = finding.id();
+        let rec_op = LedgerOp::Security(SecurityOp::FindingRecord { finding: Box::new(finding) });
+        assert!(s.validate(&rec_op, false).is_ok());
+        s.apply(&entry(7, rec_op));
+
+        // Refuting or withdrawing c1 while active finding fid links to it is refused naming fid.
+        for target_status in [ClaimStatus::Refuted, ClaimStatus::Withdrawn] {
+            let err = refusal(
+                &s,
+                LedgerOp::ClaimUpdate { id: "c1".into(), status: target_status, note: "rechecked".into() },
+                false,
+            );
+            assert!(err.contains(&fid) && err.contains("finding_update"), "{err}");
+        }
+
+        // Historical sealed journals that recorded ClaimUpdate after FindingRecord still fold cleanly via apply.
+        let mut historical = s.clone();
+        historical.apply(&entry(
+            8,
+            LedgerOp::ClaimUpdate { id: "c1".into(), status: ClaimStatus::Refuted, note: "legacy entry".into() },
+        ));
+        assert!(!historical.claim_is_live("c1"));
+        assert_eq!(historical.security.findings[&fid].status, FindingStatus::Active);
+
+        // Withdrawing the linked finding unblocks ClaimUpdate to Refuted / Withdrawn.
+        let withdraw_fn = LedgerOp::Security(SecurityOp::FindingUpdate {
+            update: Box::new(FindingUpdateInput {
+                id: fid,
+                update_reason: "middleware enforced auth in prod config".into(),
+                title: None,
+                description: None,
+                impact: None,
+                target: None,
+                evidence: Vec::new(),
+                counterevidence: None,
+                confidence: None,
+                confidence_rationale: None,
+                severity_change_conditions: None,
+                cvss_breakdown: None,
+                severity: None,
+                technical_analysis: None,
+                remediation_steps: None,
+                assumptions: None,
+                poc_description: None,
+                poc_handle: None,
+                fix_effort: None,
+                endpoint: None,
+                method: None,
+                cve: None,
+                cwe: None,
+                code_locations: None,
+                fix_verification: None,
+                http_exchanges: Vec::new(),
+                status: Some(FindingStatus::Withdrawn),
+                withdrawn_reason: Some("not reachable in prod".into()),
+            }),
+        });
+        assert!(s.validate(&withdraw_fn, false).is_ok());
+        s.apply(&entry(8, withdraw_fn));
+
+        let refute_c1 = LedgerOp::ClaimUpdate { id: "c1".into(), status: ClaimStatus::Refuted, note: "disproved".into() };
+        assert!(s.validate(&refute_c1, false).is_ok());
+        s.apply(&entry(9, refute_c1));
+        assert!(!s.claim_is_live("c1"));
+
+        // GoalMetSet refuses execution evidence e1 because parent claim c1 is Refuted (alone or mixed with e2).
+        let err_single = refusal(&s, conclude(GoalMetStatus::Supported, &["e1"]), false);
+        assert!(err_single.contains("e1") && err_single.contains("c1") && err_single.contains("refuted or withdrawn"), "{err_single}");
+        let err_mixed = refusal(&s, conclude(GoalMetStatus::Supported, &["e1", "e2"]), false);
+        assert!(err_mixed.contains("e1") && err_mixed.contains("c1"), "{err_mixed}");
+
+        // Same for Withdrawn claim.
+        let withdraw_c1 =
+            LedgerOp::ClaimUpdate { id: "c1".into(), status: ClaimStatus::Withdrawn, note: "withdrawn".into() };
+        assert!(s.validate(&withdraw_c1, false).is_ok());
+        s.apply(&entry(10, withdraw_c1));
+        assert!(!s.claim_is_live("c1"));
+        assert!(refusal(&s, conclude(GoalMetStatus::Refuted, &["e1"]), false).contains("refuted or withdrawn"));
+
+        // Fresh execution evidence on live claim c2 succeeds.
+        s.apply(&entry(11, LedgerOp::EvidenceAdd(ev("c2", true, true))));
+        assert!(s.validate(&conclude(GoalMetStatus::Refuted, &["e3"]), false).is_ok());
     }
 }

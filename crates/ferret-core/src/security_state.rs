@@ -17,7 +17,13 @@
 //! deterministic 3-axis fingerprint deduplication (using [`canonical_vuln_class`], `"workspace"`
 //! Axis-2 for non-URL source targets, and [`primary_sink_location`] sink-last Axis-3) plus `±5`-line
 //! (or overlapping-span) sink proximity on the same canonical file, vulnerability class, and Axis-2
-//! target against other active findings. Typed
+//! target against other active findings, and refuse linking or keeping an active finding against a
+//! `Refuted` or `Withdrawn` claim (while `apply` stays replay-safe on historical journals).
+//! [`SecurityState::unbacked_high_confidence_findings`] excludes evidence whose parent claim is
+//! `Refuted` or `Withdrawn`, and [`SecurityState::unbacked_reports`] (included in
+//! [`SecurityState::has_open_coverage_gaps`] and [`SecurityState::has_open_coverage_gaps_with`]) flags
+//! `reported` surfaces that lack both a matching active finding and a `run`-backed `Supported` claim.
+//! Typed
 //! conditions unblock claim/dead-end references only when every prerequisite is recorded. Crash
 //! signatures retain frame-zero lines, omit caller lines, and exclude timeout/OOM/non-crash outcomes;
 //! each signature retains its last six attempts. Prefix resolution prefers exact IDs/aliases and
@@ -1347,6 +1353,10 @@ pub struct SecurityState {
     pub surface_coverage: BTreeMap<String, SurfaceCoverage>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub findings: BTreeMap<String, Finding>,
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub(crate) dead_claims: BTreeSet<String>,
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub(crate) supported_claims: BTreeSet<String>,
 }
 
 /// Hash a length-delimited tuple; no separator ambiguity or truncated-hash collisions.
@@ -1740,8 +1750,30 @@ impl SecurityState {
     }
 
     /// Active structured findings rated `confidence == high` that carry no attested, supporting
-    /// `run`-grade execution evidence in `evidence`, in deterministic ID order.
+    /// `run`-grade execution evidence on a live (non-`Refuted`, non-`Withdrawn`) claim in `evidence`,
+    /// in deterministic ID order.
     pub fn unbacked_high_confidence_findings(&self, evidence: &[crate::ledger::Evidence]) -> Vec<&Finding> {
+        self.unbacked_high_confidence_findings_inner(evidence, |cid| !self.dead_claims.contains(cid))
+    }
+
+    /// Like [`SecurityState::unbacked_high_confidence_findings`], consulting `ledger.claims` directly
+    /// in addition to folded claim-status tracking.
+    pub fn unbacked_high_confidence_findings_with<'a>(&'a self, ledger: &'a LedgerState) -> Vec<&'a Finding> {
+        self.unbacked_high_confidence_findings_inner(&ledger.evidence, |cid| {
+            !self.dead_claims.contains(cid)
+                && ledger
+                    .claims
+                    .iter()
+                    .find(|c| c.id == cid)
+                    .is_none_or(|c| !matches!(c.status, crate::ledger::ClaimStatus::Refuted | crate::ledger::ClaimStatus::Withdrawn))
+        })
+    }
+
+    fn unbacked_high_confidence_findings_inner<'a>(
+        &'a self,
+        evidence: &[crate::ledger::Evidence],
+        claim_live: impl Fn(&str) -> bool,
+    ) -> Vec<&'a Finding> {
         let ev_by_id: std::collections::HashMap<&str, &crate::ledger::Evidence> =
             evidence.iter().map(|e| (e.id.as_str(), e)).collect();
         self.findings
@@ -1753,18 +1785,208 @@ impl SecurityState {
                         e.input.attested
                             && e.input.supports
                             && e.input.grade_or_kind() == crate::event::EvidenceGrade::Run
+                            && claim_live(&e.input.claim)
                     })
                 })
             })
             .collect()
     }
 
+    /// `SurfaceOutcome::Reported` coverage entries that lack BOTH an `Active` [`Finding`] matching
+    /// their `asset` or normalized `surface` locator AND a `Run`-backed `Supported` `Claim`
+    /// referenced by their `evidence` IDs, in deterministic ID order.
+    pub fn unbacked_reports<'a>(&'a self, ledger: &'a LedgerState) -> Vec<&'a SurfaceCoverage> {
+        self.unbacked_reports_inner(&ledger.evidence, |cid| {
+            ledger.claims.iter().any(|c| c.id == cid && c.status == crate::ledger::ClaimStatus::Supported)
+        })
+    }
+
+    /// Self-contained counterpart to [`SecurityState::unbacked_reports`] using folded claim statuses
+    /// recorded via [`LedgerState::apply`].
+    pub fn unbacked_reports_in_self(&self, evidence: &[crate::ledger::Evidence]) -> Vec<&SurfaceCoverage> {
+        self.unbacked_reports_inner(evidence, |cid| self.supported_claims.contains(cid))
+    }
+
+    fn unbacked_reports_inner<'a>(
+        &'a self,
+        evidence: &[crate::ledger::Evidence],
+        is_supported_claim: impl Fn(&str) -> bool,
+    ) -> Vec<&'a SurfaceCoverage> {
+        let ev_by_id: std::collections::HashMap<&str, &crate::ledger::Evidence> =
+            evidence.iter().map(|e| (e.id.as_str(), e)).collect();
+        let mut run_backed_claims: BTreeSet<&str> = BTreeSet::new();
+        for e in evidence {
+            if e.input.attested
+                && e.input.supports
+                && e.input.grade_or_kind() == crate::event::EvidenceGrade::Run
+                && is_supported_claim(&e.input.claim)
+            {
+                run_backed_claims.insert(e.input.claim.as_str());
+            }
+        }
+        let active_findings: Vec<&Finding> =
+            self.findings.values().filter(|f| f.status == FindingStatus::Active).collect();
+
+        self.surface_coverage
+            .values()
+            .filter(|entry| entry.outcome == SurfaceOutcome::Reported)
+            .filter(|entry| {
+                let backed_by_finding =
+                    active_findings.iter().any(|f| self.finding_matches_surface_coverage(entry, f));
+                if backed_by_finding {
+                    return false;
+                }
+                let backed_by_claim = entry.evidence.iter().any(|eid| {
+                    ev_by_id.get(eid.as_str()).is_some_and(|ev| {
+                        ev.input.attested
+                            && ev.input.supports
+                            && run_backed_claims.contains(ev.input.claim.as_str())
+                    })
+                });
+                !backed_by_claim
+            })
+            .collect()
+    }
+
+    fn finding_matches_surface_coverage(&self, entry: &SurfaceCoverage, f: &Finding) -> bool {
+        if f.status != FindingStatus::Active {
+            return false;
+        }
+        let entry_asset = entry.asset.as_deref().map(str::trim).filter(|s| !s.is_empty());
+        let finding_asset = f.asset.as_deref().map(str::trim).filter(|s| !s.is_empty());
+        if let (Some(ea), Some(fa)) = (entry_asset, finding_asset) {
+            if ea == fa {
+                return true;
+            }
+        }
+
+        let norm_trim = |raw: &str| -> String {
+            let n = crate::target::normalize_surface(raw);
+            if n.len() > 1 {
+                n.trim_end_matches('/').to_string()
+            } else {
+                n
+            }
+        };
+        let repo_file = |raw: &str| -> Option<String> {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() || trimmed.contains("://") || trimmed.chars().any(char::is_whitespace) {
+                return None;
+            }
+            let file_part = trimmed
+                .rsplit_once(':')
+                .filter(|(_, line)| !line.is_empty() && line.bytes().all(|b| b.is_ascii_digit()))
+                .map_or(trimmed, |(fp, _)| fp);
+            validate_relative_posix_path(file_part).ok()
+        };
+
+        let mut cov_surfaces: Vec<String> = Vec::new();
+        let entry_surf = norm_trim(&entry.surface);
+        if !entry_surf.is_empty() {
+            cov_surfaces.push(entry_surf);
+        }
+        if let Some(ea) = entry_asset {
+            if let Some(a) = self.assets.get(ea) {
+                let an = norm_trim(&a.locator);
+                if !an.is_empty() && !cov_surfaces.contains(&an) {
+                    cov_surfaces.push(an);
+                }
+            }
+        }
+
+        let mut f_surfaces: Vec<String> = Vec::new();
+        if let Some(fa) = finding_asset {
+            if let Some(a) = self.assets.get(fa) {
+                let an = norm_trim(&a.locator);
+                if !an.is_empty() {
+                    f_surfaces.push(an);
+                }
+            }
+        }
+        let target_norm = norm_trim(&f.target);
+        if let Some(ep) = f.endpoint.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            let ep_norm = norm_trim(ep);
+            if ep_norm.starts_with('/')
+                && !target_norm.is_empty()
+                && !target_norm.starts_with('/')
+                && !f.target.trim().chars().any(char::is_whitespace)
+            {
+                let host_part = target_norm.split('/').next().unwrap_or(&target_norm);
+                if !host_part.is_empty() {
+                    f_surfaces.push(format!("{host_part}{ep_norm}"));
+                } else {
+                    f_surfaces.push(ep_norm);
+                }
+            } else if !ep_norm.is_empty() {
+                f_surfaces.push(ep_norm);
+            }
+        } else if !target_norm.is_empty() {
+            f_surfaces.push(target_norm);
+        }
+
+        let surfaces_match = |a: &str, b: &str| -> bool {
+            if a == b {
+                return true;
+            }
+            if a.starts_with('/') {
+                return b.strip_suffix(a).is_some_and(|h| !h.is_empty() && !h.contains('/'));
+            }
+            if b.starts_with('/') {
+                return a.strip_suffix(b).is_some_and(|h| !h.is_empty() && !h.contains('/'));
+            }
+            false
+        };
+        if cov_surfaces.iter().any(|cs| f_surfaces.iter().any(|fs| surfaces_match(cs, fs))) {
+            return true;
+        }
+
+        if let Some(ef) = repo_file(&entry.surface) {
+            if f.code_locations.iter().any(|loc| validate_relative_posix_path(&loc.file).ok().as_deref() == Some(ef.as_str())) {
+                return true;
+            }
+            if f.endpoint.as_deref().map(str::trim).is_none_or(str::is_empty)
+                && repo_file(&f.target).as_deref() == Some(ef.as_str())
+            {
+                return true;
+            }
+        }
+        false
+    }
+
+    pub(crate) fn set_claim_status(&mut self, claim_id: &str, status: crate::ledger::ClaimStatus) {
+        match status {
+            crate::ledger::ClaimStatus::Open => {
+                self.dead_claims.remove(claim_id);
+                self.supported_claims.remove(claim_id);
+            }
+            crate::ledger::ClaimStatus::Supported => {
+                self.dead_claims.remove(claim_id);
+                self.supported_claims.insert(claim_id.to_string());
+            }
+            crate::ledger::ClaimStatus::Refuted | crate::ledger::ClaimStatus::Withdrawn => {
+                self.supported_claims.remove(claim_id);
+                self.dead_claims.insert(claim_id.to_string());
+            }
+        }
+    }
+
     /// Whether the security state still has open coverage gaps: untested mandatory assets, open
-    /// `needs_follow_up` surface entries, or cleared surfaces without attested `run` evidence.
+    /// `needs_follow_up` surface entries, cleared surfaces without attested `run` evidence, or
+    /// `reported` surfaces without an active finding or `run`-backed `Supported` claim.
     pub fn has_open_coverage_gaps(&self, evidence: &[crate::ledger::Evidence]) -> bool {
         !self.mandatory_open().is_empty()
             || !self.surface_coverage_follow_ups().is_empty()
             || !self.unbacked_clears(evidence).is_empty()
+            || !self.unbacked_reports_in_self(evidence).is_empty()
+    }
+
+    /// Like [`SecurityState::has_open_coverage_gaps`], consulting `ledger` directly for
+    /// [`SecurityState::unbacked_reports`].
+    pub fn has_open_coverage_gaps_with(&self, ledger: &LedgerState) -> bool {
+        !self.mandatory_open().is_empty()
+            || !self.surface_coverage_follow_ups().is_empty()
+            || !self.unbacked_clears(&ledger.evidence).is_empty()
+            || !self.unbacked_reports(ledger).is_empty()
     }
 
     pub fn newly_unlocked(&self) -> Vec<String> {
@@ -2017,8 +2239,14 @@ impl SecurityState {
                     asset(aid)?;
                 }
                 if let Some(cid) = f.claim.as_deref() {
-                    if !ledger.claims.iter().any(|c| c.id == cid) {
+                    let Some(claim) = ledger.claims.iter().find(|c| c.id == cid) else {
                         return Err(format!("Claim `{cid}` does not exist; record the claim before linking a finding."));
+                    };
+                    if matches!(claim.status, crate::ledger::ClaimStatus::Refuted | crate::ledger::ClaimStatus::Withdrawn) {
+                        let st = if claim.status == crate::ledger::ClaimStatus::Refuted { "refuted" } else { "withdrawn" };
+                        return Err(format!(
+                            "Claim `{cid}` is {st} and cannot back an active finding; open a new claim or reopen `{cid}` with `claim` before recording the finding."
+                        ));
                     }
                 }
                 let id = f.id();
@@ -2141,6 +2369,24 @@ impl SecurityState {
                 }
                 let next_status = u.status.unwrap_or(existing.status);
                 if next_status == FindingStatus::Active {
+                    if let Some(cid) = existing.claim.as_deref() {
+                        if let Some(claim) = ledger.claims.iter().find(|c| c.id == cid) {
+                            if matches!(
+                                claim.status,
+                                crate::ledger::ClaimStatus::Refuted | crate::ledger::ClaimStatus::Withdrawn
+                            ) {
+                                let st = if claim.status == crate::ledger::ClaimStatus::Refuted {
+                                    "refuted"
+                                } else {
+                                    "withdrawn"
+                                };
+                                return Err(format!(
+                                    "Finding `{}` is linked to {st} claim `{cid}` and cannot remain or become active; withdraw `{}` or reopen claim `{cid}` first.",
+                                    existing.id, existing.id,
+                                ));
+                            }
+                        }
+                    }
                     let next_title = u.title.as_deref().map(str::trim).unwrap_or(&existing.title);
                     let next_target = u.target.as_deref().map(str::trim).unwrap_or(&existing.target);
                     let next_endpoint = match &u.endpoint {
@@ -4061,5 +4307,307 @@ mod tests {
                 }),
             },
         );
+    }
+
+    #[test]
+    fn referential_invalidation_across_claims_findings_and_unbacked_reports_is_replay_safe() {
+        use crate::ledger::ClaimStatus;
+
+        let mut l = LedgerState::default();
+        let mut next_n = 1u64;
+        let push_op = |l: &mut LedgerState, n: &mut u64, op: LedgerOp| {
+            l.validate(&op, false).unwrap();
+            l.apply(&Entry {
+                n: *n,
+                ts_ms: 0,
+                session: SessionId::from("s-lead"),
+                from_user: false,
+                op,
+                mac: String::new(),
+            });
+            *n += 1;
+        };
+
+        // c1: dynamic Run evidence e1; c2: static Read evidence e2; c3: dynamic Run evidence e3.
+        push_op(&mut l, &mut next_n, LedgerOp::ClaimAdd { text: "SQLi on /api/users".into(), assets: vec![] });
+        push_op(
+            &mut l,
+            &mut next_n,
+            LedgerOp::EvidenceAdd(EvidenceInput {
+                claim: "c1".into(),
+                kind: EvidenceKind::Execution,
+                supports: true,
+                session: "s-lead".into(),
+                call_id: CallId::from("call-1"),
+                blob: None,
+                lines: None,
+                quote: None,
+                note: "executed SQLi PoC".into(),
+                attested: true,
+                tool: Some("http_send".into()),
+                grade: Some(crate::event::EvidenceGrade::Run),
+            }),
+        );
+        push_op(&mut l, &mut next_n, LedgerOp::ClaimAdd { text: "Static note on /api/users".into(), assets: vec![] });
+        push_op(
+            &mut l,
+            &mut next_n,
+            LedgerOp::EvidenceAdd(EvidenceInput {
+                claim: "c2".into(),
+                kind: EvidenceKind::Static,
+                supports: true,
+                session: "s-lead".into(),
+                call_id: CallId::from("call-2"),
+                blob: None,
+                lines: None,
+                quote: None,
+                note: "read handler source".into(),
+                attested: true,
+                tool: Some("read".into()),
+                grade: Some(crate::event::EvidenceGrade::Read),
+            }),
+        );
+        push_op(&mut l, &mut next_n, LedgerOp::ClaimAdd { text: "IDOR on /api/orders".into(), assets: vec![] });
+        push_op(
+            &mut l,
+            &mut next_n,
+            LedgerOp::EvidenceAdd(EvidenceInput {
+                claim: "c3".into(),
+                kind: EvidenceKind::Execution,
+                supports: true,
+                session: "s-lead".into(),
+                call_id: CallId::from("call-3"),
+                blob: None,
+                lines: None,
+                quote: None,
+                note: "fetched cross-tenant order".into(),
+                attested: true,
+                tool: Some("http_send".into()),
+                grade: Some(crate::event::EvidenceGrade::Run),
+            }),
+        );
+
+        let make_finding = |title: &str, ep: &str, ev: Vec<&str>, claim: Option<&str>| FindingInput {
+            title: title.into(),
+            description: "desc".into(),
+            impact: "impact".into(),
+            target: "https://api.acme.test".into(),
+            evidence: ev.into_iter().map(str::to_string).collect(),
+            counterevidence: "checked guards".into(),
+            confidence: FindingConfidence::High,
+            confidence_rationale: None,
+            severity_change_conditions: "none".into(),
+            cvss_breakdown: None,
+            severity: Some(FindingSeverity::High),
+            technical_analysis: None,
+            remediation_steps: None,
+            assumptions: None,
+            poc_description: None,
+            poc_handle: None,
+            fix_effort: None,
+            endpoint: Some(ep.into()),
+            method: Some("GET".into()),
+            cve: None,
+            cwe: Some("CWE-89".into()),
+            code_locations: vec![],
+            fix_verification: None,
+            http_exchanges: vec![],
+            asset: None,
+            claim: claim.map(str::to_string),
+        };
+
+        // 1. Refuted / Withdrawn claims cannot be linked by FindingRecord.
+        push_op(
+            &mut l,
+            &mut next_n,
+            LedgerOp::ClaimUpdate { id: "c2".into(), status: ClaimStatus::Refuted, note: "false lead".into() },
+        );
+        let bad_refuted = make_finding("SQLi via refuted claim", "/api/refuted", vec!["e1"], Some("c2"));
+        let err_ref = l
+            .validate(&LedgerOp::Security(SecurityOp::FindingRecord { finding: Box::new(bad_refuted) }), false)
+            .unwrap_err();
+        assert!(err_ref.contains("c2") && err_ref.contains("refuted"), "{err_ref}");
+
+        push_op(
+            &mut l,
+            &mut next_n,
+            LedgerOp::ClaimUpdate { id: "c2".into(), status: ClaimStatus::Withdrawn, note: "dropped".into() },
+        );
+        let bad_withdrawn = make_finding("SQLi via withdrawn claim", "/api/withdrawn", vec!["e1"], Some("c2"));
+        let err_wd = l
+            .validate(&LedgerOp::Security(SecurityOp::FindingRecord { finding: Box::new(bad_withdrawn) }), false)
+            .unwrap_err();
+        assert!(err_wd.contains("c2") && err_wd.contains("withdrawn"), "{err_wd}");
+
+        // Reopen c2 as Supported (using static e2) so we can test static-only Supported claim vs Reported surface.
+        push_op(
+            &mut l,
+            &mut next_n,
+            LedgerOp::ClaimUpdate { id: "c2".into(), status: ClaimStatus::Supported, note: "reopened".into() },
+        );
+
+        // 2. Reported surface citing only static Read evidence (even on Supported c2) is unbacked!
+        push_op(
+            &mut l,
+            &mut next_n,
+            LedgerOp::Security(SecurityOp::CoverageRecord {
+                surface: "GET https://api.acme.test/%61pi/users".into(),
+                risk_area: "SQLi".into(),
+                outcome: SurfaceOutcome::Reported,
+                control: None,
+                location: None,
+                reason: None,
+                evidence: vec!["e2".into()],
+                asset: None,
+            }),
+        );
+        assert_eq!(l.security.unbacked_reports(&l).len(), 1);
+        assert!(l.security.has_open_coverage_gaps(&l.evidence));
+        assert!(l.security.has_open_coverage_gaps_with(&l));
+
+        // Unrelated active finding on another endpoint does NOT clear `/api/users`.
+        let other_fn = make_finding("SQLi on orders", "/api/orders", vec!["e3"], None);
+        let other_fn_id = other_fn.id();
+        push_op(&mut l, &mut next_n, LedgerOp::Security(SecurityOp::FindingRecord { finding: Box::new(other_fn) }));
+        assert_eq!(l.security.unbacked_reports(&l).len(), 1);
+
+        // Matching active finding on `/api/users` clears `/%61pi/users` via canonical surface match!
+        let users_fn = make_finding("SQLi on users", "/api/users", vec!["e1"], Some("c1"));
+        let users_fn_id = users_fn.id();
+        push_op(&mut l, &mut next_n, LedgerOp::Security(SecurityOp::FindingRecord { finding: Box::new(users_fn) }));
+        assert!(l.security.unbacked_reports(&l).is_empty());
+        assert!(!l.security.has_open_coverage_gaps(&l.evidence));
+        assert!(!l.security.has_open_coverage_gaps_with(&l));
+
+        // Withdrawing `users_fn` makes the Reported surface unbacked again!
+        let withdraw_users = SecurityOp::FindingUpdate {
+            update: Box::new(FindingUpdateInput {
+                id: users_fn_id.clone(),
+                update_reason: "retracting to test claim backing".into(),
+                title: None,
+                description: None,
+                impact: None,
+                target: None,
+                evidence: vec![],
+                counterevidence: None,
+                confidence: None,
+                confidence_rationale: None,
+                severity_change_conditions: None,
+                cvss_breakdown: None,
+                severity: None,
+                technical_analysis: None,
+                remediation_steps: None,
+                assumptions: None,
+                poc_description: None,
+                poc_handle: None,
+                fix_effort: None,
+                endpoint: None,
+                method: None,
+                cve: None,
+                cwe: None,
+                code_locations: None,
+                fix_verification: None,
+                http_exchanges: vec![],
+                status: Some(FindingStatus::Withdrawn),
+                withdrawn_reason: Some("withdrawn".into()),
+            }),
+        };
+        push_op(&mut l, &mut next_n, LedgerOp::Security(withdraw_users));
+        assert_eq!(l.security.unbacked_reports(&l).len(), 1);
+        assert!(l.security.has_open_coverage_gaps(&l.evidence));
+
+        // Updating coverage to cite e1 while c1 is still Open stays unbacked; promoting c1 to Supported backs it!
+        let cov_users_id = surface_coverage_id("GET https://api.acme.test/%61pi/users", "SQLi");
+        push_op(
+            &mut l,
+            &mut next_n,
+            LedgerOp::Security(SecurityOp::CoverageUpdate {
+                id: cov_users_id,
+                outcome: SurfaceOutcome::Reported,
+                control: None,
+                location: None,
+                reason: None,
+                evidence: vec!["e1".into()],
+            }),
+        );
+        assert_eq!(l.security.unbacked_reports(&l).len(), 1);
+
+        push_op(
+            &mut l,
+            &mut next_n,
+            LedgerOp::ClaimUpdate { id: "c1".into(), status: ClaimStatus::Supported, note: "confirmed".into() },
+        );
+        assert!(l.security.unbacked_reports(&l).is_empty());
+        assert!(!l.security.has_open_coverage_gaps(&l.evidence));
+        assert!(!l.security.has_open_coverage_gaps_with(&l));
+
+        // Demoting c1 to Refuted invalidates the Reported surface again AND blocks reactivating `users_fn`!
+        push_op(
+            &mut l,
+            &mut next_n,
+            LedgerOp::ClaimUpdate { id: "c1".into(), status: ClaimStatus::Refuted, note: "WAF blocked in prod".into() },
+        );
+        assert_eq!(l.security.unbacked_reports(&l).len(), 1);
+        assert!(l.security.has_open_coverage_gaps(&l.evidence));
+        assert!(l.security.has_open_coverage_gaps_with(&l));
+
+        let reactivate_err = l
+            .validate(
+                &LedgerOp::Security(SecurityOp::FindingUpdate {
+                    update: Box::new(FindingUpdateInput {
+                        id: users_fn_id,
+                        update_reason: "try reactivating on refuted claim".into(),
+                        title: None,
+                        description: None,
+                        impact: None,
+                        target: None,
+                        evidence: vec![],
+                        counterevidence: None,
+                        confidence: None,
+                        confidence_rationale: None,
+                        severity_change_conditions: None,
+                        cvss_breakdown: None,
+                        severity: None,
+                        technical_analysis: None,
+                        remediation_steps: None,
+                        assumptions: None,
+                        poc_description: None,
+                        poc_handle: None,
+                        fix_effort: None,
+                        endpoint: None,
+                        method: None,
+                        cve: None,
+                        cwe: None,
+                        code_locations: None,
+                        fix_verification: None,
+                        http_exchanges: vec![],
+                        status: Some(FindingStatus::Active),
+                        withdrawn_reason: None,
+                    }),
+                }),
+                false,
+            )
+            .unwrap_err();
+        assert!(reactivate_err.contains("c1") && reactivate_err.contains("refuted"), "{reactivate_err}");
+
+        // 3. unbacked_high_confidence_findings excludes Run evidence e3 once parent claim c3 is Refuted/Withdrawn.
+        assert!(l.security.unbacked_high_confidence_findings(&l.evidence).is_empty());
+        assert!(l.security.unbacked_high_confidence_findings_with(&l).is_empty());
+        push_op(
+            &mut l,
+            &mut next_n,
+            LedgerOp::ClaimUpdate { id: "c3".into(), status: ClaimStatus::Withdrawn, note: "withdrawn".into() },
+        );
+        let unbacked_fn: Vec<&str> =
+            l.security.unbacked_high_confidence_findings(&l.evidence).iter().map(|f| f.id.as_str()).collect();
+        assert_eq!(unbacked_fn, vec![other_fn_id.as_str()]);
+        let unbacked_fn_with: Vec<&str> =
+            l.security.unbacked_high_confidence_findings_with(&l).iter().map(|f| f.id.as_str()).collect();
+        assert_eq!(unbacked_fn_with, vec![other_fn_id.as_str()]);
+
+        // LedgerState JSON round-trip preserves folded claim tracking equality.
+        let json = serde_json::to_string(&l).unwrap();
+        let reloaded: LedgerState = serde_json::from_str(&json).unwrap();
+        assert_eq!(reloaded, l);
     }
 }

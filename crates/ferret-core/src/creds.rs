@@ -34,15 +34,18 @@
 //! - [`summary_line`]: S10, exactly.
 //! - [`Secrets`] (S5): values shorter than [`Secrets::MIN_LEN`] bytes are not kept; duplicates are kept once;
 //!   replacement is longest value first so a value that contains another is replaced whole. `redact` and
-//!   `redact_bytes` return `Cow::Borrowed` when nothing matched. [`Secrets::for_items`] adds every item value
-//!   and, for a `header` value `<scheme> <token>` (one space, token without spaces), the token too.
+//!   `redact_bytes` return `Cow::Borrowed` when nothing matched. [`Secrets::for_items`] and
+//!   [`Secrets::for_many_items`] add every item value, the bare `<token>` of a `<scheme> <token>` header value
+//!   (one space, token without spaces), and URL query/path percent-encoded variants (`>= MIN_LEN` and distinct
+//!   from raw, in uppercase and lowercase `%XX` hex) so URL-encoded echoes of mounted credentials are redacted.
+//!   [`Secrets::max_len`] returns the byte length of the longest stored secret variant (`0` when empty).
 //!
 //! Tests required: the S list in the contract for this module (round trip, wrong AAD swapped between
 //! profiles and between targets, other key, cut file, bad version; key file mode and dir mode; list with a
 //! damaged file; set_items merge and out-of-scope refusal; effective with exclude; recorder ordering,
 //! Set-Cookie override, Max-Age=0 removal, out-of-scope dropped, lines emitted once; summary_line shapes
 //! incl. 0 counts left out, `and k more`, dropped suffix; Secrets min length, longest-first, bytes path,
-//! Borrowed when untouched; `format!("{:?}", item)` holds no value).
+//! Borrowed when untouched, URL query/path percent-encoded variants; `format!("{:?}", item)` holds no value).
 
 use crate::target::Scope;
 use serde::{Deserialize, Serialize};
@@ -622,15 +625,16 @@ impl Secrets {
         Self::for_many_items(items)
     }
 
-    /// The unified secret set across multiple credential profiles' items: each value and, for a
-    /// `header` value `<scheme> <token>` (one space, token without spaces), the token too.
+    /// The unified secret set across multiple credential profiles' items: each value, the bare
+    /// `<token>` of a `<scheme> <token>` header value (one space, token without spaces), and URL
+    /// query/path percent-encoded forms (`>= Self::MIN_LEN` and distinct from raw).
     pub fn for_many_items<'a>(items: impl IntoIterator<Item = &'a Item>) -> Secrets {
         let mut all = Vec::new();
         for i in items {
-            all.push(i.value.clone());
+            push_secret_variants(&mut all, &i.value);
             if i.kind == ItemKind::Header && i.value.matches(' ').count() == 1 {
                 if let Some((_, token)) = i.value.split_once(' ') {
-                    all.push(token.to_string());
+                    push_secret_variants(&mut all, token);
                 }
             }
         }
@@ -648,6 +652,11 @@ impl Secrets {
 
     pub fn is_empty(&self) -> bool {
         self.values.is_empty()
+    }
+
+    /// Byte length of the longest registered secret variant (`0` when empty).
+    pub fn max_len(&self) -> usize {
+        self.values.first().map_or(0, String::len)
     }
 
     pub fn redact<'a>(&self, text: &'a str) -> Cow<'a, str> {
@@ -693,6 +702,102 @@ impl Secrets {
             o.extend_from_slice(bytes.get(copied..).unwrap_or(&[]));
             o
         })
+    }
+}
+
+const HEX_UPPER: &[u8; 16] = b"0123456789ABCDEF";
+
+fn is_rfc3986_unreserved(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_' | b'~')
+}
+
+fn is_path_segment_safe(b: u8) -> bool {
+    is_rfc3986_unreserved(b) || matches!(b, b'$' | b'&' | b'+' | b',' | b':' | b'=' | b'@')
+}
+
+fn push_pct_upper(out: &mut String, b: u8) {
+    out.push('%');
+    out.push(char::from(HEX_UPPER[usize::from(b >> 4)]));
+    out.push(char::from(HEX_UPPER[usize::from(b & 0x0f)]));
+}
+
+fn percent_encode_unreserved(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for &b in raw.as_bytes() {
+        if is_rfc3986_unreserved(b) {
+            out.push(char::from(b));
+        } else {
+            push_pct_upper(&mut out, b);
+        }
+    }
+    out
+}
+
+fn percent_encode_query(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for &b in raw.as_bytes() {
+        if is_rfc3986_unreserved(b) {
+            out.push(char::from(b));
+        } else if b == b' ' {
+            out.push('+');
+        } else {
+            push_pct_upper(&mut out, b);
+        }
+    }
+    out
+}
+
+fn percent_encode_path_segment(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for &b in raw.as_bytes() {
+        if is_path_segment_safe(b) {
+            out.push(char::from(b));
+        } else {
+            push_pct_upper(&mut out, b);
+        }
+    }
+    out
+}
+
+fn lower_percent_hex(encoded: &str) -> String {
+    let bytes = encoded.as_bytes();
+    let mut out = String::with_capacity(encoded.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes.get(i) == Some(&b'%') {
+            if let (Some(&h), Some(&l)) = (bytes.get(i + 1), bytes.get(i + 2)) {
+                if h.is_ascii_hexdigit() && l.is_ascii_hexdigit() {
+                    out.push('%');
+                    out.push(char::from(h.to_ascii_lowercase()));
+                    out.push(char::from(l.to_ascii_lowercase()));
+                    i += 3;
+                    continue;
+                }
+            }
+        }
+        let Some(rest) = encoded.get(i..) else { break };
+        let Some(ch) = rest.chars().next() else { break };
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
+fn push_secret_variants(out: &mut Vec<String>, raw: &str) {
+    if raw.is_empty() {
+        return;
+    }
+    if raw.len() >= Secrets::MIN_LEN {
+        out.push(raw.to_string());
+    }
+    for enc in [percent_encode_query(raw), percent_encode_unreserved(raw), percent_encode_path_segment(raw)] {
+        if enc.len() >= Secrets::MIN_LEN && enc != raw {
+            let lower = lower_percent_hex(&enc);
+            if lower != enc && lower != raw {
+                out.push(lower);
+            }
+            out.push(enc);
+        }
     }
 }
 
@@ -1044,5 +1149,46 @@ mod tests {
         assert_eq!(merged.redact(text), "a=[redacted] b=[redacted] c=[redacted] d=[redacted] e=tiny");
         assert!(Secrets::union(&[]).is_empty());
         assert!(!format!("{merged:?}").contains("shared-token"));
+    }
+
+    #[test]
+    fn secrets_for_many_items_redacts_url_query_and_path_percent_encoded_variants() {
+        let items = [
+            item(ItemKind::Cookie, "sid", "s3cr3t+val/1=2", "a.test"),
+            item(ItemKind::Header, "Authorization", "Bearer tok/with=chars+9", "a.test"),
+            item(ItemKind::Header, "X-Space", "key with/space", "a.test"),
+            item(ItemKind::Cookie, "plain", "plain-token-123", "a.test"),
+            item(ItemKind::Cookie, "short_enc", "p@ss!1", "a.test"),
+            item(ItemKind::Cookie, "tiny", "tiny", "a.test"),
+        ];
+        let s = Secrets::for_many_items(&items);
+        assert!(s.max_len() >= "Bearer%20tok%2Fwith%3Dchars%2B9".len());
+
+        // Raw, query-escaped (+ / %XX), RFC 3986 component-escaped (%20 / %XX), path-escaped, and lowercase %xx echoes
+        let echoed = concat!(
+            "raw=s3cr3t+val/1=2 ",
+            "query_up=s3cr3t%2Bval%2F1%3D2 ",
+            "query_lo=s3cr3t%2bval%2f1%3d2 ",
+            "path_up=s3cr3t+val%2F1=2 ",
+            "path_lo=s3cr3t+val%2f1=2 ",
+            "hdr_q=Bearer+tok%2Fwith%3Dchars%2B9 ",
+            "hdr_p=Bearer%20tok%2Fwith=chars+9 ",
+            "tok_q=tok%2Fwith%3Dchars%2B9 ",
+            "sp_q=key+with%2Fspace ",
+            "sp_u=key%20with%2Fspace ",
+            "short_enc=p%40ss%211 ",
+            "short_raw=p@ss!1 ",
+            "tiny=tiny"
+        );
+        assert_eq!(
+            s.redact(echoed),
+            "raw=[redacted] query_up=[redacted] query_lo=[redacted] path_up=[redacted] path_lo=[redacted] hdr_q=[redacted] hdr_p=[redacted] tok_q=[redacted] sp_q=[redacted] sp_u=[redacted] short_enc=[redacted] short_raw=p@ss!1 tiny=tiny"
+        );
+
+        // Unreserved-only value registers once without redundant duplicates.
+        let plain_only = Secrets::for_items(&[item(ItemKind::Cookie, "plain", "plain-token-123", "a.test")]);
+        assert_eq!(plain_only.values.len(), 1);
+        assert_eq!(plain_only.max_len(), "plain-token-123".len());
+        assert_eq!(Secrets::default().max_len(), 0);
     }
 }
