@@ -2,6 +2,40 @@
 
 ## Unreleased
 
+### Credential leak closure, durable steering fencing, `[box]` VM & CA fixes, referential ledger guards, and oracle preflight
+
+- **Proxy S5 credential isolation & protected-endpoint hard-deny (`ferret-net`, `ferret-core`, `ferret-agent`)**:
+  `Proxy::set_inject_with_secrets` builds a `[redacted]` capture request head alongside the wire head for both plain
+  HTTP and intercepted HTTPS MITM requests regardless of secret length (including `< 8`-byte cookies and headers),
+  threads `mounted.secrets ∪ rewrites.secrets()` into `Tap::new_with_secrets` with a non-zero truncation margin before
+  `capture_max_bytes` cutting, and runs `analyze_exchange` on post-redaction bytes; `Traffic::ingest` redacts
+  `cap.target` and `cap.error`; `Secrets::for_many_items` registers URL query/path percent-encoded variants (`%XX` and
+  `%xx`); and `Proxy::set_denied_endpoints` unconditionally refuses `daemon.bind` / `sandbox.daemon_port` and every
+  configured `[models.*] base_url` `(host, port)` across startup and `reload_models` (severing active tunnels on reload).
+- **Durable pre-ack steering fencing & two-store `.taking` crash recovery (`ferret-agent`, `ferret-daemon`)**:
+  immediate `POST /api/sessions/{id}/messages` (`when: "now"`), promoted `send_queued_now`, and `POST /api/inbox/{id}`
+  persist `fsync`ed entries in `queued/` before returning `202 Accepted` (with optional `request_id` / `Idempotency-Key`
+  / `X-Request-Id` deduplication), and startup `.taking` recovery reconciles `journal.jsonl` against `log.jsonl` so
+  neither crash window duplicates a journal entry or drops a companion protected `Constraint`/`Approval` note or
+  `user_message`.
+- **`[box]` WebPKI CA bundle, macOS VM gateway fallback, multi-flag oracles & `ferret oracle smoke` (`ferret-tools`,
+  `ferret-agent`, `ferret-daemon`, `docs/`)**: `BoxProxyBridge.ca_pem` stages the full `ferret_net::tls::ca_bundle`
+  (system/WebPKI roots + interception CA) and exports all seven `tls::BUNDLE_ENV` variables into `box_exec`; local
+  `docker_socket` bridges fall back on `EADDRNOTAVAIL` (macOS OrbStack / Docker Desktop / Colima) to `127.0.0.1` +
+  `--add-host=host.docker.internal:host-gateway` with scoped VM firewall rules; `SignedAnswer` adds optional
+  HMAC-covered `accepted_count`/`required_count` (keeping 5-line legacy supervisors byte-identical when `None` and
+  gating `oracle_passed` until `accepted_count == required_count`); and `ferret oracle smoke` (`oracle::smoke_check`)
+  preflight-validates sandbox protection, key unreadability, and live canary/baseline rejection.
+- **Referential claim/finding/coverage guards, RFC 3986 path canonicalization & bounded UI views (`ferret-core`,
+  `ferret-agent`, `ui/`)**: `FindingRecord`/`FindingUpdate` refuse `Refuted`/`Withdrawn` claims and `ClaimUpdate`
+  refuses demoting a claim linked by an `Active` `Finding` (replay-safe on historical journals); `validate_goal_met`,
+  `auto_conclude_on_finish`, `check_mechanical_oracle`, and `unbacked_high_confidence_findings` exclude evidence on
+  dead claims; `SecurityState::unbacked_reports` gates `reported` surfaces in `check_security_coverage` and
+  `security_query` `coverage`; `pick_target_claim` never attaches synthesized evidence to `Refuted`/`Withdrawn` claims;
+  `target::normalize_path_part` decodes RFC 3986 unreserved percent-escapes while keeping `%2F`/`%3F`/`%23`/`%7B`/`%7D`
+  distinct; and `ui/` adds `method`/`principal`/`has_signal`/`path` exchange filters plus bounded per-workspace mission
+  lists (`Show N older`) and folded ended child rows (`N ended`).
+
 ### Source-VR survival, deduplication, advisories, UI triage, and ferret-desk hardening
 
 - **Model & limiter resilience (`ferret-model`, `ferret-agent`)**: `ModelClient` parses integer, float, HTTP-date, and

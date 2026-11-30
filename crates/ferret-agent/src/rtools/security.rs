@@ -1113,9 +1113,30 @@ async fn coverage_view(shared: &Shared, ledger: &LedgerState, args: &Map<String,
         .map(|c| json!({ "session": c.id, "role": c.role }))
         .collect();
 
+    let unbacked_reports: Vec<Value> = state
+        .unbacked_reports(ledger)
+        .into_iter()
+        .map(|entry| {
+            let grades: Vec<&str> = entry
+                .evidence
+                .iter()
+                .filter_map(|id| ev_by_id.get(id.as_str()).map(|e| e.input.grade_or_kind().as_str()))
+                .collect();
+            json!({
+                "id": entry.id,
+                "surface": entry.surface,
+                "risk_area": entry.risk_area,
+                "outcome": entry.outcome.as_str(),
+                "evidence_grades": grades,
+            })
+        })
+        .collect();
+
     let mandatory_open = state.mandatory_open();
     let complete = needs_follow_up.is_empty()
         && mandatory_open.is_empty()
+        && unbacked_clears.is_empty()
+        && unbacked_reports.is_empty()
         && silent_children.is_empty()
         && ledger.release.is_none();
 
@@ -1144,6 +1165,7 @@ async fn coverage_view(shared: &Shared, ledger: &LedgerState, args: &Map<String,
                 "needs_follow_up": needs_follow_up,
                 "untested_mandatory_assets": mandatory_open,
                 "unbacked_clears": unbacked_clears,
+                "unbacked_reports": unbacked_reports,
                 "silent_children": silent_children,
             },
             "complete": complete,
@@ -2341,5 +2363,56 @@ mod tests {
         });
         let err = pick_target_claim(&judge.shared, &only_dead).unwrap_err();
         assert!(err.contains("refuted or withdrawn") || err.contains("No claim exists"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn coverage_view_surfaces_unbacked_reports_until_active_finding_or_run_claim_backs_surface() {
+        let r = rig("lead", false, true);
+        let read_out = r.output("fn handle_users() {}\n", "read", ToolClass::Read);
+        let run_out = r.output("HTTP/1.1 500 SQL error\n", "http_send", ToolClass::Exec);
+
+        let rec = r
+            .call(
+                "security_record",
+                json!({"operation": {
+                    "action": "coverage_record",
+                    "surface": "GET https://api.acme.test/v1/users",
+                    "risk_area": "SQLi",
+                    "outcome": "reported",
+                    "evidence": [read_out]
+                }}),
+            )
+            .await;
+        assert_eq!(rec.status, Status::Ok, "{}", rec.text);
+
+        let q1 = body_json(&r.call("security_query", json!({"view": "coverage"})).await.text);
+        assert_eq!(q1["machine_observed"]["gaps"]["unbacked_reports"].as_array().unwrap().len(), 1);
+        assert_eq!(q1["machine_observed"]["gaps"]["unbacked_reports"][0]["outcome"], "reported");
+        assert_eq!(q1["machine_observed"]["complete"], false);
+
+        let f_rec = r
+            .call(
+                "security_record",
+                json!({"operation": {
+                    "action": "finding_record",
+                    "title": "SQL Injection on /v1/users",
+                    "description": "Unsanitized filter parameter.",
+                    "impact": "Database read.",
+                    "target": "https://api.acme.test",
+                    "endpoint": "/v1/users",
+                    "method": "GET",
+                    "evidence": [run_out],
+                    "counterevidence": "No parameterized query.",
+                    "confidence": "high",
+                    "severity": "high",
+                    "severity_change_conditions": "None."
+                }}),
+            )
+            .await;
+        assert_eq!(f_rec.status, Status::Ok, "{}", f_rec.text);
+
+        let q2 = body_json(&r.call("security_query", json!({"view": "coverage"})).await.text);
+        assert_eq!(q2["machine_observed"]["gaps"]["unbacked_reports"].as_array().unwrap().len(), 0);
+        assert_eq!(q2["machine_observed"]["complete"], true);
     }
 }

@@ -2,8 +2,12 @@
 //!
 //! CONTRACT.
 //!
-//! Security acceptance: mandatory asset coverage must be tested or explicitly deferred before either
-//! conclusion or finish, except after an operator release. For `require_oracle` roles, a met-goal
+//! Security acceptance: mandatory asset coverage must be tested or explicitly deferred, cleared surfaces
+//! must carry attested `run`-grade execution evidence, `reported` surfaces must be backed by an active
+//! structured `Finding` or a `run`-backed `Supported` claim (`SecurityState::unbacked_reports`), open
+//! `needs_follow_up` entries must be resolved, and high-confidence findings must carry attested supporting
+//! `run` evidence on a live claim before either conclusion or finish, except after an operator release.
+//! For `require_oracle` roles, a met-goal
 //! conclusion and finish must cite attested execution evidence (on an open or supported claim — never a
 //! `Refuted` or `Withdrawn` claim) whose actual mission producer is
 //! `oracle_check` in an independent child of the configured verifier role. Its stored root JSON must
@@ -344,11 +348,7 @@ async fn is_valid_oracle_blob(
 /// A successful security conclusion cites an actual oracle output from this lead's independently
 /// spawned, named verifier role. Printed JSON and another mission's receipts cannot satisfy it.
 fn claim_is_live(state: &LedgerState, claim_id: &str) -> bool {
-    state
-        .claims
-        .iter()
-        .find(|c| c.id == claim_id)
-        .is_some_and(|c| !matches!(c.status, ClaimStatus::Refuted | ClaimStatus::Withdrawn))
+    state.claim_is_live(claim_id)
 }
 
 async fn check_mechanical_oracle(
@@ -406,7 +406,7 @@ fn check_security_coverage(state: &LedgerState) -> Result<(), String> {
             pending.join(", ")
         ));
     }
-    if state.security.has_open_coverage_gaps(&state.evidence) {
+    if state.security.has_open_coverage_gaps_with(state) {
         let unbacked = state.security.unbacked_clears(&state.evidence);
         if !unbacked.is_empty() {
             let items: Vec<String> = unbacked
@@ -415,6 +415,15 @@ fn check_security_coverage(state: &LedgerState) -> Result<(), String> {
                 .collect();
             return Err(format!(
                 "Security coverage clearances lack attested run-grade execution evidence: {}. Run the target and attach attested execution evidence with security_record coverage_update (or reopen as needs_follow_up) before finishing.",
+                items.join(", ")
+            ));
+        }
+        let unbacked_reports = state.security.unbacked_reports(state);
+        if !unbacked_reports.is_empty() {
+            let items: Vec<String> =
+                unbacked_reports.iter().map(|c| format!("{} ({} / {})", c.id, c.surface, c.risk_area)).collect();
+            return Err(format!(
+                "Reported security coverage entries lack an active structured finding or run-backed supported claim: {}. Record a finding with security_record finding_record, attach attested run-grade execution evidence to a supported claim via coverage_update, or reclassify the outcome before finishing.",
                 items.join(", ")
             ));
         }
@@ -428,7 +437,7 @@ fn check_security_coverage(state: &LedgerState) -> Result<(), String> {
             ));
         }
     }
-    let unbacked_findings = state.security.unbacked_high_confidence_findings(&state.evidence);
+    let unbacked_findings = state.security.unbacked_high_confidence_findings_with(state);
     if !unbacked_findings.is_empty() {
         let items: Vec<String> =
             unbacked_findings.iter().map(|f| format!("{} ({})", f.id, f.title)).collect();
@@ -5427,5 +5436,88 @@ mod tests {
                 "failed auto_conclude_on_finish must leave no partial journal entries"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn finish_gate_blocks_unbacked_reported_surfaces_until_backed_by_finding_or_run_claim() {
+        use ferret_core::security_state::{SecurityOp, SurfaceOutcome};
+
+        let mut role = crate::rtools::testkit::core_role("lead");
+        role.verify_finish = false;
+        let r = crate::rtools::testkit::rig_with(
+            role,
+            false,
+            true,
+            ferret_core::config::AgentsCfg::default(),
+        );
+        r.model_op(LedgerOp::ClaimAdd { text: "SQLi on /api/users".into(), assets: vec![] });
+        let read_blob = r.env.ctx.blobs.put_bytes(b"SELECT * FROM users\n").unwrap();
+        r.model_op(LedgerOp::EvidenceAdd(EvidenceInput {
+            claim: "c1".into(),
+            kind: EvidenceKind::Static,
+            supports: true,
+            session: r.shared.session.clone(),
+            call_id: "call-read".into(),
+            blob: Some(read_blob.id),
+            lines: Some((1, 1)),
+            quote: Some("SELECT * FROM users".into()),
+            note: "read handler".into(),
+            attested: true,
+            tool: Some("read".into()),
+            grade: Some(EvidenceGrade::Read),
+        }));
+        let st = r.model_op(LedgerOp::Security(SecurityOp::CoverageRecord {
+            surface: "GET https://api.acme.test/api/users".into(),
+            risk_area: "SQLi".into(),
+            outcome: SurfaceOutcome::Reported,
+            reason: None,
+            control: None,
+            location: None,
+            evidence: vec!["e1".into()],
+            asset: None,
+        }));
+        let cov_id = st.security.surface_coverage.keys().next().unwrap().clone();
+
+        // Static Read evidence with no active Finding and Open claim is blocked naming cov_id.
+        let blocked = r.call("finish", json!({"answer": "reported from static read"})).await;
+        assert_eq!(blocked.status, Status::Error, "{}", blocked.text);
+        assert!(
+            blocked.text.contains(&cov_id) && blocked.text.contains("Reported security coverage"),
+            "{}",
+            blocked.text
+        );
+
+        // Attaching attested Run evidence and promoting c1 to Supported backs the Reported surface and unblocks finish.
+        let run_blob = r.env.ctx.blobs.put_bytes(b"HTTP/1.1 500 SQL syntax error\n").unwrap();
+        r.model_op(LedgerOp::EvidenceAdd(EvidenceInput {
+            claim: "c1".into(),
+            kind: EvidenceKind::Execution,
+            supports: true,
+            session: r.shared.session.clone(),
+            call_id: "call-run".into(),
+            blob: Some(run_blob.id),
+            lines: Some((1, 1)),
+            quote: Some("HTTP/1.1 500 SQL syntax error".into()),
+            note: "confirmed SQLi live".into(),
+            attested: true,
+            tool: Some("http_send".into()),
+            grade: Some(EvidenceGrade::Run),
+        }));
+        r.model_op(LedgerOp::ClaimUpdate {
+            id: "c1".into(),
+            status: ClaimStatus::Supported,
+            note: "reproduced".into(),
+        });
+        r.model_op(LedgerOp::Security(SecurityOp::CoverageUpdate {
+            id: cov_id,
+            outcome: SurfaceOutcome::Reported,
+            reason: None,
+            control: None,
+            location: None,
+            evidence: vec!["e2".into()],
+        }));
+
+        let ok = r.call("finish", json!({"answer": "confirmed with run-backed supported claim"})).await;
+        assert_eq!(ok.status, Status::Ok, "{}", ok.text);
     }
 }

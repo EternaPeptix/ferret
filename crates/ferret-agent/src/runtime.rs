@@ -351,7 +351,12 @@
 //! ## Network decisions
 //! One `ferret_net::Proxy` for the runtime: its shared listener on `config.daemon.proxy_port` serves the
 //! in-process reference clients, and each session's grant has a listener of its own, closed when the
-//! grant is revoked. Every decision it reports is
+//! grant is revoked. At `Runtime::start` and `Runtime::reload_models`, `Proxy::set_denied_endpoints`
+//! registers the daemon's bound/configured port (`config.sandbox.daemon_port` / `config.daemon.bind`) and
+//! every configured `[models.*] base_url` `(host, port)` so proxied traffic cannot reach `ferretd` or a
+//! model server even under `allow_private` or `open`. Sessions with mounted credentials call
+//! `Proxy::set_inject_with_secrets` so S3 injection stores `[redacted]` request heads regardless of length
+//! and `Tap` redacts mounted secrets with truncation margin (S5). Every decision the proxy reports is
 //! appended to the session's `net.jsonl` and published as [`BusEvent::Net`]. Decisions that name no
 //! session are appended to `logs/net-unattributed.jsonl`.
 //!
@@ -3937,7 +3942,7 @@ impl Inner {
         // S11 + Wave B multi-principal: the mission's profile items, shared by its sessions, reach
         // the proxy and the tools (with one union secret set covering every mounted profile).
         if let Some(mounted) = self.mission_creds(meta) {
-            self.proxy.set_inject(id, Some(mounted.default_inject.clone()));
+            self.proxy.set_inject_with_secrets(id, Some(mounted.default_inject.clone()), mounted.secrets.clone());
             let _ = capabilities.creds.set(mounted.default_inject);
             let _ = capabilities.creds_profiles.set(mounted.profiles);
             let _ = capabilities.default_profile.set(mounted.default_name);
@@ -5470,6 +5475,52 @@ fn box_ca_bundle_bytes(ca_dir: &Path, out_dir: &Path) -> Result<Vec<u8>, String>
     })
 }
 
+/// Extract the protected daemon port(s) (`config.sandbox.daemon_port` / `config.daemon.bind`) and
+/// configured model `(host, port)` pairs (`[models.*] base_url`) for `Proxy::set_denied_endpoints`.
+fn protected_endpoints(
+    config: &Config,
+    models: &BTreeMap<String, ferret_core::config::ModelProfile>,
+) -> (Vec<u16>, Vec<(String, u16)>) {
+    let mut ports = Vec::new();
+    let mut host_ports = Vec::new();
+    let parsed_bind: Option<(String, u16)> = if let Ok(addr) = config.daemon.bind.trim().parse::<std::net::SocketAddr>()
+    {
+        Some((addr.ip().to_string(), addr.port()))
+    } else if let Some(rest) = config.daemon.bind.trim().strip_prefix('[') {
+        rest.split_once("]:")
+            .and_then(|(h, p)| p.parse::<u16>().ok().map(|port| (h.to_string(), port)))
+    } else {
+        config
+            .daemon
+            .bind
+            .trim()
+            .rsplit_once(':')
+            .and_then(|(h, p)| p.parse::<u16>().ok().map(|port| (h.to_string(), port)))
+    };
+    let effective_daemon_port = config
+        .sandbox
+        .daemon_port
+        .filter(|&p| p != 0)
+        .or_else(|| parsed_bind.as_ref().map(|(_, p)| *p).filter(|&p| p != 0));
+    if let Some(port) = effective_daemon_port {
+        ports.push(port);
+        if let Some((host, _)) = parsed_bind {
+            let trimmed = host.trim();
+            if !trimmed.is_empty() {
+                host_ports.push((trimmed.to_string(), port));
+            }
+        }
+    }
+    for profile in models.values() {
+        if let Ok(u) = url::Url::parse(profile.base_url.trim()) {
+            if let (Some(h), Some(p)) = (u.host_str(), u.port_or_known_default()) {
+                host_ports.push((h.to_string(), p));
+            }
+        }
+    }
+    (ports, host_ports)
+}
+
 /// Where the proxy's decisions that name no session are kept, under `logs/`.
 const UNATTRIBUTED_NET: &str = "net-unattributed.jsonl";
 
@@ -5578,6 +5629,8 @@ impl Runtime {
         let proxy = Proxy::start_with(config.daemon.proxy_port, net_tx, Some(audit), Default::default())
             .await
             .map_err(|e| e.to_string())?;
+        let (denied_ports, denied_hosts) = protected_endpoints(&config, &config.models);
+        proxy.set_denied_endpoints(denied_ports, denied_hosts);
         let noise_profile =
             ferret_net::NoiseProfile::from_name(config.network.noise_profile, config.network.target_user_agent.clone());
         proxy.set_governor(ferret_net::Governor::new(noise_profile));
@@ -6475,6 +6528,8 @@ impl Runtime {
         report.removed = old.profiles.keys().filter(|n| !cfg.models.contains_key(*n)).cloned().collect();
         *self.inner.models.write().unwrap_or_else(|p| p.into_inner()) =
             Arc::new(ModelTable { default_model: cfg.default_model.clone(), profiles });
+        let (denied_ports, denied_hosts) = protected_endpoints(&self.inner.config, &cfg.models);
+        self.inner.proxy.set_denied_endpoints(denied_ports, denied_hosts);
         for (limiter, capacity) in resize {
             limiter.set_capacity(capacity);
         }
@@ -17829,5 +17884,52 @@ done
             .collect();
         assert_eq!(users, vec!["initial prompt", "STEER_AFTER_SHUTDOWN", "PROMOTED_AFTER_SHUTDOWN"]);
         rt2.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn runtime_denies_daemon_and_model_endpoints_across_start_and_reload_models() {
+        let e = env(Script::sequence(vec![Reply::text("ok").into()])).await;
+        let home = Paths::at(e.dir.path().join("home"));
+
+        let mut cfg = e.config.clone();
+        cfg.daemon.bind = "127.0.0.1:47878".into();
+        cfg.sandbox.daemon_port = Some(47879);
+        cfg.network.mode = NetworkMode::Open;
+        cfg.network.allow_private = vec!["127.0.0.0/8".into(), "10.0.0.0/8".into()];
+        let mut lan_vllm = cfg.models.values().next().unwrap().clone();
+        lan_vllm.base_url = "http://10.20.30.40:8000/v1".into();
+        cfg.models.insert("lan_vllm".into(), lan_vllm.clone());
+
+        let (ports, host_ports) = protected_endpoints(&cfg, &cfg.models);
+        assert_eq!(ports, vec![47879]);
+        assert!(host_ports.contains(&("127.0.0.1".into(), 47879)), "{host_ports:?}");
+        assert!(host_ports.contains(&("10.20.30.40".into(), 8000)), "{host_ports:?}");
+
+        let home2 = Paths::at(e.dir.path().join("home-deny"));
+        let rt = Runtime::start(cfg.clone(), home2.clone()).await.unwrap();
+        let mut req = e.new_session(None);
+        req.role = Some("chat".into());
+        let id = rt.create_session(req).await.unwrap().meta.id;
+
+        // Bound daemon port (47879) and configured LAN model endpoint (10.20.30.40:8000) are refused by Proxy.
+        let v_daemon = rt.inner.proxy.check_name(&id, "127.0.0.1", 47879).unwrap();
+        assert!(!v_daemon.allowed && v_daemon.rule == ferret_net::PROTECTED_ENDPOINT_RULE, "{v_daemon:?}");
+        let v_lan = rt.inner.proxy.check_name(&id, "10.20.30.40", 8000).unwrap();
+        assert!(!v_lan.allowed && v_lan.rule == ferret_net::PROTECTED_ENDPOINT_RULE, "{v_lan:?}");
+        // Neighbor port stays allowed under Open + allow_private.
+        assert!(rt.inner.proxy.check_name(&id, "10.20.30.40", 8080).unwrap().allowed);
+
+        // Reloading `[models]` with a new profile endpoint updates Proxy::set_denied_endpoints live.
+        let mut updated = lan_vllm;
+        updated.base_url = "http://10.20.30.55:8001/v1".into();
+        cfg.models.insert("lan_vllm_2".into(), updated);
+        std::fs::write(home2.config_file(), toml::to_string(&cfg).unwrap()).unwrap();
+        rt.reload_models().await.unwrap();
+        let v_reloaded = rt.inner.proxy.check_name(&id, "10.20.30.55", 8001).unwrap();
+        assert!(!v_reloaded.allowed && v_reloaded.rule == ferret_net::PROTECTED_ENDPOINT_RULE, "{v_reloaded:?}");
+
+        let _ = home;
+        rt.shutdown().await;
+        e.rt.shutdown().await;
     }
 }

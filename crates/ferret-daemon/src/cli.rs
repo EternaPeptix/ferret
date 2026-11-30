@@ -1,7 +1,7 @@
 //! The `ferret` command.
 //!
 //! CONTRACT.
-//! Every command except `daemon`, `up`, `config` and `service` is a client of the daemon
+//! Every command except `daemon`, `up`, `config`, `oracle` and `service` is a client of the daemon
 //! (`Client::from_home(&Paths::from_env())`). Errors are printed to stderr as `ferret: {sentence}`
 //! and the exit code is 1 unless stated. Output goes to stdout; colour only when stdout is a
 //! terminal and `NO_COLOR` is not set; width from `COLUMNS`, else `ioctl(TIOCGWINSZ)`, else 100.
@@ -79,6 +79,11 @@
 //!   paths): `ok: {path}`, or the error (naming the file) and exit 1; with `ok`, each line of
 //!   `key_env_warnings` judged against this shell's environment on stderr as `warning: {line}`; `config init` writes [`DEFAULT_CONFIG`] if no file exists (refuses to
 //!   overwrite: `{path} already exists.`).
+//! - `oracle smoke [--workspace <path>] [--json]`: runs `ferret_tools::oracle::smoke_check` locally against
+//!   `<workspace>/.ferret/security-oracle.json` (default: current directory) using `Paths::from_env()` and the
+//!   configured OS sandbox (`Config::load`), printing `OracleSmokeReport::summary_line` (or raw JSON with
+//!   `--json`) and exiting 0 when valid and the canary/baseline is rejected, else exit 1 with the refusal
+//!   sentence.
 //! - `models list`: `render::models_table` of `GET /api/models`. `models reload`: `POST
 //!   /api/models/reload`, `render::models_reload` of the report. `models set <session> <profile>`:
 //!   resolves the session, `POST /api/sessions/{id}/model`, `render::model_switch_line`. `models show
@@ -346,6 +351,11 @@ pub enum Command {
         #[command(subcommand)]
         action: McpAction,
     },
+    /// Security oracle contracts: preflight canary and baseline verification before a mission starts
+    Oracle {
+        #[command(subcommand)]
+        action: OracleAction,
+    },
     /// Run the daemon as a login service (macOS)
     Service {
         #[command(subcommand)]
@@ -548,6 +558,22 @@ pub struct McpCheckArgs {
     /// The workspace to run it for (default: the current directory)
     #[arg(long)]
     pub workspace: Option<PathBuf>,
+}
+
+#[derive(Subcommand, Debug, Clone, PartialEq, Eq)]
+pub enum OracleAction {
+    /// Preflight-verify `<workspace>/.ferret/security-oracle.json`, sandbox protection, and live canary rejection
+    Smoke(OracleSmokeArgs),
+}
+
+#[derive(Args, Debug, Clone, Default, PartialEq, Eq)]
+pub struct OracleSmokeArgs {
+    /// Workspace directory containing `.ferret/security-oracle.json` (default: the current directory)
+    #[arg(short = 'w', long, value_name = "PATH")]
+    pub workspace: Option<PathBuf>,
+    /// Output raw JSON for scripting
+    #[arg(long)]
+    pub json: bool,
 }
 
 #[derive(Args, Debug)]
@@ -2148,6 +2174,7 @@ async fn dispatch(command: Command) -> Result<i32, String> {
         Command::Config { action } => cmd_config(&paths, action),
         Command::Models { action } => cmd_models(&paths, action).await,
         Command::Mcp { action } => cmd_mcp(&paths, action).await,
+        Command::Oracle { action } => cmd_oracle(&paths, action).await,
         Command::Service { action } => cmd_service(&paths, action),
         Command::Status(a) => {
             let view = client_of(&paths)?.status().await?;
@@ -3046,6 +3073,48 @@ async fn cmd_mcp(paths: &Paths, action: McpAction) -> Result<i32, String> {
             let view = c.mcp_check(&a.server, &ws.display().to_string()).await?;
             block(&render::mcp_check(&view))?;
             Ok(if view.error.is_some() { 1 } else { 0 })
+        }
+    }
+}
+
+fn resolve_local_workspace(raw: Option<PathBuf>) -> Result<PathBuf, String> {
+    let ws = match raw {
+        Some(w) => {
+            if let Some(s) = w.to_str() {
+                if s == "~" {
+                    PathBuf::from(
+                        std::env::var_os("HOME")
+                            .ok_or_else(|| "HOME is not set, so `~` cannot be expanded.".to_string())?,
+                    )
+                } else if let Some(rest) = s.strip_prefix("~/") {
+                    PathBuf::from(
+                        std::env::var_os("HOME")
+                            .ok_or_else(|| "HOME is not set, so `~` cannot be expanded.".to_string())?,
+                    )
+                    .join(rest)
+                } else {
+                    w
+                }
+            } else {
+                w
+            }
+        }
+        None => std::env::current_dir()
+            .map_err(|e| format!("Cannot find the current directory ({e}). Pass --workspace."))?,
+    };
+    Ok(std::path::absolute(&ws).unwrap_or(ws))
+}
+
+async fn cmd_oracle(paths: &Paths, action: OracleAction) -> Result<i32, String> {
+    match action {
+        OracleAction::Smoke(a) => {
+            let cfg = load_config_named(paths)?;
+            let ws = resolve_local_workspace(a.workspace)?;
+            let report = ferret_tools::oracle::smoke_check(&ws, &paths.home, &cfg.sandbox).await?;
+            if a.json {
+                return json_out(&report);
+            }
+            outln(&report.summary_line()).map(|()| 0)
         }
     }
 }
@@ -5085,5 +5154,53 @@ mod tests {
         assert!(fc.coverage);
         rejected(&["findings", "m-sec", "--markdown", "--json"]);
         rejected(&["findings", "m-sec", "-o", "adv.md"]);
+
+        // `ferret oracle smoke [--workspace <PATH>] [--json]`
+        let Command::Oracle { action: OracleAction::Smoke(os_def) } = ok(&["oracle", "smoke"]) else {
+            panic!("not oracle smoke");
+        };
+        assert_eq!((os_def.workspace, os_def.json), (None, false));
+        let Command::Oracle { action: OracleAction::Smoke(os_ws) } =
+            ok(&["oracle", "smoke", "--workspace", "/tmp/ws", "--json"])
+        else {
+            panic!("not oracle smoke with args");
+        };
+        assert_eq!((os_ws.workspace, os_ws.json), (Some(PathBuf::from("/tmp/ws")), true));
+        rejected(&["oracle"]);
+        rejected(&["oracle", "unknown"]);
+    }
+
+    #[tokio::test]
+    async fn cmd_oracle_smoke_validates_contract_and_rejects_missing_or_invalid() {
+        use sha2::{Digest, Sha256};
+
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().join("home");
+        let ws = dir.path().join("ws");
+        std::fs::create_dir_all(ws.join(".ferret")).unwrap();
+        let paths = Paths::at(&home);
+
+        // Missing contract returns error.
+        let missing = cmd_oracle(
+            &paths,
+            OracleAction::Smoke(OracleSmokeArgs { workspace: Some(ws.clone()), json: false }),
+        )
+        .await;
+        assert!(missing.is_err());
+
+        // Valid `flag_exact` contract passes and returns exit code 0.
+        let digest = hex::encode(Sha256::digest(b"flag{cli-smoke-ok}"));
+        std::fs::write(
+            ws.join(".ferret/security-oracle.json"),
+            format!("{{\"kind\":\"flag_exact\",\"sha256\":\"{digest}\"}}"),
+        )
+        .unwrap();
+        let code = cmd_oracle(
+            &paths,
+            OracleAction::Smoke(OracleSmokeArgs { workspace: Some(ws), json: false }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(code, 0);
     }
 }
