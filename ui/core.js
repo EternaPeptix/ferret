@@ -4028,18 +4028,43 @@ export function identityLine(info, activityMs, waiting, now) {
   return { text: (reason || !known ? head : [...head, when]).join(" · "), parts: [...head, known ? when : null], age: when, waiting: reason, known };
 }
 
+export const WORKSPACE_MISSION_CAP = 10;
+
+/** "Show 4 older". */
+export function olderMissionsLabel(hidden) {
+  return `Show ${num(Math.max(0, Number(hidden) || 0))} older`;
+}
+
 /**
  * The sidebar: root sessions grouped by workspace, groups and rows by most recent activity, with a "Needs you" group
  * pinned on top holding the roots (any of whose sessions) blocks on the operator. `store` is the session store;
  * `watermarks` maps session id to the last seq seen on the last visit (Map or object; no entry means never visited, so
  * never "new"); opts.activity is a Map id -> {seq, ts} of the latest record known per session (a session without one
- * has an unknown age: its creation time only orders it); opts.expanded is the Set of missions whose agents are listed, opts.showArchived includes archived roots.
- * Groups: {key:"needs_you"|"ws:<path>", label, tip, workspace, activityMs, rows}. Rows: {info, depth, mission, agentCount,
- * agentsRunning, expanded, attention, waiting, mark:{mark,icon,tone,words}, identity:{text,parts,age,waiting}, activityMs
- * (the sort key), recordedMs (the latest recorded time, null when unknown)}.
+ * has an unknown age: its creation time only orders it); opts.expanded is the Set of missions whose agents are listed,
+ * opts.expandedEnded is the Set of missions whose ended child sessions are unfolded, opts.expandedWorkspaces is the Set
+ * of workspace group keys ("ws:<path>") whose older missions beyond `missionCap` are unfolded, opts.openId pins the open
+ * session (and its mission/ancestors), and opts.showArchived includes archived roots.
+ * Groups: {key:"needs_you"|"ws:<path>", label, tip, workspace, activityMs, rows, totalMissions, hiddenOlderCount, olderExpanded}.
  */
 export function workspaceGroups(store, inbox, watermarks, now, opts = {}) {
-  const { showArchived = false, expanded = new Set(), activity = new Map() } = opts;
+  const {
+    showArchived = false,
+    expanded = new Set(),
+    activity = new Map(),
+    openId = null,
+    expandedWorkspaces = new Set(),
+    expandedEnded = new Set(),
+    missionCap = WORKSPACE_MISSION_CAP,
+  } = opts;
+  const openLineage = new Set();
+  if (openId && store && store.byId) {
+    let cur = openId;
+    while (cur && !openLineage.has(cur)) {
+      openLineage.add(cur);
+      const info = store.byId.get(cur);
+      cur = info && info.parent ? info.parent : null;
+    }
+  }
   // `recorded`: the time of the latest record seen, or the daemon's `last_ms` (its log's last write, sent with the
   // list so rows are ordered and aged before they are opened), whichever is later; null when neither is known. The
   // creation time only orders rows that have neither; it is never shown.
@@ -4069,6 +4094,8 @@ export function workspaceGroups(store, inbox, watermarks, now, opts = {}) {
     const known = extra.recordedMs;
     return {
       info, depth, mission, agentCount: extra.agentCount, agentsRunning: extra.agentsRunning, expanded: extra.expanded,
+      endedAgentCount: extra.endedAgentCount || 0, hiddenEndedCount: extra.hiddenEndedCount || 0, endedExpanded: !!extra.endedExpanded,
+      foldedEnded: !!extra.foldedEnded,
       attention, waiting: extra.waiting,
       mark: rowMark(info, attention, { running: extra.running, waiting: extra.waitingExec, fresh: extra.fresh }),
       identity: identityLine(info, known, extra.waiting, now),
@@ -4078,6 +4105,7 @@ export function workspaceGroups(store, inbox, watermarks, now, opts = {}) {
   for (const rows of missions) {
     const root = rows[0].info;
     const ids = rows.map((r) => r.info.id);
+    const idSet = new Set(ids);
     const attention = { open: 0, blocking: 0, questions: 0, results: 0 };
     let running = false, waitingExec = false, fresh = false, newest = 0, newestRecorded = null;
     for (const r of rows) {
@@ -4092,21 +4120,39 @@ export function workspaceGroups(store, inbox, watermarks, now, opts = {}) {
       if (rec !== null) newestRecorded = Math.max(newestRecorded ?? 0, rec);
     }
     const agents = rows.slice(1);
+    const isFoldableEnded = (r) =>
+      (r.info.status || {}).phase === "ended" &&
+      !openLineage.has(r.info.id) &&
+      attentionFor(inbox, r.info.id).blocking === 0;
+    const foldableEndedCount = agents.filter(isFoldableEnded).length;
+    const endedOpen = expandedEnded.has(root.id);
     const rootRow = rowOf(root, 0, root.id, {
       agentCount: agents.length,
       agentsRunning: agents.filter((r) => (r.info.status || {}).phase === "running").length,
-      expanded: expanded.has(root.id), attention, waiting: waitingFor(inbox, ids),
+      expanded: expanded.has(root.id),
+      endedAgentCount: foldableEndedCount,
+      hiddenEndedCount: expanded.has(root.id) && !endedOpen ? foldableEndedCount : 0,
+      endedExpanded: endedOpen,
+      attention, waiting: waitingFor(inbox, ids),
       running, waitingExec, fresh, activityMs: newest, recordedMs: newestRecorded,
     });
     const out = [rootRow];
     if (expanded.has(root.id)) {
+      const activeRows = [];
+      const endedRows = [];
       for (const r of agents) {
-        out.push(rowOf(r.info, r.depth, root.id, {
+        const folded = isFoldableEnded(r);
+        const childRow = rowOf(r.info, r.depth, root.id, {
           agentCount: 0, agentsRunning: 0, expanded: false,
+          foldedEnded: folded,
           attention: attentionFor(inbox, r.info.id), waiting: waitingFor(inbox, [r.info.id]),
           running: false, waitingExec: false, fresh: isFresh(r.info), activityMs: lastMs(r.info), recordedMs: recorded(r.info),
-        }));
+        });
+        if (folded) endedRows.push(childRow);
+        else activeRows.push(childRow);
       }
+      out.push(...activeRows);
+      if (endedOpen) out.push(...endedRows);
     }
     let group;
     if (rootRow.mark.mark === "needs_you") group = needs;
@@ -4115,12 +4161,25 @@ export function workspaceGroups(store, inbox, watermarks, now, opts = {}) {
       if (!groups.has(key)) groups.set(key, { key, label: workspaceName(root.workspace), tip: root.workspace || "no workspace recorded", workspace: root.workspace || "", activityMs: 0, rows: [], blocks: [] });
       group = groups.get(key);
     }
-    (group.blocks || (group.blocks = [])).push(out);
+    const pinned = running || rootRow.mark.mark === "running" || rootRow.mark.mark === "needs_you" || !!(openId && idSet.has(openId));
+    (group.blocks || (group.blocks = [])).push({ rows: out, pinned, idSet });
     group.activityMs = Math.max(group.activityMs, newest);
   }
   const flatten = (g) => {
-    const blocks = (g.blocks || []).sort((a, b) => b[0].activityMs - a[0].activityMs || (a[0].info.id < b[0].info.id ? 1 : -1));
-    g.rows = blocks.flat();
+    const blocks = (g.blocks || []).sort((a, b) => b.rows[0].activityMs - a.rows[0].activityMs || (a.rows[0].info.id < b.rows[0].info.id ? 1 : -1));
+    g.totalMissions = blocks.length;
+    const cap = Number.isFinite(missionCap) ? Math.max(1, Math.floor(missionCap)) : Infinity;
+    const wsExpanded = !!(expandedWorkspaces && expandedWorkspaces.has(g.key));
+    if (g.key === "needs_you" || blocks.length <= cap || wsExpanded) {
+      g.hiddenOlderCount = 0;
+      g.olderExpanded = g.key !== "needs_you" && blocks.length > cap && wsExpanded;
+      g.rows = blocks.flatMap((b) => b.rows);
+    } else {
+      const kept = blocks.filter((b, idx) => idx < cap || b.pinned);
+      g.hiddenOlderCount = blocks.length - kept.length;
+      g.olderExpanded = false;
+      g.rows = kept.flatMap((b) => b.rows);
+    }
     delete g.blocks;
     return g;
   };
@@ -6048,19 +6107,63 @@ export function exchangesForCall(list, callId) {
   return callId ? list.filter((x) => x.call_id === callId) : [];
 }
 
-/** The choices of the two filters of an exchange list: the hosts seen and the status classes present. */
+/** The choices of the filters of an exchange list: hosts, status classes, HTTP methods, principals, and passive signals. */
 export function exchangeFilterOptions(list) {
   const hosts = [...new Set(list.map((x) => x.host.toLowerCase()))].sort();
   const present = new Set(list.map(statusClass));
   const statuses = ["ok", "redirect", "client", "server", "none"].filter((k) => present.has(k)).map((k) => ({ key: k, label: STATUS_CLASS_WORDS[k] }));
-  return { hosts, statuses };
+  const methods = [...new Set(list.map((x) => String(x.method || "").trim().toUpperCase()).filter(Boolean))].sort();
+  const principals = [...new Set(list.map((x) => formatPrincipal(x.principal)?.label).filter(Boolean))].sort();
+  const hasSignals = list.some((x) => Array.isArray(x.passive_signals) && x.passive_signals.length > 0);
+  return { hosts, statuses, methods, principals, hasSignals };
 }
 
-/** The exchanges that pass the filters (`host` and `status` are "" or "all" for no filter); order is kept. */
-export function filterExchanges(list, { host = "", status = "" } = {}) {
+function matchesExchangePrincipal(rawPrincipal, wanted) {
+  const fp = formatPrincipal(rawPrincipal);
+  if (wanted === "none") return !fp;
+  if (!fp) return false;
+  if (wanted === "anon" || wanted === "anonymous") return fp.kind === "anon";
+  return (
+    fp.label.toLowerCase() === wanted ||
+    fp.raw.toLowerCase() === wanted ||
+    (fp.name !== null && fp.name.toLowerCase() === wanted)
+  );
+}
+
+function matchesExchangeSignal(signals, hasSignal) {
+  if (hasSignal === false || hasSignal === null || hasSignal === undefined) return true;
+  const list = Array.isArray(signals) ? signals : [];
+  if (hasSignal === true) return list.length > 0;
+  const s = String(hasSignal).trim().toLowerCase();
+  if (!s || s === "all" || s === "false" || s === "0") return true;
+  if (s === "true" || s === "1" || s === "yes" || s === "any" || s === "*") return list.length > 0;
+  if (s === "none" || s === "no") return list.length === 0;
+  return list.some((sig) => String((sig && sig.kind) || "").trim().toLowerCase() === s);
+}
+
+/**
+ * The exchanges that pass the filters (`host`, `status`, `method`, `principal` are "" or "all" for no filter;
+ * `has_signal` filters passive signals; `path` is a case-insensitive substring of the request target); order is kept.
+ */
+export function filterExchanges(list, { host = "", status = "", method = "", principal = "", has_signal = false, path = "" } = {}) {
   const h = host && host !== "all" ? host.toLowerCase() : "";
   const st = status && status !== "all" ? status : "";
-  return list.filter((x) => (!h || x.host.toLowerCase() === h) && (!st || statusClass(x) === st));
+  const m = method && method !== "all" ? String(method).trim().toUpperCase() : "";
+  const p = principal && principal !== "all" ? String(principal).trim().toLowerCase() : "";
+  const q = String(path || "").trim().toLowerCase();
+  return list.filter((x) => {
+    if (h && x.host.toLowerCase() !== h) return false;
+    if (st && statusClass(x) !== st) return false;
+    if (m && String(x.method || "").trim().toUpperCase() !== m) return false;
+    if (p && !matchesExchangePrincipal(x.principal, p)) return false;
+    if (!matchesExchangeSignal(x.passive_signals, has_signal)) return false;
+    if (q) {
+      const rawTarget = String(x.target || "/");
+      const normTarget = (rawTarget.startsWith("/") ? rawTarget : "/" + rawTarget).toLowerCase();
+      if (!normTarget.includes(q)) return false;
+    }
+    return true;
+  });
 }
 
 /** The words above an exchange list: how many are shown of how many. */

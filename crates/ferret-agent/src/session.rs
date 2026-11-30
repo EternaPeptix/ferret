@@ -100,11 +100,14 @@
 //!    every open model-unavailable notice (the session stopped while a request was retrying, and none
 //!    is now) with `inbox_resolved{item_id, texts::UNAVAILABLE_LEFT_OPEN}`, authored `Harness`. Record,
 //!    as arrivals, the operator inputs left in the session's `queued/` directory (see
-//!    [`queue_input`]), oldest first. A `{stem}.{seq}.taking` file was being recorded when the
-//!    harness stopped: when the record at `seq` is an operator's (author `User`) `ledger` record or
-//!    `Constraint`/`Approval` note, the recording reached the log and the file is only deleted;
-//!    otherwise it is recorded like the others. Each input is so recorded once, except when the
-//!    harness stops between the ledger entry and its `ledger` record in the log.
+//!    [`queue_input`]), oldest first — immediate operator messages (`when: "now"` and promoted
+//!    `send_queued_now` messages), inbox answers, and rules/approvals/withdrawals/scope/releases.
+//!    A `{stem}.{seq}[.j{jn}].taking` file was being recorded when the harness stopped: recovery
+//!    reconciles both the mission `Journal` and the session log from `seq` onward so crashing between
+//!    `journal.jsonl` fsync and `Event::Ledger` never duplicates the journal entry, and crashing
+//!    between `Event::Ledger` and its companion `Constraint`/`Approval` note (or `user_message`) still
+//!    emits the missing log record before unlinking `.taking`. Recovered immediate messages and
+//!    non-dismissal answers start a turn once all kept arrivals are recorded.
 //! 2. If the session is a child (`deps.shared.is_child()`) and has no own `turn_start` yet: run a
 //!    turn with `Trigger::Start`.
 //! 3. Loop: wait for the next of (an [`Input`], a `JobEvent` from `deps.job_events`). Handle it as
@@ -497,9 +500,9 @@ pub const SWITCH_RELOADED: &str = "profile reloaded";
 pub const SWITCH_IDLE: &str = "changed while the session was idle";
 
 /// One input of a session's `queued/` directory.
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
-enum KeptInput {
+pub(crate) enum KeptInput {
     Constraint {
         text: String,
     },
@@ -524,8 +527,26 @@ enum KeptInput {
     Release {
         reason: String,
     },
+    /// An operator message accepted for immediate delivery (`when: "now"` or `send_queued_now`),
+    /// fenced on disk before `202 Accepted` until its `user_message` (and first-message `GoalSet`)
+    /// is recorded in the session log.
+    ImmediateUser {
+        text: String,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        images: Vec<ferret_core::ImageRef>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        request_id: Option<String>,
+    },
+    /// An operator inbox answer accepted for immediate delivery, fenced on disk before `202 Accepted`
+    /// until its `inbox_resolved` and companion ledger/message records are recorded.
+    Answer {
+        item_id: String,
+        answer: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        request_id: Option<String>,
+    },
     /// A message the operator queued to be sent when the lead's turn ends ([`queue_user_message`]). Not an
-    /// [`Input`] until then: it is never recorded by `kept_inputs`.
+    /// [`Input`] until then: it is never recorded by `kept_inputs` unless promoted via [`promote_queued_message`].
     User {
         id: String,
         text: String,
@@ -537,6 +558,8 @@ enum KeptInput {
         /// The attached images stored when it was queued (`Input::UserImages` when not empty).
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         images: Vec<ferret_core::ImageRef>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        request_id: Option<String>,
     },
 }
 
@@ -551,6 +574,14 @@ impl KeptInput {
                 Input::ScopeRevoke { hosts, note, connections_cut }
             }
             KeptInput::Release { reason } => Input::Release { reason },
+            KeptInput::ImmediateUser { text, images, .. } => {
+                if images.is_empty() {
+                    Input::User(text)
+                } else {
+                    Input::UserImages { text, images }
+                }
+            }
+            KeptInput::Answer { item_id, answer, .. } => Input::Answer { item_id, answer },
             KeptInput::User { text, composed, images, .. } => {
                 let text = if composed.is_empty() { text } else { composed };
                 if images.is_empty() {
@@ -561,6 +592,21 @@ impl KeptInput {
             }
         }
     }
+
+    fn request_id(&self) -> Option<&str> {
+        match self {
+            KeptInput::ImmediateUser { request_id, .. }
+            | KeptInput::Answer { request_id, .. }
+            | KeptInput::User { request_id, .. } => request_id.as_deref(),
+            _ => None,
+        }
+    }
+}
+
+/// Outcome of persisting an operator steering input with an optional idempotency key.
+pub enum QueuedSteering<T> {
+    Enqueued(T),
+    Duplicate(Option<QueuedMessage>),
 }
 
 /// Where a session's operator inputs wait on disk until it records them.
@@ -568,12 +614,128 @@ fn queue_dir(paths: &Paths, session: &SessionId) -> PathBuf {
     paths.session_dir(session).join("queued")
 }
 
-/// Keep an operator rule, approval or withdrawal for `session` on disk until the session has
-/// recorded it: a session takes inputs between steps, not while a tool call runs, and a harness that
-/// stops before then must not lose one. Returns the [`Input::Queued`] to send to the session, which
+/// Bounded log of settled client `request_id` keys for `session` (kept outside `queued/` so an empty
+/// queue directory stays empty).
+fn steering_ids_path(paths: &Paths, session: &SessionId) -> PathBuf {
+    paths.session_dir(session).join("steering.ids")
+}
+
+const MAX_SETTLED_REQUEST_IDS: usize = 512;
+
+fn normalize_request_id(raw: Option<&str>) -> Option<String> {
+    let trimmed = raw?.trim();
+    if trimmed.is_empty() || trimmed.len() > 256 || trimmed.chars().any(char::is_control) {
+        return None;
+    }
+    Some(trimmed.to_string())
+}
+
+fn answer_idempotency_token(item_id: &str, rid: &str) -> String {
+    format!("answer:{item_id}:{rid}")
+}
+
+fn read_settled_request_ids(path: &Path) -> Vec<String> {
+    let Ok(text) = std::fs::read_to_string(path) else { return Vec::new() };
+    text.lines().map(str::trim).filter(|s| !s.is_empty()).map(str::to_string).collect()
+}
+
+fn has_request_id_locked(paths: &Paths, session: &SessionId, rid: &str) -> Option<Option<QueuedMessage>> {
+    let dir = queue_dir(paths, session);
+    if let Ok(entries) = std::fs::read_dir(&dir) {
+        for path in entries.filter_map(|e| e.ok().map(|e| e.path())) {
+            let ext = path.extension().and_then(|x| x.to_str()).unwrap_or_default();
+            if !matches!(ext, "json" | "taking" | "sending") {
+                continue;
+            }
+            let Some(kept) = std::fs::read(&path).ok().and_then(|b| serde_json::from_slice::<KeptInput>(&b).ok())
+            else {
+                continue;
+            };
+            if kept.request_id() == Some(rid) {
+                return Some(QueuedMessage::of(&kept));
+            }
+        }
+    }
+    if read_settled_request_ids(&steering_ids_path(paths, session)).iter().any(|k| k == rid) {
+        return Some(None);
+    }
+    None
+}
+
+fn record_settled_request_id(paths: &Paths, session: &SessionId, rid: &str) {
+    let path = steering_ids_path(paths, session);
+    let _guard = queue_lock();
+    let mut ids = read_settled_request_ids(&path);
+    if ids.iter().any(|k| k == rid) {
+        return;
+    }
+    ids.push(rid.to_string());
+    if ids.len() > MAX_SETTLED_REQUEST_IDS {
+        let drop_n = ids.len() - MAX_SETTLED_REQUEST_IDS;
+        ids.drain(0..drop_n);
+    }
+    let Some(parent) = path.parent() else { return };
+    if ferret_core::config::ensure_private_dir(parent).is_err() {
+        return;
+    }
+    let tmp = parent.join(".steering.ids.tmp");
+    let payload = ids.join("\n") + "\n";
+    let write_res = (|| -> std::io::Result<()> {
+        use std::io::Write;
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).create(true).truncate(true);
+        std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+        let mut f = options.open(&tmp)?;
+        f.write_all(payload.as_bytes())?;
+        f.sync_all()?;
+        std::fs::rename(&tmp, &path)?;
+        std::fs::File::open(parent)?.sync_all()
+    })();
+    if write_res.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+}
+
+/// Whether `item_id` was already answered under client `request_id` in any session of `paths`.
+pub fn has_settled_answer_request_id(paths: &Paths, item_id: &str, raw_request_id: Option<&str>) -> bool {
+    let Some(rid) = normalize_request_id(raw_request_id) else { return false };
+    let token = answer_idempotency_token(item_id, &rid);
+    let _guard = queue_lock();
+    let Ok(entries) = std::fs::read_dir(paths.sessions_dir()) else { return false };
+    for entry in entries.flatten() {
+        let sid = SessionId::from(entry.file_name().to_string_lossy().into_owned());
+        if has_request_id_locked(paths, &sid, &token).is_some() {
+            return true;
+        }
+    }
+    false
+}
+
+/// Keep an operator input (immediate message, inbox answer, rule, approval, withdrawal, scope change
+/// or release) for `session` on disk (`fsync`ed) until the session has recorded it: a session takes
+/// inputs between steps, not while a streaming reply or tool call runs, and a harness that stops or
+/// crashes before then must not lose one. Returns the [`Input::Queued`] to send to the session, which
 /// records the input and then deletes the file; a session that starts finds what is left on disk and
-/// records it first. Any other input is returned as it is.
+/// records it first. Control inputs (`Resume`, `Stop`, `Compact`, …) are returned as they are.
 pub fn queue_input(paths: &Paths, session: &SessionId, input: Input) -> Result<Input, String> {
+    match queue_input_with_id(paths, session, input, None)? {
+        QueuedSteering::Enqueued(q) => Ok(q),
+        QueuedSteering::Duplicate(_) => Err("Duplicate steering request id.".to_string()),
+    }
+}
+
+/// [`queue_input`] with an optional client `request_id` for idempotent retries.
+pub fn queue_input_with_id(
+    paths: &Paths,
+    session: &SessionId,
+    input: Input,
+    request_id: Option<&str>,
+) -> Result<QueuedSteering<Input>, String> {
+    let norm_id = normalize_request_id(request_id);
+    let effective_id = match (&input, norm_id) {
+        (Input::Answer { item_id, .. }, Some(rid)) => Some(answer_idempotency_token(item_id, &rid)),
+        (_, other) => other,
+    };
     let kept = match &input {
         Input::Constraint(text) => KeptInput::Constraint { text: text.clone() },
         Input::Approval { text, scope } => KeptInput::Approval { text: text.clone(), scope: scope.clone() },
@@ -585,12 +747,33 @@ pub fn queue_input(paths: &Paths, session: &SessionId, input: Input) -> Result<I
             connections_cut: *connections_cut,
         },
         Input::Release { reason } => KeptInput::Release { reason: reason.clone() },
-        _ => return Ok(input),
+        Input::User(text) => KeptInput::ImmediateUser {
+            text: text.clone(),
+            images: Vec::new(),
+            request_id: effective_id.clone(),
+        },
+        Input::UserImages { text, images } => KeptInput::ImmediateUser {
+            text: text.clone(),
+            images: images.clone(),
+            request_id: effective_id.clone(),
+        },
+        Input::Answer { item_id, answer } => KeptInput::Answer {
+            item_id: item_id.clone(),
+            answer: answer.clone(),
+            request_id: effective_id.clone(),
+        },
+        _ => return Ok(QueuedSteering::Enqueued(input)),
     };
+    let _guard = queue_lock();
+    if let Some(ref rid) = effective_id {
+        if let Some(existing) = has_request_id_locked(paths, session, rid) {
+            return Ok(QueuedSteering::Duplicate(existing));
+        }
+    }
     let file = write_kept(&queue_dir(paths, session), &kept).map_err(|e| {
         format!("Could not keep the input for session {} on disk ({e}); send it again.", session.as_str())
     })?;
-    Ok(Input::Queued { file, input: Box::new(input) })
+    Ok(QueuedSteering::Enqueued(Input::Queued { file, input: Box::new(input) }))
 }
 
 /// Write `kept` durably as the next file of `dir`; file names sort in the order they were written.
@@ -691,7 +874,31 @@ pub fn queue_user_message(
     composed: &str,
     images: &[ferret_core::ImageRef],
 ) -> Result<QueuedMessage, String> {
+    match queue_user_message_with_id(paths, session, text, attachments, composed, images, None)? {
+        QueuedSteering::Enqueued(m) => Ok(m),
+        QueuedSteering::Duplicate(Some(m)) => Ok(m),
+        QueuedSteering::Duplicate(None) => Err("Duplicate steering request id.".to_string()),
+    }
+}
+
+/// [`queue_user_message`] with an optional client `request_id` for idempotent retries.
+pub fn queue_user_message_with_id(
+    paths: &Paths,
+    session: &SessionId,
+    text: &str,
+    attachments: &[String],
+    composed: &str,
+    images: &[ferret_core::ImageRef],
+    request_id: Option<&str>,
+) -> Result<QueuedSteering<QueuedMessage>, String> {
     static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let norm_id = normalize_request_id(request_id);
+    let _guard = queue_lock();
+    if let Some(ref rid) = norm_id {
+        if let Some(existing) = has_request_id_locked(paths, session, rid) {
+            return Ok(QueuedSteering::Duplicate(existing));
+        }
+    }
     let created_ms = now_ms();
     let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let message = QueuedMessage {
@@ -707,12 +914,12 @@ pub fn queue_user_message(
         created_ms,
         composed: composed.to_string(),
         images: images.to_vec(),
+        request_id: norm_id,
     };
-    let _guard = queue_lock();
     write_kept(&queue_dir(paths, session), &kept).map_err(|e| {
         format!("Could not keep the message for session {} on disk ({e}); send it again.", session.as_str())
     })?;
-    Ok(message)
+    Ok(QueuedSteering::Enqueued(message))
 }
 
 /// The messages queued for `session`, oldest first.
@@ -732,7 +939,7 @@ pub fn edit_queued_message(
     let dir = queue_dir(paths, session);
     let _guard = queue_lock();
     for (file, kept) in queued_files(&dir) {
-        let KeptInput::User { id: have, attachments, created_ms, images, .. } = kept else { continue };
+        let KeptInput::User { id: have, attachments, created_ms, images, request_id, .. } = kept else { continue };
         if have != id {
             continue;
         }
@@ -745,6 +952,7 @@ pub fn edit_queued_message(
             created_ms,
             composed: composed.to_string(),
             images,
+            request_id,
         };
         write_kept_to(&dir, &file, &new).map_err(|e| format!("Could not keep the edit on disk ({e}); try again."))?;
         return Ok(message);
@@ -765,6 +973,81 @@ pub fn take_queued_message(paths: &Paths, session: &SessionId, id: &str) -> Resu
         return Ok((message, kept.into_input()));
     }
     Err(no_queued(id))
+}
+
+/// Fenced promotion of an `after_turn` queued message for `send_queued_now`: atomically rewrites its
+/// `queued/{stem}.json` entry to [`KeptInput::ImmediateUser`] (`fsync`ed) instead of deleting it before
+/// the session logs `user_message`, returning a rollback token in case the session rejects delivery.
+pub struct PromotedQueued {
+    pub message: QueuedMessage,
+    pub input: Input,
+    file: PathBuf,
+    original: KeptInput,
+}
+
+impl PromotedQueued {
+    /// Restore the original `after_turn` entry if `send_input` refused delivery.
+    pub fn rollback(self, paths: &Paths, session: &SessionId) {
+        let dir = queue_dir(paths, session);
+        let _guard = queue_lock();
+        let _ = write_kept_to(&dir, &self.file, &self.original);
+    }
+}
+
+pub fn promote_queued_message(paths: &Paths, session: &SessionId, id: &str) -> Result<PromotedQueued, String> {
+    let dir = queue_dir(paths, session);
+    let _guard = queue_lock();
+    for (file, kept) in queued_files(&dir) {
+        let Some(message) = QueuedMessage::of(&kept) else { continue };
+        if message.id != id {
+            continue;
+        }
+        let KeptInput::User { ref text, ref composed, ref images, ref request_id, .. } = kept else { continue };
+        let recorded_text = if composed.is_empty() { text.clone() } else { composed.clone() };
+        let immediate = KeptInput::ImmediateUser {
+            text: recorded_text.clone(),
+            images: images.clone(),
+            request_id: request_id.clone(),
+        };
+        write_kept_to(&dir, &file, &immediate)
+            .map_err(|e| format!("Could not promote the queued message on disk ({e}); try again."))?;
+        let raw_input = if images.is_empty() {
+            Input::User(recorded_text)
+        } else {
+            Input::UserImages { text: recorded_text, images: images.clone() }
+        };
+        return Ok(PromotedQueued {
+            message,
+            input: Input::Queued { file: file.clone(), input: Box::new(raw_input) },
+            file,
+            original: kept,
+        });
+    }
+    Err(no_queued(id))
+}
+
+/// True when `session`'s `queued/` directory holds any unrecorded immediate steering, answer, or rule
+/// (i.e. `.taking`, `.sending`, or non-`after_turn` `.json` files), so `Runtime::start` activates an
+/// otherwise idle session to settle them.
+pub fn has_kept_inputs(paths: &Paths, session: &SessionId) -> bool {
+    let dir = queue_dir(paths, session);
+    let _guard = queue_lock();
+    let Ok(entries) = std::fs::read_dir(&dir) else { return false };
+    for path in entries.filter_map(|e| e.ok().map(|e| e.path())) {
+        match path.extension().and_then(|x| x.to_str()) {
+            Some("taking" | "sending") => return true,
+            Some("json") => {
+                if let Some(kept) = std::fs::read(&path).ok().and_then(|b| serde_json::from_slice::<KeptInput>(&b).ok())
+                {
+                    if !matches!(kept, KeptInput::User { .. }) {
+                        return true;
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    false
 }
 
 /// Drop every message queued for `session` (it was archived). Returns how many there were.
@@ -788,18 +1071,38 @@ fn sending_parts(file: &Path) -> Option<(String, Seq)> {
     Some((stem.to_string(), seq.parse().ok()?))
 }
 
-/// The name a kept input's `file` takes while the session records it: `{stem}.{seq}.taking`, where
+/// The name a kept input's `file` takes while the session records it: `{stem}.{seq}.taking` (or
+/// `{stem}.{seq}.j{jn}.taking` when the mission journal head `jn` was captured beforehand), where
 /// `seq` is the seq the first record of the recording gets.
+#[cfg_attr(not(test), allow(dead_code))]
 fn taking_path(file: &Path, seq: Seq) -> PathBuf {
-    let name = file.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-    let stem = name.split('.').next().unwrap_or_default();
-    file.with_file_name(format!("{stem}.{seq}.taking"))
+    taking_path_with_journal(file, seq, None)
 }
 
-/// The seq a name made by [`taking_path`] carries.
-fn taking_seq(file: &Path) -> Option<Seq> {
+fn taking_path_with_journal(file: &Path, seq: Seq, jn: Option<u64>) -> PathBuf {
+    let name = file.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    let stem = name.split('.').next().unwrap_or_default();
+    match jn {
+        Some(n) => file.with_file_name(format!("{stem}.{seq}.j{n}.taking")),
+        None => file.with_file_name(format!("{stem}.{seq}.taking")),
+    }
+}
+
+/// Parse `{stem}.{seq}.taking` or `{stem}.{seq}.j{jn}.taking` into `(stem, seq, jn_before)`.
+fn taking_parts(file: &Path) -> Option<(String, Seq, Option<u64>)> {
     let name = file.file_name()?.to_str()?.strip_suffix(".taking")?;
-    name.rsplit_once('.')?.1.parse().ok()
+    let (stem, rest) = name.split_once('.')?;
+    if let Some((seq_str, j_str)) = rest.split_once(".j") {
+        Some((stem.to_string(), seq_str.parse().ok()?, Some(j_str.parse().ok()?)))
+    } else {
+        Some((stem.to_string(), rest.parse().ok()?, None))
+    }
+}
+
+/// The seq a name made by [`taking_path`] or [`taking_path_with_journal`] carries.
+#[cfg_attr(not(test), allow(dead_code))]
+fn taking_seq(file: &Path) -> Option<Seq> {
+    taking_parts(file).map(|(_, seq, _)| seq)
 }
 
 /// Receives everything a session produces, as it happens. Calls must return quickly.
@@ -1242,7 +1545,7 @@ impl State {
 }
 
 /// What an input that arrived changed.
-#[derive(Default)]
+#[derive(Debug, Default)]
 struct Arrival {
     /// The turn it starts when the session is idle.
     trigger: Option<Trigger>,
@@ -1578,6 +1881,15 @@ fn is_unavailable_notice(item: &InboxItem) -> bool {
     item.kind == InboxKind::Blocker && !item.blocking && item.call_id.is_none()
 }
 
+#[cfg(test)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CrashCut {
+    TakingRename,
+    JournalAppend,
+    LedgerEvent,
+    CompanionRecord,
+}
+
 pub struct Session {
     deps: Deps,
     log: SessionLog,
@@ -1609,6 +1921,9 @@ pub struct Session {
     /// Weaves computed so far (see `woven`).
     #[cfg(test)]
     weaves: u32,
+    /// Deterministic crash-cut injection point for `.taking` / two-store durability matrix tests.
+    #[cfg(test)]
+    crash_cut: Option<CrashCut>,
     early_counts: Arc<Mutex<EarlyCounts>>,
     /// The epoch of the weave whose request the server last refused (400, 413, 422); in memory only.
     refused_epoch: Option<u32>,
@@ -1961,6 +2276,8 @@ impl Session {
             line_counts: LineCounts::default(),
             #[cfg(test)]
             weaves: 0,
+            #[cfg(test)]
+            crash_cut: None,
             early_counts: Arc::default(),
             refused_epoch: None,
             stall_armed: false,
@@ -2019,6 +2336,7 @@ Name them when you start a new mission instead."
 
     /// An existing session, from its log.
     pub fn open(deps: Deps) -> Result<Session, String> {
+        let _ = deps.shared.take_emitted();
         let registry = Session::prepare(&deps)?;
         let path = deps.paths.session_log(&deps.shared.session);
         let (log, report) = SessionLog::open(&path, Durability::Always).map_err(|e| e.to_string())?;
@@ -2348,6 +2666,11 @@ Name them when you start a new mission instead."
     /// Append what a tool or the ledger queued, in the order queued, with the authors it gave.
     fn flush_emitted(&mut self) -> R<()> {
         for (author, event) in self.deps.shared.take_emitted() {
+            if let Event::Ledger { n, .. } = &event {
+                if self.records.iter().any(|r| matches!(&r.event, Event::Ledger { n: have, .. } if have == n)) {
+                    continue;
+                }
+            }
             self.append(author, event)?;
         }
         self.flush_traffic()
@@ -2465,15 +2788,26 @@ Name them when you start a new mission instead."
         self.resolve_stale_notices()?;
         self.publish();
         self.recover_sending();
-        for input in self.kept_inputs() {
-            self.arrival(input).await?;
-        }
+        let recovered_trigger = self.recover_kept_inputs().await?;
         if self.deps.control.is_closed() {
             return self.close_idle().await;
         }
         if self.deps.shared.is_child() && !self.st.has_turn {
             if let Some(settled) = self.turn(Trigger::Start).await? {
                 return Ok(End::Settled(settled));
+            }
+        } else if let Some(trigger) = recovered_trigger {
+            let mut next = Some(trigger);
+            while let Some(t) = next.take() {
+                if let Some(settled) = self.turn(t).await? {
+                    return Ok(End::Settled(settled));
+                }
+                if !self.deps.control.is_closed()
+                    && self.st.last_end != Some(TurnEndReason::Stopped)
+                    && self.flush_queued().await?
+                {
+                    next = Some(Trigger::User);
+                }
             }
         }
         loop {
@@ -2559,9 +2893,13 @@ Name them when you start a new mission instead."
                 }
             };
             let Some((held, kept)) = next else { break };
+            let rid = kept.request_id().map(str::to_string);
             let input = kept.into_input();
             if matches!(input, Input::User(_) | Input::UserImages { .. }) {
                 self.record_input(input).await?;
+            }
+            if let Some(ref rid) = rid {
+                record_settled_request_id(&self.deps.paths, &self.deps.shared.session, rid);
             }
             if let Err(e) = std::fs::remove_file(&held) {
                 tracing::warn!(session = %self.deps.shared.session, "queued message {} not deleted: {e}", held.display());
@@ -2578,24 +2916,114 @@ Name them when you start a new mission instead."
     /// reached the log is deleted, any other is queued again.
     fn recover_sending(&self) {
         let dir = queue_dir(&self.deps.paths, &self.deps.shared.session);
-        let Ok(entries) = std::fs::read_dir(&dir) else { return };
-        for file in entries.filter_map(|e| e.ok().map(|e| e.path())) {
-            let Some((stem, seq)) = sending_parts(&file) else { continue };
-            let recorded = self
-                .records
-                .binary_search_by_key(&seq, |r| r.seq)
-                .ok()
-                .and_then(|i| self.records.get(i))
-                .is_some_and(|r| r.author == Author::User && matches!(r.event, Event::UserMessage { .. }));
-            let done = if recorded {
-                std::fs::remove_file(&file)
-            } else {
-                std::fs::rename(&file, dir.join(format!("{stem}.json")))
-            };
-            if let Err(e) = done {
-                tracing::warn!(session = %self.deps.shared.session, "queued message {} not settled: {e}", file.display());
+        let mut settled_rids = Vec::new();
+        {
+            let _guard = queue_lock();
+            let Ok(entries) = std::fs::read_dir(&dir) else { return };
+            for file in entries.filter_map(|e| e.ok().map(|e| e.path())) {
+                let Some((stem, seq)) = sending_parts(&file) else { continue };
+                let recorded = self
+                    .records
+                    .binary_search_by_key(&seq, |r| r.seq)
+                    .ok()
+                    .and_then(|i| self.records.get(i))
+                    .is_some_and(|r| r.author == Author::User && matches!(r.event, Event::UserMessage { .. }));
+                let done = if recorded {
+                    if let Some(kept) =
+                        std::fs::read(&file).ok().and_then(|b| serde_json::from_slice::<KeptInput>(&b).ok())
+                    {
+                        if let Some(rid) = kept.request_id() {
+                            settled_rids.push(rid.to_string());
+                        }
+                    }
+                    std::fs::remove_file(&file)
+                } else {
+                    std::fs::rename(&file, dir.join(format!("{stem}.json")))
+                };
+                if let Err(e) = done {
+                    tracing::warn!(session = %self.deps.shared.session, "queued message {} not settled: {e}", file.display());
+                }
             }
         }
+        for rid in settled_rids {
+            record_settled_request_id(&self.deps.paths, &self.deps.shared.session, &rid);
+        }
+    }
+
+    /// True when an own `user_message` was logged and its turn was cut by a restart before any
+    /// `model_request` ever sent that message to the model (e.g. a `202 Accepted` steering message
+    /// drained during `Runtime::shutdown`), so `Runtime::start` resumes the turn even for an
+    /// attended session.
+    pub fn has_unanswered_cut_steering(&self) -> bool {
+        if self.st.ended.is_some() || self.st.last_end != Some(TurnEndReason::Stopped) {
+            return false;
+        }
+        let own = self.own();
+        let last_interrupted_restart = own
+            .iter()
+            .rev()
+            .find_map(|r| match &r.event {
+                Event::Interrupted { reason } => Some(reason == texts::REASON_RESTART),
+                _ => None,
+            })
+            .unwrap_or(false);
+        if !last_interrupted_restart {
+            return false;
+        }
+        let Some(last_user_seq) = own.iter().rev().find_map(|r| match &r.event {
+            Event::UserMessage { .. } if r.author == Author::User => Some(r.seq),
+            _ => None,
+        }) else {
+            return false;
+        };
+        let last_req_seq = own.iter().rev().find_map(|r| match &r.event {
+            Event::ModelRequest(_) => Some(r.seq),
+            _ => None,
+        });
+        last_req_seq.is_none_or(|req_seq| last_user_seq > req_seq)
+    }
+
+    /// True when `queued/` holds an unrecorded immediate steering message or non-dismissal inbox answer
+    /// that [`Session::drive`] will run a turn for on startup, so `Runtime::start` does not enqueue a
+    /// duplicate `Input::Resume`.
+    pub fn has_recovered_turn(&self) -> bool {
+        if self.st.ended.is_some() {
+            return false;
+        }
+        let dir = queue_dir(&self.deps.paths, &self.deps.shared.session);
+        let _guard = queue_lock();
+        let Ok(entries) = std::fs::read_dir(&dir) else { return false };
+        for file in entries.filter_map(|e| e.ok().map(|e| e.path())) {
+            let ext = file.extension().and_then(|x| x.to_str()).unwrap_or_default();
+            if !matches!(ext, "json" | "taking") {
+                continue;
+            }
+            let Some(kept) = std::fs::read(&file).ok().and_then(|b| serde_json::from_slice::<KeptInput>(&b).ok())
+            else {
+                continue;
+            };
+            let turn_already_started = taking_seq(&file)
+                .is_some_and(|seq| self.records.iter().any(|r| r.seq > seq && matches!(r.event, Event::TurnStart { .. })));
+            if turn_already_started {
+                continue;
+            }
+            match kept {
+                KeptInput::ImmediateUser { .. } => return true,
+                KeptInput::Answer { item_id, answer, .. } => {
+                    let item = match taking_seq(&file) {
+                        Some(seq) => self.inbox_item_for_taking(&item_id, seq),
+                        None => self.st.inbox.iter().find(|i| i.item_id == item_id).cloned(),
+                    };
+                    if let Some(item) = item {
+                        if !(answer.trim().is_empty() && !item.blocking) {
+                            return true;
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        false
     }
 
     async fn idle_input(&mut self, input: Input) -> R<Option<Trigger>> {
@@ -2611,9 +3039,13 @@ Name them when you start a new mission instead."
                 let stopped = self.st.last_end == Some(TurnEndReason::Stopped);
                 Ok(if !stopped && self.flush_queued().await? { Some(Trigger::User) } else { None })
             }
-            Input::User(_) => {
+            Input::User(_) | Input::UserImages { .. } => {
                 self.flush_queued().await?;
                 Ok(self.arrival(input).await?.trigger)
+            }
+            Input::Queued { file, input } if matches!(input.as_ref(), Input::User(_) | Input::UserImages { .. }) => {
+                self.flush_queued().await?;
+                Ok(self.arrival(Input::Queued { file, input }).await?.trigger)
             }
             Input::Compact => {
                 let token = self.deps.control.begin_turn();
@@ -2680,72 +3112,336 @@ Name them when you start a new mission instead."
         self.settle(delivery(ChildOutcome::Stopped, texts::stopped_report(self.st.step))).await
     }
 
-    /// The operator inputs left on disk by a harness that stopped before this session recorded them
-    /// (see [`queue_input`]), in the order they were handed over. A file left while it was being
-    /// recorded is deleted instead when its recording reached the log (see [`Session::recorded_from`]).
-    /// A file that cannot be read is left where it is.
-    fn kept_inputs(&self) -> Vec<Input> {
-        let dir = queue_dir(&self.deps.paths, &self.deps.shared.session);
-        let Ok(entries) = std::fs::read_dir(&dir) else { return Vec::new() };
-        let mut files: Vec<PathBuf> = entries
-            .filter_map(|e| e.ok().map(|e| e.path()))
-            .filter(|p| p.extension().is_some_and(|x| x == "json" || x == "taking"))
-            .collect();
-        // `{stem}.json` and `{stem}.{seq}.taking` sort by their stems, which sort by time.
-        files.sort();
-        files
-            .into_iter()
-            .filter_map(|file| {
-                if taking_seq(&file).is_some_and(|seq| self.recorded_from(seq)) {
-                    if let Err(e) = std::fs::remove_file(&file) {
-                        tracing::warn!(session = %self.deps.shared.session, "queued input {} not deleted: {e}", file.display());
-                    }
-                    return None;
-                }
-                let kept = std::fs::read(&file).ok().and_then(|b| serde_json::from_slice::<KeptInput>(&b).ok());
-                // A queued message waits for a turn to end, not for the session to start.
-                if matches!(kept, Some(KeptInput::User { .. })) {
-                    return None;
-                }
-                if kept.is_none() {
-                    tracing::warn!(session = %self.deps.shared.session, "unreadable queued input {}", file.display());
-                }
-                kept.map(|k| Input::Queued { file, input: Box::new(k.into_input()) })
-            })
-            .collect()
+    #[cfg(test)]
+    fn check_crash_cut(&mut self, cut: CrashCut) -> R<()> {
+        if self.crash_cut == Some(cut) {
+            self.crash_cut = None;
+            return Err(Fatal(format!("simulated crash cut: {cut:?}")));
+        }
+        Ok(())
     }
 
-    /// Whether the record at `seq` begins an operator input's recording: the operator's ledger entry
-    /// or note, which [`Session::record_input`] appends first. A file renamed for recording names
-    /// that seq ([`taking_path`]), and nothing else writes such a record there after the rename.
-    fn recorded_from(&self, seq: Seq) -> bool {
-        let at = self.records.binary_search_by_key(&seq, |r| r.seq).ok().and_then(|i| self.records.get(i));
-        at.is_some_and(|r| {
-            r.author == Author::User
-                && matches!(
-                    r.event,
-                    Event::Ledger { .. } | Event::HarnessNote { note: NoteKind::Constraint | NoteKind::Approval, .. }
-                )
+    #[cfg(not(test))]
+    fn check_crash_cut_noop(&self) -> R<()> {
+        Ok(())
+    }
+
+    fn journal_head_n(&self) -> Option<u64> {
+        let journal = self.deps.shared.journal.as_ref()?;
+        journal.read().ok().map(|entries| u64::try_from(entries.len()).unwrap_or(u64::MAX))
+    }
+
+    fn has_ledger_event_before(&self, seq: Seq, entry_n: u64) -> bool {
+        self.records
+            .iter()
+            .any(|r| r.seq < seq && matches!(&r.event, Event::Ledger { n, .. } if *n == entry_n))
+    }
+
+    fn has_ledger_event_from(&self, seq: Seq, entry_n: u64) -> bool {
+        self.records
+            .iter()
+            .any(|r| r.seq >= seq && matches!(&r.event, Event::Ledger { n, .. } if *n == entry_n))
+    }
+
+    fn has_user_note_from(&self, seq: Seq, kind: NoteKind, expected_text: &str) -> bool {
+        self.records.iter().any(|r| {
+            r.seq >= seq
+                && r.author == Author::User
+                && matches!(&r.event, Event::HarnessNote { note, text } if *note == kind && text == expected_text)
         })
+    }
+
+    fn inbox_item_for_taking(&self, item_id: &str, seq: Seq) -> Option<InboxItem> {
+        if let Some(open) = self.st.inbox.iter().find(|i| i.item_id == item_id) {
+            return Some(open.clone());
+        }
+        let resolved_before = self.own().iter().any(|r| {
+            r.seq < seq && matches!(&r.event, Event::InboxResolved { item_id: id, .. } if id == item_id)
+        });
+        if resolved_before {
+            return None;
+        }
+        self.own().iter().rev().find_map(|r| match &r.event {
+            Event::InboxOpened(item) if r.seq < seq && item.item_id == item_id => Some(item.clone()),
+            _ => None,
+        })
+    }
+
+    /// Reconcile and settle all pending operator inputs in `queued/` at session start (both untouched
+    /// `.json` files and partially recorded `.taking` files), returning the first turn trigger if any
+    /// immediate message or non-dismissal answer was recovered.
+    async fn recover_kept_inputs(&mut self) -> R<Option<Trigger>> {
+        let dir = queue_dir(&self.deps.paths, &self.deps.shared.session);
+        let files: Vec<PathBuf> = {
+            let _guard = queue_lock();
+            let Ok(entries) = std::fs::read_dir(&dir) else { return Ok(None) };
+            let mut list: Vec<PathBuf> = entries
+                .filter_map(|e| e.ok().map(|e| e.path()))
+                .filter(|p| p.extension().is_some_and(|x| x == "json" || x == "taking"))
+                .collect();
+            // `{stem}.json` and `{stem}.{seq}[.j{jn}].taking` sort by their stems, which sort by time.
+            list.sort();
+            list
+        };
+        let mut first_trigger = None;
+        for file in files {
+            let Some(kept) = std::fs::read(&file).ok().and_then(|b| serde_json::from_slice::<KeptInput>(&b).ok())
+            else {
+                tracing::warn!(session = %self.deps.shared.session, "unreadable queued input {}", file.display());
+                continue;
+            };
+            // `after_turn` queued messages wait for a turn to end (`flush_queued`), not for session start.
+            if matches!(kept, KeptInput::User { .. }) {
+                continue;
+            }
+            let arrival = if let Some((_, seq, jn_before)) = taking_parts(&file) {
+                self.recover_taking(&file, seq, jn_before, kept).await?
+            } else {
+                self.arrival(Input::Queued { file, input: Box::new(kept.into_input()) }).await?
+            };
+            if first_trigger.is_none() {
+                first_trigger = arrival.trigger;
+            }
+        }
+        Ok(first_trigger)
+    }
+
+    /// Reconcile a `.taking` operator op across BOTH `journal.jsonl` and `log.jsonl` so neither crash
+    /// window ((a) after `journal.jsonl` fsync before `Event::Ledger`, or (b) after `Event::Ledger`
+    /// before the companion protected note / `user_message`) duplicates a journal entry or omits the
+    /// companion record.
+    fn reconcile_operator_op(&mut self, seq: Seq, jn_before: Option<u64>, op: LedgerOp) -> R<Option<LedgerState>> {
+        let Some(journal) = self.deps.shared.journal.as_ref() else {
+            return Ok(None);
+        };
+        if let Ok(entries) = journal.read() {
+            let found = entries.iter().enumerate().find(|(_, e)| {
+                e.from_user
+                    && e.session == self.deps.shared.session
+                    && e.op == op
+                    && match jn_before {
+                        Some(jn) => e.n > jn,
+                        None => !self.has_ledger_event_before(seq, e.n),
+                    }
+            });
+            if let Some((idx, entry)) = found {
+                let entry_n = entry.n;
+                if !self.has_ledger_event_from(seq, entry_n) {
+                    let summary = LedgerState::summarize(&op);
+                    self.append(Author::User, Event::Ledger { n: entry_n, summary })?;
+                }
+                let folded = LedgerState::fold(entries.get(..=idx).unwrap_or_default());
+                return Ok(Some(folded));
+            }
+        }
+        self.operator_op(op)
+    }
+
+    async fn recover_taking(
+        &mut self,
+        file: &Path,
+        seq: Seq,
+        jn_before: Option<u64>,
+        kept: KeptInput,
+    ) -> R<Arrival> {
+        let mut out = Arrival::default();
+        let rid = kept.request_id().map(str::to_string);
+        match kept {
+            KeptInput::Constraint { text } => {
+                if !text.trim().is_empty() {
+                    let state =
+                        self.reconcile_operator_op(seq, jn_before, LedgerOp::ConstraintAdd { text: text.clone() })?;
+                    let id = state.and_then(|s| s.constraints.last().map(|c| c.id.clone()));
+                    let note_text = texts::constraint(id.as_deref(), &text);
+                    if !self.has_user_note_from(seq, NoteKind::Constraint, &note_text) {
+                        self.note(Author::User, NoteKind::Constraint, note_text)?;
+                    }
+                }
+            }
+            KeptInput::Approval { text, scope } => {
+                if !text.trim().is_empty() {
+                    let state = self.reconcile_operator_op(
+                        seq,
+                        jn_before,
+                        LedgerOp::ApprovalGrant { text: text.clone(), scope: scope.clone() },
+                    )?;
+                    let id = state.and_then(|s| s.approvals.last().map(|a| a.id.clone()));
+                    let note_text = texts::approval(id.as_deref(), &text, &scope);
+                    if !self.has_user_note_from(seq, NoteKind::Approval, &note_text) {
+                        self.note(Author::User, NoteKind::Approval, note_text)?;
+                    }
+                }
+            }
+            KeptInput::Withdraw { id, reason } => {
+                let op = LedgerOp::ConstraintRetire { id: id.clone(), reason: reason.clone() };
+                if self.reconcile_operator_op(seq, jn_before, op)?.is_some() {
+                    let note_text = texts::constraint_withdrawn(&id, &reason);
+                    if !self.has_user_note_from(seq, NoteKind::Constraint, &note_text) {
+                        self.note(Author::User, NoteKind::Constraint, note_text)?;
+                    }
+                }
+            }
+            KeptInput::Scope { hosts, note } => {
+                if !hosts.is_empty() {
+                    let op = LedgerOp::ScopeGrant { hosts: hosts.clone(), note: note.clone() };
+                    self.reconcile_operator_op(seq, jn_before, op)?;
+                    let note_text = texts::scope_granted(&hosts, note.as_deref());
+                    if !self.has_user_note_from(seq, NoteKind::Approval, &note_text) {
+                        self.note(Author::User, NoteKind::Approval, note_text)?;
+                    }
+                }
+            }
+            KeptInput::ScopeRevoke { hosts, note, connections_cut } => {
+                if !hosts.is_empty() {
+                    let note_text = texts::scope_revoked(&hosts, note.as_deref(), connections_cut);
+                    if !self.has_user_note_from(seq, NoteKind::Approval, &note_text) {
+                        self.note(Author::User, NoteKind::Approval, note_text)?;
+                    }
+                }
+            }
+            KeptInput::Release { reason } => {
+                if !reason.trim().is_empty() {
+                    let op = LedgerOp::OperatorRelease { reason: reason.clone() };
+                    self.reconcile_operator_op(seq, jn_before, op)?;
+                    let note_text = texts::released(&reason);
+                    if !self.has_user_note_from(seq, NoteKind::Approval, &note_text) {
+                        self.note(Author::User, NoteKind::Approval, note_text)?;
+                    }
+                }
+            }
+            KeptInput::ImmediateUser { text, images, .. } => {
+                let msg_logged = self.records.iter().any(|r| {
+                    r.seq >= seq
+                        && r.author == Author::User
+                        && matches!(&r.event, Event::UserMessage { text: t, .. } if t == &text)
+                });
+                if !msg_logged {
+                    self.append(Author::User, Event::UserMessage { text: text.clone(), images })?;
+                }
+                if let Some(journal) = self.deps.shared.journal.as_ref() {
+                    if let Ok(entries) = journal.read() {
+                        let goal_entry = entries.iter().find(|e| {
+                            e.from_user
+                                && e.session == self.deps.shared.session
+                                && matches!(&e.op, LedgerOp::GoalSet { text: g } if g == &text)
+                                && match jn_before {
+                                    Some(jn) => e.n > jn,
+                                    None => !self.has_ledger_event_before(seq, e.n),
+                                }
+                        });
+                        if let Some(entry) = goal_entry {
+                            if !self.has_ledger_event_from(seq, entry.n) {
+                                let summary = LedgerState::summarize(&entry.op);
+                                self.append(Author::User, Event::Ledger { n: entry.n, summary })?;
+                            }
+                        } else if LedgerState::fold(&entries).goal.is_none() {
+                            self.record_goal(&text)?;
+                        }
+                    }
+                }
+                if !self.records.iter().any(|r| r.seq > seq && matches!(r.event, Event::TurnStart { .. })) {
+                    out.trigger = Some(Trigger::User);
+                    out.user = true;
+                }
+            }
+            KeptInput::Answer { item_id, answer, .. } => {
+                if let Some(item) = self.inbox_item_for_taking(&item_id, seq) {
+                    let resolved_logged = self.records.iter().any(|r| {
+                        r.seq >= seq
+                            && r.author == Author::User
+                            && matches!(&r.event, Event::InboxResolved { item_id: id, .. } if id == &item_id)
+                    });
+                    if !resolved_logged {
+                        self.append(
+                            Author::User,
+                            Event::InboxResolved { item_id: item_id.clone(), answer: answer.clone() },
+                        )?;
+                        self.publish();
+                    }
+                    let dismissed = answer.trim().is_empty() && !item.blocking;
+                    let asked = matches!(item.kind, InboxKind::Question | InboxKind::Blocker);
+                    if let (Some(reference), true, true) =
+                        (&item.reference, asked, self.deps.shared.journal.is_some())
+                    {
+                        let ans = if dismissed { texts::DISMISSED_ANSWER.to_string() } else { answer.clone() };
+                        let op = LedgerOp::QuestionAnswer { id: reference.clone(), answer: ans };
+                        let _ = self.reconcile_operator_op(seq, jn_before, op)?;
+                    }
+                    if dismissed {
+                        if asked {
+                            let d_text = texts::question_dismissed(&item.text);
+                            let d_logged = self.records.iter().any(|r| {
+                                r.seq >= seq
+                                    && matches!(&r.event, Event::HarnessNote { note: NoteKind::Arrival, text } if text == &d_text)
+                            });
+                            if !d_logged {
+                                self.note(Author::Harness, NoteKind::Arrival, d_text)?;
+                            }
+                        }
+                    } else {
+                        let msg_text = texts::inbox_answer(&item.text, &answer);
+                        let msg_logged = self.records.iter().any(|r| {
+                            r.seq >= seq
+                                && r.author == Author::User
+                                && matches!(&r.event, Event::UserMessage { text: t, .. } if t == &msg_text)
+                        });
+                        if !msg_logged {
+                            self.append(Author::User, Event::UserMessage { text: msg_text, images: vec![] })?;
+                        }
+                        if !self.records.iter().any(|r| r.seq > seq && matches!(r.event, Event::TurnStart { .. })) {
+                            out.trigger = Some(Trigger::InboxAnswer);
+                            out.user = true;
+                        }
+                    }
+                }
+            }
+            KeptInput::User { .. } => {}
+        }
+        if let Some(ref rid) = rid {
+            record_settled_request_id(&self.deps.paths, &self.deps.shared.session, rid);
+        }
+        let _guard = queue_lock();
+        if let Err(e) = std::fs::remove_file(file) {
+            tracing::warn!(session = %self.deps.shared.session, "queued input {} not deleted: {e}", file.display());
+        }
+        Ok(out)
     }
 
     /// Record an input that is not a command. Whether it starts a turn is the caller's business. An
     /// input kept on disk is recorded as the input it holds, unless its file is gone (it was taken
-    /// already, e.g. when the session started). Its file is first renamed to name the seq where its
-    /// records start ([`taking_path`]), and deleted once it is recorded, so that a harness that stops
-    /// in between records it once: see [`Session::kept_inputs`].
+    /// already, e.g. when the session started). Its file is first renamed to name the seq (and journal
+    /// head) where its records start ([`taking_path_with_journal`]), and deleted once it is recorded,
+    /// so that a harness that stops in between records it once: see [`Session::recover_kept_inputs`].
     async fn arrival(&mut self, input: Input) -> R<Arrival> {
         let Input::Queued { file, input } = input else { return self.record_input(input).await };
-        let marker = taking_path(&file, self.log.next_seq());
-        let held = match std::fs::rename(&file, &marker) {
-            Ok(()) => marker,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Arrival::default()),
-            Err(e) => {
-                tracing::warn!(session = %self.deps.shared.session, "queued input {} not marked: {e}", file.display());
-                file
-            }
+        let jn = self.journal_head_n();
+        let seq = self.log.next_seq();
+        let (held, rid) = {
+            let _guard = queue_lock();
+            let rid = std::fs::read(&file)
+                .ok()
+                .and_then(|b| serde_json::from_slice::<KeptInput>(&b).ok())
+                .and_then(|k| k.request_id().map(str::to_string));
+            let marker = taking_path_with_journal(&file, seq, jn);
+            let held = match std::fs::rename(&file, &marker) {
+                Ok(()) => marker,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Arrival::default()),
+                Err(e) => {
+                    tracing::warn!(session = %self.deps.shared.session, "queued input {} not marked: {e}", file.display());
+                    file
+                }
+            };
+            (held, rid)
         };
+        #[cfg(test)]
+        self.check_crash_cut(CrashCut::TakingRename)?;
+        #[cfg(not(test))]
+        self.check_crash_cut_noop()?;
         let out = self.record_input(*input).await?;
+        if let Some(ref rid) = rid {
+            record_settled_request_id(&self.deps.paths, &self.deps.shared.session, rid);
+        }
+        let _guard = queue_lock();
         if let Err(e) = std::fs::remove_file(&held) {
             tracing::warn!(session = %self.deps.shared.session, "queued input {} not deleted: {e}", held.display());
         }
@@ -2758,13 +3454,21 @@ Name them when you start a new mission instead."
         match input {
             Input::User(text) => {
                 self.append(Author::User, Event::UserMessage { text: text.clone(), images: vec![] })?;
+                #[cfg(test)]
+                self.check_crash_cut(CrashCut::LedgerEvent)?;
                 self.record_goal(&text)?;
+                #[cfg(test)]
+                self.check_crash_cut(CrashCut::CompanionRecord)?;
                 out.trigger = Some(Trigger::User);
                 out.user = true;
             }
             Input::UserImages { text, images } => {
                 self.append(Author::User, Event::UserMessage { text: text.clone(), images })?;
+                #[cfg(test)]
+                self.check_crash_cut(CrashCut::LedgerEvent)?;
                 self.record_goal(&text)?;
+                #[cfg(test)]
+                self.check_crash_cut(CrashCut::CompanionRecord)?;
                 out.trigger = Some(Trigger::User);
                 out.user = true;
             }
@@ -2782,18 +3486,26 @@ Name them when you start a new mission instead."
                     if let Err(e) = self.deps.shared.ledger_append(true, op) {
                         tracing::warn!(session = %self.deps.shared.session, "answer not recorded in the ledger: {e}");
                     }
+                    #[cfg(test)]
+                    self.check_crash_cut(CrashCut::JournalAppend)?;
                     self.flush_emitted()?;
                 }
+                #[cfg(test)]
+                self.check_crash_cut(CrashCut::LedgerEvent)?;
                 if dismissed {
                     if asked {
                         self.note(Author::Harness, NoteKind::Arrival, texts::question_dismissed(&item.text))?;
                     }
+                    #[cfg(test)]
+                    self.check_crash_cut(CrashCut::CompanionRecord)?;
                     return Ok(out);
                 }
                 self.append(
                     Author::User,
                     Event::UserMessage { text: texts::inbox_answer(&item.text, &answer), images: vec![] },
                 )?;
+                #[cfg(test)]
+                self.check_crash_cut(CrashCut::CompanionRecord)?;
                 out.trigger = Some(Trigger::InboxAnswer);
                 out.user = true;
             }
@@ -2804,6 +3516,8 @@ Name them when you start a new mission instead."
                 let state = self.operator_op(LedgerOp::ConstraintAdd { text: text.clone() })?;
                 let id = state.and_then(|s| s.constraints.last().map(|c| c.id.clone()));
                 self.note(Author::User, NoteKind::Constraint, texts::constraint(id.as_deref(), &text))?;
+                #[cfg(test)]
+                self.check_crash_cut(CrashCut::CompanionRecord)?;
             }
             Input::Approval { text, scope } => {
                 if text.trim().is_empty() {
@@ -2812,11 +3526,15 @@ Name them when you start a new mission instead."
                 let state = self.operator_op(LedgerOp::ApprovalGrant { text: text.clone(), scope: scope.clone() })?;
                 let id = state.and_then(|s| s.approvals.last().map(|a| a.id.clone()));
                 self.note(Author::User, NoteKind::Approval, texts::approval(id.as_deref(), &text, &scope))?;
+                #[cfg(test)]
+                self.check_crash_cut(CrashCut::CompanionRecord)?;
             }
             Input::Withdraw { id, reason } => {
                 let op = LedgerOp::ConstraintRetire { id: id.clone(), reason: reason.clone() };
                 if self.operator_op(op)?.is_some() {
                     self.note(Author::User, NoteKind::Constraint, texts::constraint_withdrawn(&id, &reason))?;
+                    #[cfg(test)]
+                    self.check_crash_cut(CrashCut::CompanionRecord)?;
                 }
             }
             Input::Scope { hosts, note } => {
@@ -2825,6 +3543,8 @@ Name them when you start a new mission instead."
                 }
                 self.operator_op(LedgerOp::ScopeGrant { hosts: hosts.clone(), note: note.clone() })?;
                 self.note(Author::User, NoteKind::Approval, texts::scope_granted(&hosts, note.as_deref()))?;
+                #[cfg(test)]
+                self.check_crash_cut(CrashCut::CompanionRecord)?;
             }
             Input::ScopeRevoke { hosts, note, connections_cut } => {
                 if hosts.is_empty() {
@@ -2835,6 +3555,8 @@ Name them when you start a new mission instead."
                     NoteKind::Approval,
                     texts::scope_revoked(&hosts, note.as_deref(), connections_cut),
                 )?;
+                #[cfg(test)]
+                self.check_crash_cut(CrashCut::CompanionRecord)?;
             }
             Input::PanicStop { reason } => {
                 self.note(Author::User, NoteKind::Approval, texts::panic_stopped(reason.as_deref()))?;
@@ -2847,6 +3569,8 @@ Name them when you start a new mission instead."
                 // reads the ledger release); no turn is started, and the session is not forced to stop.
                 self.operator_op(LedgerOp::OperatorRelease { reason: reason.clone() })?;
                 self.note(Author::User, NoteKind::Approval, texts::released(&reason))?;
+                #[cfg(test)]
+                self.check_crash_cut(CrashCut::CompanionRecord)?;
             }
             Input::ChildSettled(s) => {
                 let child = s.child.clone();
@@ -2891,7 +3615,11 @@ Name them when you start a new mission instead."
         }
         match self.deps.shared.ledger_append(true, op) {
             Ok((_, state)) => {
+                #[cfg(test)]
+                self.check_crash_cut(CrashCut::JournalAppend)?;
                 self.flush_emitted()?;
+                #[cfg(test)]
+                self.check_crash_cut(CrashCut::LedgerEvent)?;
                 Ok(Some(state))
             }
             Err(e) => {
@@ -2911,6 +3639,8 @@ Name them when you start a new mission instead."
                 if let Err(e) = self.deps.shared.ledger_append(true, LedgerOp::GoalSet { text: text.to_string() }) {
                     tracing::warn!(session = %self.deps.shared.session, "goal not recorded in the ledger: {e}");
                 }
+                #[cfg(test)]
+                self.check_crash_cut(CrashCut::JournalAppend)?;
                 self.flush_emitted()?;
             }
             Ok(_) => {}
@@ -7697,8 +8427,14 @@ mod tests {
         let lost = queue_input(&fx.paths, &id, Input::Constraint("never push to main".into())).unwrap();
         let Input::Queued { file, .. } = &lost else { panic!("a rule is kept on disk") };
         assert!(file.exists());
-        // Other inputs are not kept.
-        assert!(matches!(queue_input(&fx.paths, &id, user("hi")).unwrap(), Input::User(_)));
+        // Control inputs are not kept on disk; immediate user steering IS kept.
+        assert!(matches!(queue_input(&fx.paths, &id, Input::Resume).unwrap(), Input::Resume));
+        if let Input::Queued { file: user_file, .. } = queue_input(&fx.paths, &id, user("hi")).unwrap() {
+            assert!(user_file.exists());
+            std::fs::remove_file(user_file).unwrap();
+        } else {
+            panic!("immediate user message must be fenced in queued/");
+        }
         // The session started from its log records it before anything else, and deletes the file.
         let (tx, task) = spawn_run(Session::open(fx.deps()).unwrap());
         wait_until(&fx.sink, "the rule", |rs| notes(rs, NoteKind::Constraint).len() == 1).await;
@@ -9547,5 +10283,234 @@ mod tests {
         assert!(s.report.contains("Recent Exec/Read outputs (2):"), "{}", s.report);
         assert!(s.report.contains("(bash, exit 0, 1 line): `echo salvaged_run_line`"), "{}", s.report);
         assert!(s.report.contains("(bash, exit 0, 1 line): `echo second_observation`"), "{}", s.report);
+    }
+
+    #[tokio::test]
+    async fn taking_crash_cut_matrix_settles_two_store_operator_ops_and_steering_exactly_once() {
+        // Matrix over all 4 mid-flight `.taking` cut points:
+        //   1. AfterTakingRename   (renamed to .taking, before journal.jsonl write)
+        //   2. AfterJournalAppend  (Window a: journal.jsonl fsynced, before Event::Ledger in log.jsonl)
+        //   3. AfterLedgerEvent    (Window b: Event::Ledger at seq in log.jsonl, before companion note / message)
+        //   4. AfterCompanionRecord (both stores written, before .taking unlink)
+        for cut in [
+            CrashCut::TakingRename,
+            CrashCut::JournalAppend,
+            CrashCut::LedgerEvent,
+            CrashCut::CompanionRecord,
+        ] {
+            // --- Request kind 1 & 2: Constraint + Approval two-store reconciliation ---
+            let mut fx = Fx::new("lead", false, true, seq(vec![])).await;
+            let mut session = fx.create();
+            let id = SessionId::from("s-test");
+            let queue = queue_dir(&fx.paths, &id);
+
+            let q_rule = queue_input(&fx.paths, &id, Input::Constraint("never push to main".into())).unwrap();
+            let q_approval = queue_input(
+                &fx.paths,
+                &id,
+                Input::Approval { text: "restart staging".into(), scope: "staging".into() },
+            )
+            .unwrap();
+
+            session.crash_cut = Some(cut);
+            let err = session.arrival(q_rule).await.expect_err("crash cut must interrupt arrival");
+            assert!(err.0.contains("simulated crash cut"), "{cut:?}: {}", err.0);
+            drop(session);
+
+            // Second request (`q_approval`) is still waiting as `.json` behind the `.taking` file of `q_rule`.
+            let reopened = Session::open(fx.deps()).unwrap();
+            let (tx, task) = spawn_run(reopened);
+            wait_until(&fx.sink, "both rule and approval settled", |rs| {
+                notes(rs, NoteKind::Constraint).len() == 1 && notes(rs, NoteKind::Approval).len() == 1
+            })
+            .await;
+            let _ = tx.send(q_approval); // late duplicate channel copy must be a no-op
+            tokio::time::sleep(Duration::from_millis(80)).await;
+            finish_task(tx, task).await;
+
+            let entries = fx.shared.journal.as_ref().unwrap().read().unwrap();
+            assert_eq!(entries.len(), 2, "{cut:?}: journal must have exactly 2 entries (no duplicate): {entries:?}");
+            let ledger = fx.shared.ledger().unwrap();
+            assert_eq!(ledger.constraints.len(), 1, "{cut:?}");
+            assert_eq!(ledger.approvals.len(), 1, "{cut:?}");
+
+            let log_records = ferret_core::log::read_records(&fx.paths.session_log(&id)).unwrap().records;
+            let ledger_events = log_records.iter().filter(|r| matches!(r.event, Event::Ledger { .. })).count();
+            assert_eq!(ledger_events, 2, "{cut:?}: expected 2 Event::Ledger records in log.jsonl");
+            assert_eq!(notes(&log_records, NoteKind::Constraint).len(), 1, "{cut:?}: missing or duplicate Constraint note");
+            assert!(
+                notes(&log_records, NoteKind::Constraint)[0].contains("k1"),
+                "{cut:?}: Constraint note must carry journal id k1: {:?}",
+                notes(&log_records, NoteKind::Constraint)
+            );
+            assert_eq!(notes(&log_records, NoteKind::Approval).len(), 1, "{cut:?}: missing or duplicate Approval note");
+            assert_eq!(std::fs::read_dir(&queue).unwrap().count(), 0, "{cut:?}: queued/ must be empty after recovery");
+
+            // --- Request kind 3: ImmediateUser + first-message GoalSet across cuts ---
+            let mut fx_u = Fx::new("lead", false, true, seq(vec![Reply::text("ack").into()])).await;
+            let mut s_u = fx_u.create();
+            let q_user = match queue_input_with_id(&fx_u.paths, &id, user("audit api"), Some("req-u1")).unwrap() {
+                QueuedSteering::Enqueued(q) => q,
+                QueuedSteering::Duplicate(_) => panic!("expected fresh enqueue"),
+            };
+            s_u.crash_cut = Some(cut);
+            let _ = s_u.arrival(q_user).await.expect_err("crash cut must interrupt user arrival");
+            drop(s_u);
+
+            // Duplicate retry with the same `request_id` while `.taking` is on disk must deduplicate!
+            assert!(matches!(
+                queue_input_with_id(&fx_u.paths, &id, user("audit api"), Some("req-u1")).unwrap(),
+                QueuedSteering::Duplicate(_)
+            ));
+
+            let reopened_u = Session::open(fx_u.deps()).unwrap();
+            assert!(reopened_u.has_recovered_turn(), "{cut:?}: unstarted immediate user message must flag recovered turn");
+            let (tx_u, task_u) = spawn_run(reopened_u);
+            wait_until(&fx_u.sink, "recovered user turn completes", |rs| count(rs, "turn_end") >= 1).await;
+            finish_task(tx_u, task_u).await;
+
+            // Duplicate retry AFTER settlement must STILL deduplicate via `steering.ids`!
+            assert!(matches!(
+                queue_input_with_id(&fx_u.paths, &id, user("audit api"), Some("req-u1")).unwrap(),
+                QueuedSteering::Duplicate(_)
+            ));
+
+            let u_entries = fx_u.shared.journal.as_ref().unwrap().read().unwrap();
+            assert_eq!(u_entries.len(), 1, "{cut:?}: GoalSet must be recorded once in journal: {u_entries:?}");
+            let u_log = ferret_core::log::read_records(&fx_u.paths.session_log(&id)).unwrap().records;
+            assert_eq!(user_texts(&u_log), vec!["audit api"], "{cut:?}");
+            assert_eq!(
+                u_log.iter().filter(|r| matches!(r.event, Event::Ledger { .. })).count(),
+                1,
+                "{cut:?}: GoalSet Event::Ledger must be recorded once"
+            );
+            assert_eq!(
+                std::fs::read_dir(queue_dir(&fx_u.paths, &id)).unwrap().count(),
+                0,
+                "{cut:?}: queued/ must remain empty even when steering.ids is used"
+            );
+
+            // --- Request kind 4: Inbox Answer (`QuestionAnswer` + `UserMessage`) across cuts ---
+            let mut fx_a = Fx::new("lead", false, true, seq(vec![Reply::text("got answer").into()])).await;
+            let mut s_a = fx_a.create();
+            let (_, q_state) = fx_a
+                .shared
+                .ledger_append(false, LedgerOp::QuestionAsk { text: "Which environment?".into(), blocking: true })
+                .unwrap();
+            let qid = q_state.questions.last().unwrap().id.clone();
+            s_a.flush_emitted().unwrap();
+            let item = InboxItem {
+                item_id: "i-cut-1".into(),
+                kind: InboxKind::Question,
+                blocking: true,
+                text: "Which environment?".into(),
+                options: vec![],
+                reference: Some(qid),
+                call_id: None,
+            };
+            s_a.append(Author::Harness, Event::InboxOpened(item)).unwrap();
+            let q_ans = match queue_input_with_id(
+                &fx_a.paths,
+                &id,
+                Input::Answer { item_id: "i-cut-1".into(), answer: "staging".into() },
+                Some("ans-1"),
+            )
+            .unwrap()
+            {
+                QueuedSteering::Enqueued(q) => q,
+                QueuedSteering::Duplicate(_) => panic!("expected fresh answer enqueue"),
+            };
+            s_a.crash_cut = Some(cut);
+            let _ = s_a.arrival(q_ans).await.expect_err("crash cut must interrupt answer arrival");
+            drop(s_a);
+
+            let reopened_a = Session::open(fx_a.deps()).unwrap();
+            assert!(reopened_a.has_recovered_turn(), "{cut:?}: recovered answer must flag recovered turn");
+            let (tx_a, task_a) = spawn_run(reopened_a);
+            wait_until(&fx_a.sink, "recovered answer turn completes", |rs| count(rs, "turn_end") >= 1).await;
+            finish_task(tx_a, task_a).await;
+
+            assert!(has_settled_answer_request_id(&fx_a.paths, "i-cut-1", Some("ans-1")));
+            let a_state = fx_a.shared.ledger().unwrap();
+            assert_eq!(a_state.questions[0].answer.as_deref(), Some("staging"), "{cut:?}");
+            let a_log = ferret_core::log::read_records(&fx_a.paths.session_log(&id)).unwrap().records;
+            assert_eq!(
+                a_log.iter().filter(|r| matches!(r.event, Event::InboxResolved { .. })).count(),
+                1,
+                "{cut:?}"
+            );
+            assert_eq!(user_texts(&a_log).len(), 1, "{cut:?}: answer UserMessage must be logged once");
+        }
+    }
+
+    #[tokio::test]
+    async fn unfenced_steering_negative_control_loses_message_on_cut_while_fenced_path_recovers() {
+        // Negative-control self-test (analogous to AcceptedSteering.tla `--self-test` mutating
+        // `FenceBeforeSend = FALSE`): verifies our test harness genuinely catches silent loss when an
+        // in-memory `Input::User` is pushed during a running turn and the session shuts down before
+        // `drain_arrivals()`, whereas the fenced `queue_input` + `promote_queued_message` paths recover!
+        let stall_script = || {
+            Script::new(|body, _| {
+                let raw = body.to_string();
+                if raw.contains("RECOVERED_MSG") || raw.contains("PROMOTED_MSG") {
+                    ferret_model::mock::Action::Reply(Reply::text("recovered turn ok"))
+                } else {
+                    ferret_model::mock::Action::Stall { ms: 60_000 }
+                }
+            })
+        };
+
+        // 1. Negative control (unfenced raw `Input::User` in channel during streaming/stalled turn):
+        let mut neg = Fx::new("chat", false, false, stall_script()).await;
+        let s_neg = neg.create();
+        let id = SessionId::from("s-test");
+        let (tx_neg, task_neg) = spawn_run(s_neg);
+        tx_neg.send(user("start")).unwrap();
+        wait_until(&neg.sink, "turn started", |rs| count(rs, "model_request") == 1).await;
+        // Bypass `queue_input` fence (modeling old unfenced `send_input(Input::User)`), then abort
+        // the task to simulate an abrupt daemon crash / shutdown timeout during streaming:
+        tx_neg.send(user("RECOVERED_MSG")).unwrap();
+        task_neg.abort();
+        let _ = task_neg.await;
+        neg.control = Arc::new(Control::new());
+
+        let reopened_neg = Session::open(neg.deps()).unwrap();
+        assert!(!reopened_neg.has_recovered_turn(), "negative control must have nothing fenced on disk");
+        let neg_log = ferret_core::log::read_records(&neg.paths.session_log(&id)).unwrap().records;
+        assert_eq!(
+            user_texts(&neg_log),
+            vec!["start"],
+            "negative control confirms unfenced steering is lost when turn crashes before drain_arrivals"
+        );
+
+        // 2. Positive fenced path (`queue_input` + `promote_queued_message` during stalled turn):
+        let mut pos = Fx::new("chat", false, false, stall_script()).await;
+        let s_pos = pos.create();
+        let (tx_pos, task_pos) = spawn_run(s_pos);
+        tx_pos.send(queue_input(&pos.paths, &id, user("start")).unwrap()).unwrap();
+        wait_until(&pos.sink, "turn started", |rs| count(rs, "model_request") == 1).await;
+
+        let fenced_now = queue_input(&pos.paths, &id, user("RECOVERED_MSG")).unwrap();
+        tx_pos.send(fenced_now).unwrap();
+        let qm = queue_msg(&pos.paths, &id, "PROMOTED_MSG");
+        let promoted = promote_queued_message(&pos.paths, &id, &qm.id).unwrap();
+        assert!(queued_messages(&pos.paths, &id).is_empty(), "promoted message leaves after_turn list immediately");
+        tx_pos.send(promoted.input).unwrap();
+
+        task_pos.abort();
+        let _ = task_pos.await;
+        pos.control = Arc::new(Control::new());
+
+        let reopened_pos = Session::open(pos.deps()).unwrap();
+        assert!(reopened_pos.has_recovered_turn(), "fenced messages must survive shutdown");
+        let (tx_r, task_r) = spawn_run(reopened_pos);
+        wait_until(&pos.sink, "recovered turn runs", |rs| {
+            rs.iter().any(|r| matches!(&r.event, Event::ModelResponse(m) if m.text.contains("recovered turn ok")))
+        })
+        .await;
+        finish_task(tx_r, task_r).await;
+
+        let pos_log = ferret_core::log::read_records(&pos.paths.session_log(&id)).unwrap().records;
+        assert_eq!(user_texts(&pos_log), vec!["start", "RECOVERED_MSG", "PROMOTED_MSG"]);
     }
 }

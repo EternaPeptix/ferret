@@ -62,8 +62,9 @@ pub struct Traffic {
     note_due: AtomicBool,
     pending: Mutex<Vec<Exchange>>,
     windows: Mutex<VecDeque<Window>>,
-    /// The session secret set (CONTRACTS-TRAFFIC-TARGETS S5): `ingest` stores the request and response of a
-    /// captured exchange with these values replaced. Set by the runtime with the grant; unset = none.
+    /// The session secret set (CONTRACTS-TRAFFIC-TARGETS S5): `ingest` stores the request, response, target,
+    /// error and passive signals of a captured exchange with these values replaced. Set by the runtime with
+    /// the grant; unset = none.
     pub secrets: std::sync::OnceLock<Arc<ferret_core::creds::Secrets>>,
     /// The mission target's parsed scope (CONTRACTS-TRAFFIC-TARGETS T2/F1), set by the runtime when
     /// the mission has a target. Used by [`check_traffic`] to extract bare in-scope hostnames.
@@ -160,6 +161,12 @@ impl Traffic {
             Transport::Intercepted => ("https", "intercepted"),
         };
         let call_id = self.attribute(cap.ts_ms);
+        let clean_str = |s: String| -> String {
+            match secrets {
+                Some(sec) => sec.redact(&s).into_owned(),
+                None => s,
+            }
+        };
         let passive_signals = cap
             .passive_signals
             .into_iter()
@@ -181,9 +188,9 @@ impl Traffic {
             method: cap.method,
             host: cap.host,
             port: cap.port,
-            target: cap.target,
+            target: clean_str(cap.target),
             status: cap.status,
-            error: cap.error,
+            error: cap.error.map(&clean_str),
             request,
             response,
             request_bytes: cap.request_bytes,
@@ -777,6 +784,37 @@ mod tests {
         assert_eq!(sig.severity, "high");
         assert!(!sig.summary.contains(secret) && sig.summary.contains("[redacted]"), "{}", sig.summary);
         assert!(!sig.detail.contains(secret) && sig.detail.contains("[redacted]"), "{}", sig.detail);
+    }
+
+    #[test]
+    fn ingest_redacts_secrets_in_target_and_error_before_storing_and_indexing() {
+        let dir = tempfile::tempdir().unwrap();
+        let blobs = BlobStore::open(dir.path()).unwrap();
+        let mission = Arc::new(MissionTraffic::default());
+        let t = Traffic::new(mission.clone(), false, 16);
+        let secret = "s3cr3t-query-token-7742";
+        let item = ferret_core::creds::Item {
+            kind: ferret_core::creds::ItemKind::Header,
+            name: "Authorization".into(),
+            value: format!("Bearer {secret}"),
+            host: "t.test".into(),
+        };
+        let _ = t.secrets.set(Arc::new(ferret_core::creds::Secrets::for_items(&[item])));
+        let mut c = cap(1);
+        c.target = format!("/v1/callback?access_token={secret}&ok=1");
+        c.status = None;
+        c.response = None;
+        c.error = Some(format!("upstream TLS rejected query /v1/callback?access_token={secret}"));
+        assert!(t.ingest(&blobs, c));
+        let (xs, _) = t.take_pending();
+        assert_eq!(xs.len(), 1);
+        assert!(!xs[0].target.contains(secret) && xs[0].target.contains("[redacted]"), "{}", xs[0].target);
+        let err_text = xs[0].error.as_deref().unwrap_or_default();
+        assert!(!err_text.contains(secret) && err_text.contains("[redacted]"), "{err_text}");
+        mission.add(&xs[0]);
+        let indexed = mission.find(&xs[0].id).unwrap();
+        assert!(!indexed.target.contains(secret) && indexed.target.contains("[redacted]"));
+        assert!(!indexed.error.as_deref().unwrap_or_default().contains(secret));
     }
 
     fn make_role(require_traffic: bool) -> crate::pack::RoleDef {

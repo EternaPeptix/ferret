@@ -5401,3 +5401,140 @@ test("app.js enforces inert prose links, #code=<hex>&next=/... replaceState, ful
   assert.match(appSrc, /if \(!EMBEDDED_DESK\) toast\("Downloaded SARIF report\."\)/, "Export SARIF suppresses premature toast under EMBEDDED_DESK");
   assert.match(appSrc, /if \(!EMBEDDED_DESK\) toast\("Downloaded Markdown advisory\."\)/, "Export Markdown suppresses premature toast under EMBEDDED_DESK");
 });
+
+test("filterExchanges and exchangeFilterOptions support method, principal, passive signals, and substring path filters", () => {
+  const getAnon = C.exchangeOf(exRec("ex-1", {
+    method: "get",
+    host: "api.acme.test",
+    target: "/v1/users/profile?expand=roles",
+    status: 200,
+    principal: "anon",
+    passive_signals: [],
+  }));
+  const postUserB = C.exchangeOf(exRec("ex-2", {
+    method: "POST",
+    host: "api.acme.test",
+    target: "/v1/invoices/export",
+    status: 403,
+    principal: "user_b",
+    passive_signals: [{ kind: "cors_misconfig", severity: "high", summary: "ACAO wildcard", detail: "Access-Control-Allow-Origin: *" }],
+  }));
+  const deleteAdhoc = C.exchangeOf(exRec("ex-3", {
+    method: "DELETE",
+    host: "admin.acme.test",
+    target: "internal/sessions/99",
+    status: 204,
+    principal: "auth:ab12cd34",
+    passive_signals: [{ kind: "missing_hsts", severity: "low", summary: "no HSTS", detail: "" }],
+  }));
+  const list = [getAnon, postUserB, deleteAdhoc];
+
+  const opts = C.exchangeFilterOptions(list);
+  assert.deepEqual(opts.methods, ["DELETE", "GET", "POST"]);
+  assert.deepEqual(opts.principals, ["anon", "auth:ab12cd34", "profile:user_b"]);
+  assert.equal(opts.hasSignals, true);
+
+  // Method filter (case-insensitive)
+  assert.deepEqual(C.filterExchanges(list, { method: "post" }).map((x) => x.id), ["ex-2"]);
+  assert.deepEqual(C.filterExchanges(list, { method: "DELETE" }).map((x) => x.id), ["ex-3"]);
+
+  // Principal filter (matches formatted label, raw profile name, and anon)
+  assert.deepEqual(C.filterExchanges(list, { principal: "profile:user_b" }).map((x) => x.id), ["ex-2"]);
+  assert.deepEqual(C.filterExchanges(list, { principal: "user_b" }).map((x) => x.id), ["ex-2"]);
+  assert.deepEqual(C.filterExchanges(list, { principal: "anon" }).map((x) => x.id), ["ex-1"]);
+  assert.deepEqual(C.filterExchanges(list, { principal: "auth:ab12cd34" }).map((x) => x.id), ["ex-3"]);
+
+  // Passive signals filter (`has_signal`: boolean or signal kind)
+  assert.deepEqual(C.filterExchanges(list, { has_signal: true }).map((x) => x.id), ["ex-2", "ex-3"]);
+  assert.deepEqual(C.filterExchanges(list, { has_signal: false }).map((x) => x.id), ["ex-1", "ex-2", "ex-3"]);
+  assert.deepEqual(C.filterExchanges(list, { has_signal: "cors_misconfig" }).map((x) => x.id), ["ex-2"]);
+  assert.deepEqual(C.filterExchanges(list, { has_signal: "none" }).map((x) => x.id), ["ex-1"]);
+
+  // Path substring filter (case-insensitive, leading slash normalized, never matches host alone)
+  assert.deepEqual(C.filterExchanges(list, { path: "INVOICES" }).map((x) => x.id), ["ex-2"]);
+  assert.deepEqual(C.filterExchanges(list, { path: "/internal/sessions" }).map((x) => x.id), ["ex-3"]);
+  assert.deepEqual(C.filterExchanges(list, { path: "expand=roles" }).map((x) => x.id), ["ex-1"]);
+  assert.deepEqual(C.filterExchanges(list, { path: "acme.test" }), []);
+
+  // Combined filters
+  assert.deepEqual(
+    C.filterExchanges(list, { host: "api.acme.test", method: "POST", principal: "profile:user_b", has_signal: true, path: "export" }).map((x) => x.id),
+    ["ex-2"],
+  );
+});
+
+test("workspaceGroups bounds older missions per workspace while pinning running, needs_you, and openId, and folds ended children", () => {
+  const now = 500_000;
+  const list = [];
+  for (let i = 1; i <= 14; i++) {
+    const id = `m-${String(i).padStart(2, "0")}`;
+    // m-14 is newest (created_ms 14000), m-01 is oldest (created_ms 1000)
+    const phase = i === 2 ? "running" : "idle";
+    list.push(infoOf(id, { workspace: "/w/proj", created_ms: i * 1000, status: { phase, step: i } }));
+  }
+  // m-03 has a blocking item -> moves to Needs you (always pinned)
+  // m-14 has 1 running child and 2 ended children
+  list.push(
+    infoOf("c-run", { workspace: "/w/proj", parent: "m-14", mission: "m-14", role: "worker", created_ms: 14100, status: { phase: "running", step: 2 } }),
+    infoOf("c-end-1", { workspace: "/w/proj", parent: "m-14", mission: "m-14", role: "recon", created_ms: 14200, status: { phase: "ended", outcome: "done", step: 4 } }),
+    infoOf("c-end-2", { workspace: "/w/proj", parent: "m-14", mission: "m-14", role: "fuzzer", created_ms: 14300, status: { phase: "ended", outcome: "failed", step: 3 } }),
+    // Older mission m-01 has a child c-old
+    infoOf("c-old", { workspace: "/w/proj", parent: "m-01", mission: "m-01", role: "worker", created_ms: 1100, status: { phase: "ended", outcome: "done", step: 1 } }),
+  );
+  const store = sessionStore(list);
+  const inbox = inboxWith([blockingItem("m-03", "approval", now - 5000)]);
+
+  // 13 missions remain in ws:/w/proj (m-03 is in needs_you). With missionCap = 5:
+  // Top 5 newest in ws:/w/proj are m-14, m-13, m-12, m-11, m-10; PLUS older running m-02 AND openId child c-old's mission m-01 are pinned!
+  const bounded = C.workspaceGroups(store, inbox, {}, now, {
+    missionCap: 5,
+    openId: "c-old",
+    expanded: new Set(["m-14"]),
+  });
+  assert.equal(bounded[0].key, "needs_you");
+  assert.deepEqual(bounded[0].rows.map((r) => r.info.id), ["m-03"]);
+
+  const ws = bounded[1];
+  assert.equal(ws.key, "ws:/w/proj");
+  assert.equal(ws.totalMissions, 13);
+  const visibleRoots = ws.rows.filter((r) => r.depth === 0).map((r) => r.info.id);
+  assert.deepEqual(visibleRoots, ["m-14", "m-13", "m-12", "m-11", "m-10", "m-02", "m-01"]);
+  assert.equal(ws.hiddenOlderCount, 6);
+  assert.equal(C.olderMissionsLabel(ws.hiddenOlderCount), "Show 6 older");
+
+  // Under expanded m-14, running child c-run is shown while ended children c-end-1, c-end-2 are folded by default.
+  const m14Row = ws.rows.find((r) => r.info.id === "m-14");
+  assert.equal(m14Row.agentCount, 3);
+  assert.equal(m14Row.endedAgentCount, 2);
+  assert.equal(m14Row.hiddenEndedCount, 2);
+  assert.equal(m14Row.endedExpanded, false);
+  const m14Children = ws.rows.filter((r) => r.mission === "m-14" && r.depth > 0).map((r) => r.info.id);
+  assert.deepEqual(m14Children, ["c-run"]);
+
+  // Opening an ended child (`openId: "c-end-1"`) pins that ended child while keeping the other ended child folded (`hiddenEndedCount: 1`).
+  const pinnedEnded = C.workspaceGroups(store, inbox, {}, now, {
+    missionCap: 5,
+    openId: "c-end-1",
+    expanded: new Set(["m-14"]),
+  })[1];
+  assert.deepEqual(
+    pinnedEnded.rows.filter((r) => r.mission === "m-14" && r.depth > 0).map((r) => r.info.id),
+    ["c-run", "c-end-1"],
+  );
+  assert.equal(pinnedEnded.rows.find((r) => r.info.id === "m-14").hiddenEndedCount, 1);
+
+  // Expanding workspace (`expandedWorkspaces`) and ended children (`expandedEnded`) reveals all rows cleanly.
+  const unfolded = C.workspaceGroups(store, inbox, {}, now, {
+    missionCap: 5,
+    expanded: new Set(["m-14"]),
+    expandedWorkspaces: new Set(["ws:/w/proj"]),
+    expandedEnded: new Set(["m-14"]),
+  })[1];
+  assert.equal(unfolded.hiddenOlderCount, 0);
+  assert.equal(unfolded.olderExpanded, true);
+  assert.equal(unfolded.rows.filter((r) => r.depth === 0).length, 13);
+  assert.deepEqual(
+    unfolded.rows.filter((r) => r.mission === "m-14" && r.depth > 0).map((r) => r.info.id),
+    ["c-run", "c-end-1", "c-end-2"],
+  );
+});

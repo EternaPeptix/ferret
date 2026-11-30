@@ -48,8 +48,11 @@ The sidebar lists root sessions grouped by workspace: the heading is the last co
 workspace path (the full path is its tooltip), groups are ordered by most recent activity, and roots
 inside a group likewise. A root's activity is the newest record of its whole mission. A **Needs you**
 group is pinned on top whenever a root has a blocking item (its own or a child's); those roots appear
-there instead of under their workspace. Agents are collapsed under the root by default; opening an
-agent expands its ancestors. Archived roots remain hidden until Show archived is enabled.
+there instead of under their workspace. Each workspace group shows at most the ten most recent missions by
+default (`WORKSPACE_MISSION_CAP`), always pinning any mission that is running, needs you, or holds the open
+session, with a **Show N older** disclosure for the rest. Agents are collapsed under the root by default, and
+within an expanded mission ended child sessions are folded behind **N ended** unless one is the open session;
+opening an agent expands its ancestors. Archived roots remain hidden until Show archived is enabled.
 
 Each row has one status mark, chosen by strict precedence: needs you, running, new since your last
 visit (records after the stored watermark; a session never visited is not marked new), ended
@@ -844,7 +847,7 @@ An `exchange` record is one captured request and its response. The record store 
 - A tool row with exchanges shows a `N requests` badge (`.req-count`) and lists them in its body, one `button.exrow` each: method, host and path, status, size, time, and marks for `intercepted`, `upstream not verified` and `cut`. A `bash` row has none by `call_id`, so it owns the proxy's own exchanges (no call, source `proxy`) recorded between its call and its result.
 - Opening an exchange shows `dialog#exview`: the request on one side and the response on the other, each fetched from its stored message. A call with no response says why (the error) instead of showing an empty side.
 - Headers named in C5 (`Authorization`, `Cookie`, `Set-Cookie`, `Proxy-Authorization`, `X-Api-Key`) show `•••••••• hidden`. The Reveal secrets button (`#exview-reveal`, `aria-pressed`) shows them for that viewer only; closing the dialog hides them again. Bodies over 64 KiB show their first part with a sentence saying so.
-- The inspector's Network tab lists the session's exchanges under the allow and refuse decisions, with a host filter and a status filter and a line saying how many of how many are shown.
+- The inspector's Network tab lists the session's exchanges under the allow and refuse decisions, with client-side host, HTTP method, status, principal, path substring and passive-signal filters and a line saying how many of how many are shown.
 - A claim in the Claims view lists the hosts it names (the same rule as `claim_hosts` in `crates/ferret-core/src/target.rs`, in `core.js` as `claimHosts`): `reached · ex-…` when attested supporting evidence cites a call (or quotes a stored message) that got a response from that host, the id being a link that opens the exchange; `not reached`, in amber, when none did.
 
 Fixture: `#/s/s-fl-web/chat` has one `http_send` with two exchanges (a redirect and its target), a `curl` the proxy captured over plain HTTP, one intercepted HTTPS `curl` (`tls: intercepted`), and one request whose upstream refused. Its mission's claims `c2` (reached) and `c3` (admin.acme.test not reached) are on the Evidence section.

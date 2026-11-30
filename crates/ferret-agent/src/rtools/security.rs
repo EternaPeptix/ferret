@@ -5,7 +5,10 @@
 //! read where unambiguous, each with a note; early role refusals; exact-shape guidance on a refusal),
 //! then resolves security-ID prefixes/aliases, checks actual session capabilities, synthesizes any
 //! inline `out:<handle>` (or `{handle, start?, end?, quote?}`) evidence references into attested
-//! `EvidenceAdd` records after shape/auth/preflight checks pass, then appends one sealed op. The core checks all evidence and
+//! `EvidenceAdd` records (attaching to the caller's latest `Open` claim or synthesizing an `Open`
+//! observation claim; falling back to a `Supported` claim only for a `read_only` verifier barred from
+//! `ClaimAdd`, and never attaching to a `Refuted` or `Withdrawn` claim) after shape/auth/preflight
+//! checks pass, then appends one sealed op. The core checks all evidence and
 //! coverage invariants under the journal lock. Batches have the same authorization as individual ops.
 //! A credential's `secret_handle` is opened with `ferret_tools::outputs::open` (only an output of the
 //! session's mission): any failure is ``Use an existing stored out: handle for the credential secret; no
@@ -491,30 +494,27 @@ fn pick_target_claim(shared: &Shared, state: &LedgerState) -> Result<Option<Stri
                 .into(),
         );
     }
-    if !shared.is_child() || judge_evidence {
+    if judge_evidence {
         let picked = state
             .claims
             .iter()
             .rev()
             .find(|c| c.status == ClaimStatus::Open)
-            .or_else(|| state.claims.last())
+            .or_else(|| state.claims.iter().rev().find(|c| c.status == ClaimStatus::Supported))
             .map(|c| c.id.clone());
-        if picked.is_none() && judge_evidence {
-            return Err(
-                "No claim exists in the ledger yet; the mission lead must add a claim before a read-only verifier \
-                 can attach evidence."
-                    .into(),
-            );
-        }
-        return Ok(picked);
+        return picked.map(Some).ok_or_else(|| {
+            "No claim exists in the ledger yet (or all claims are refuted or withdrawn); the mission lead must add an \
+             active claim before a read-only verifier can attach evidence."
+                .into()
+        });
     }
-    let own = |only_open: bool| {
-        state.claims.iter().enumerate().rev().find_map(|(i, c)| {
-            let owned = state.claim_sessions.get(i).is_some_and(|s| *s == shared.session);
-            (owned && (!only_open || c.status == ClaimStatus::Open)).then(|| c.id.clone())
-        })
-    };
-    Ok(own(true).or_else(|| own(false)))
+    if !shared.is_child() {
+        return Ok(state.claims.iter().rev().find(|c| c.status == ClaimStatus::Open).map(|c| c.id.clone()));
+    }
+    Ok(state.claims.iter().enumerate().rev().find_map(|(i, c)| {
+        let owned = state.claim_sessions.get(i).is_some_and(|s| *s == shared.session);
+        (owned && c.status == ClaimStatus::Open).then(|| c.id.clone())
+    }))
 }
 
 fn format_batch_err(elem_index: Option<(usize, usize, &'static str)>, msg: String) -> String {
@@ -2254,5 +2254,92 @@ mod tests {
         assert!(body["duplicate_note"].as_str().unwrap().contains("m-previous"), "{body}");
         assert_eq!(body["duplicate_findings"][0]["id"], "fn-prior0001");
         assert_eq!(r.shared.ledger().unwrap().security.findings.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn pick_target_claim_never_attaches_to_refuted_or_withdrawn_claims_and_reserves_supported_fallback_for_judge() {
+        // 1. Lead with Refuted + Withdrawn + Supported claims synthesizes a fresh Open claim rather than attaching to any of them.
+        let lead = rig("lead", false, true);
+        lead.model_op(LedgerOp::ClaimAdd { text: "supported claim".into(), assets: vec![] });
+        let run_out = lead.output("200 OK\n", "http_send", ToolClass::Exec);
+        let blob = lead.env.ctx.blobs.resolve(&run_out).unwrap();
+        lead.model_op(LedgerOp::EvidenceAdd(EvidenceInput {
+            claim: "c1".into(),
+            kind: EvidenceKind::Execution,
+            supports: true,
+            session: lead.shared.session.clone(),
+            call_id: "call-1".into(),
+            blob: Some(blob),
+            lines: None,
+            quote: None,
+            note: "ok".into(),
+            attested: true,
+            tool: Some("http_send".into()),
+            grade: Some(EvidenceGrade::Run),
+        }));
+        lead.model_op(LedgerOp::ClaimUpdate { id: "c1".into(), status: ClaimStatus::Supported, note: "done".into() });
+        lead.model_op(LedgerOp::ClaimAdd { text: "refuted hypothesis".into(), assets: vec![] });
+        lead.model_op(LedgerOp::ClaimUpdate { id: "c2".into(), status: ClaimStatus::Refuted, note: "nope".into() });
+        lead.model_op(LedgerOp::ClaimAdd { text: "withdrawn hypothesis".into(), assets: vec![] });
+        lead.model_op(LedgerOp::ClaimUpdate { id: "c3".into(), status: ClaimStatus::Withdrawn, note: "drop".into() });
+
+        let st_before = lead.shared.ledger().unwrap();
+        assert_eq!(pick_target_claim(&lead.shared, &st_before).unwrap(), None);
+
+        let res = lead
+            .call(
+                "security_record",
+                json!({"operation": {
+                    "action": "asset_upsert",
+                    "kind": "endpoint",
+                    "locator": "https://api.acme.test/v1/health",
+                    "evidence": [run_out]
+                }}),
+            )
+            .await;
+        assert_eq!(res.status, Status::Ok, "{}", res.text);
+        let st_after = lead.shared.ledger().unwrap();
+        assert_eq!(st_after.claims.len(), 4, "lead must synthesize c4 instead of attaching to c1/c2/c3");
+        assert_eq!(st_after.claims[3].status, ClaimStatus::Open);
+        assert_eq!(st_after.evidence.last().unwrap().input.claim, "c4");
+
+        // 2. Writable child with only Refuted/Withdrawn/Supported own claims returns None so it synthesizes its own Open claim.
+        let child = rig("worker", true, true);
+        child.model_op(LedgerOp::ClaimAdd { text: "child hypothesis".into(), assets: vec![] });
+        child.model_op(LedgerOp::ClaimUpdate { id: "c1".into(), status: ClaimStatus::Withdrawn, note: "drop".into() });
+        assert_eq!(pick_target_claim(&child.shared, &child.shared.ledger().unwrap()).unwrap(), None);
+
+        // 3. Read-only verifier (`evidence` + `verdict`, barred from `ClaimAdd`) falls back to Supported (`c1`), never Refuted/Withdrawn (`c2`/`c3`).
+        let mut judge_role = core_role("verifier");
+        judge_role.read_only = true;
+        if !judge_role.tools.iter().any(|t| t == "evidence") {
+            judge_role.tools.push("evidence".into());
+        }
+        if !judge_role.tools.iter().any(|t| t == "verdict") {
+            judge_role.tools.push("verdict".into());
+        }
+        let judge = rig_with(judge_role, true, true, AgentsCfg::default());
+        assert_eq!(pick_target_claim(&judge.shared, &st_before).unwrap(), Some("c1".to_string()));
+
+        // When ONLY Refuted/Withdrawn claims exist, even the read-only verifier refuses instead of attaching to them.
+        let mut only_dead = LedgerState::default();
+        only_dead.apply(&Entry {
+            n: 1,
+            ts_ms: 1,
+            session: lead.shared.session.clone(),
+            from_user: false,
+            op: LedgerOp::ClaimAdd { text: "dead".into(), assets: vec![] },
+            mac: String::new(),
+        });
+        only_dead.apply(&Entry {
+            n: 2,
+            ts_ms: 2,
+            session: lead.shared.session.clone(),
+            from_user: false,
+            op: LedgerOp::ClaimUpdate { id: "c1".into(), status: ClaimStatus::Refuted, note: "refuted".into() },
+            mac: String::new(),
+        });
+        let err = pick_target_claim(&judge.shared, &only_dead).unwrap_err();
+        assert!(err.contains("refuted or withdrawn") || err.contains("No claim exists"), "{err}");
     }
 }

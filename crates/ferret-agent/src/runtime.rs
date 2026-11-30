@@ -27,8 +27,10 @@
 //!   recovered from its log instead, with the first line of its report.
 //! - `tmp/` (`paths.session_tmp`) — the session's scratch directory, emptied once the session can run no
 //!   command again (see *When a session's task ends*, `archive` and *Start*); `jobs/` — its job table's files.
-//! - `queued/` — operator rules, approvals and withdrawals handed to the session and not recorded
-//!   yet, one JSON file each (`session::queue_input`); the session deletes each once recorded.
+//! - `queued/` — operator inputs (immediate messages, inbox answers, rules, approvals, withdrawals,
+//!   scope changes, releases, and `after_turn` queued messages) handed to the session and not recorded
+//!   yet, one `fsync`ed JSON file each (`session::queue_input_with_id` / `session::queue_user_message_with_id`);
+//!   the session deletes each once recorded.
 //!
 //! A session directory without a readable `meta.json` is ignored (`tracing::warn!`).
 //!
@@ -41,7 +43,8 @@
 //! *Activating* a session = building its `Deps` (below), `Session::open`, spawning the task.
 //! Activating a child first activates its parent. Activation happens:
 //! - at start, for every session that is not archived and whose `status.json` says `phase ==
-//!   Running`, or `last_end == Waiting`, or `open_inbox > 0`, or `last_end == Yielded` while its log
+//!   Running`, or `last_end == Waiting`, or `open_inbox > 0`, or whose `queued/` directory holds an
+//!   unrecorded immediate input (`session::has_kept_inputs`), or `last_end == Yielded` while its log
 //!   holds a `job_registered` with no `job_settled`, or a job end it was told of that no turn has
 //!   followed (`session::has_job_news`: the job's end would have started a turn; the log is read only
 //!   when the session has a `jobs/` directory), and for every child that
@@ -381,11 +384,15 @@
 //!   canonicalising and not itself a link (`attached_files`), else `texts::not_an_upload`; the text recorded is
 //!   `texts::with_attachments(text, files)`. Text may be empty when there are attachments. `NewSession.attachments`
 //!   are validated before anything is created and sent with the first message in the same way.
-//! - `send_message(id, text)`: root sessions only (`Messages go to the lead session of a mission;
+//! - `send_message(id, text)` / `send_message_with_id` / `queue_message_with_id` / `send_queued_now`:
+//!   root sessions only (`Messages go to the lead session of a mission;
 //!   {id} is one of its agents.`); empty text refused; ended session refused; activate;
-//!   `Input::User` (`Input::UserImages` when an attachment is an image of at most `max_image_bytes`: it is
-//!   stored in the blob store and named in the `user_message`'s `images`); then its children that a restart cut are resumed as `resume` does (the lead's
-//!   turn starts with `AFTER_RESTART`, which says so).
+//!   fenced on disk in `queued/` (`fsync`ed, with optional `request_id` idempotency; `send_queued_now`
+//!   promotes in place via `session::promote_queued_message`) before returning `Ok`, then sent as
+//!   `Input::Queued` wrapping `Input::User` (`Input::UserImages` when an attachment is an image of at most
+//!   `max_image_bytes`: it is stored in the blob store and named in the `user_message`'s `images`); then
+//!   its children that a restart cut are resumed as `resume` does (the lead's turn starts with
+//!   `AFTER_RESTART`, which says so).
 //! - `add_rule(id, text)`, `approve(id, text, scope)`, `withdraw_rule(id, rule_id, reason)`: any
 //!   session; the input goes to the lead (root) session of its mission, which owns the ledger.
 //!   `text`, `scope`, `rule_id` and `reason` are trimmed. Blank `text` or `rule_id` is refused
@@ -451,9 +458,10 @@
 //!   running one keeps its client; an idle one cannot be activated until it is switched. A new or
 //!   changed profile whose `api_key_env` is not set in the daemon's environment is noted too (the
 //!   environment is the one the daemon started with). The report is a [`ModelsReload`].
-//! - `answer(item_id, answer)`: the item must be open (`There is no open inbox item {item_id}.`);
-//!   an empty answer to a blocking item is refused (`This item is waiting for an answer; write
-//!   one.`); activate the session; `Input::Answer`; a non-empty answer also resumes the session's
+//! - `answer(item_id, answer)` / `answer_with_id`: the item must be open (`There is no open inbox item
+//!   {item_id}.`, unless already settled under the same `request_id`); an empty answer to a blocking item
+//!   is refused (`This item is waiting for an answer; write one.`); activate the session; fence `Input::Answer`
+//!   on disk in `queued/` (`fsync`ed) before returning `Ok`; a non-empty answer also resumes the session's
 //!   children that a restart cut, as `resume` does. (An empty answer to a non-blocking item
 //!   dismisses it: the session resolves it without starting a turn.)
 //! - `archive(id, archived)`: root only; refused while the session or one of its children is
@@ -503,9 +511,12 @@
 //!    Attended or not, a restored session is told to carry on when its last turn ended `Waiting`
 //!    or `Yielded` and it was told of job ends that no turn has followed (`Session::pending_job_ends`
 //!    is not 0: those `open` recorded for the previous daemon's jobs, or a shutdown for the jobs it
-//!    killed; the job's end would have started a turn). A session whose last turn ended `Waiting` or
-//!    `Yielded` and to which
-//!    a lost delivery is recovered (below) is not told to carry on — the delivery starts its turn —
+//!    killed; the job's end would have started a turn), or when an own `user_message` was logged and
+//!    cut by a restart before any `model_request` (`Session::has_unanswered_cut_steering`). A session
+//!    whose last turn ended `Waiting` or `Yielded` and to which a lost delivery is recovered (below),
+//!    or whose `queued/` holds an unrecorded immediate steering message or non-dismissal answer that
+//!    `Session::drive` starts a turn for (`Session::has_recovered_turn`), is not sent a duplicate
+//!    `Input::Resume` — the delivery or recovered input starts its turn —
 //!    but counts as carrying on for its children.
 //!
 //!    A restored child that has had a turn is idle (the restart cut its turn, or it was between
@@ -662,8 +673,9 @@ use crate::rtools::{
     self, ChildCopy, ChildInfo, Orchestrator, Producer, Run, Settlement, Shared, SpawnReq, Vote, Workspace,
 };
 use crate::session::{
-    discard_queued_messages, edit_queued_message, queue_input, queue_user_message, queued_messages,
-    take_queued_message, Control, Deps, End, Input, Phase, QueuedMessage, Session, Sink, Status,
+    discard_queued_messages, edit_queued_message, has_kept_inputs, has_settled_answer_request_id,
+    promote_queued_message, queue_input, queue_input_with_id, queue_user_message_with_id, queued_messages,
+    take_queued_message, Control, Deps, End, Input, Phase, QueuedMessage, QueuedSteering, Session, Sink, Status,
 };
 use crate::texts;
 use async_trait::async_trait;
@@ -2403,6 +2415,9 @@ struct Activation {
     /// The session was waiting and has been told of job ends no turn has followed (`open` recorded
     /// those of the previous daemon, or a shutdown those of the jobs it killed): it has to be woken.
     woken: bool,
+    /// `queued/` holds an unrecorded immediate steering message or non-dismissal answer that
+    /// `Session::drive` will run a turn for on startup.
+    steering: bool,
 }
 
 /// Private state; its fields are the implementer's.
@@ -3439,10 +3454,7 @@ impl Inner {
                 .proxy_bridge_port
                 .unwrap_or_else(|| deterministic_box_bridge_port(meta.mission.as_str(), proxy_port));
             let ca_pem = if meta.intercept {
-                let ca = ferret_net::tls::Ca::load_or_create(&self.paths.ca_dir()).map_err(|e| {
-                    format!("HTTPS interception is on for this mission but the CA cannot be loaded for the box: {e}")
-                })?;
-                Some(ca.cert_pem.as_bytes().to_vec())
+                Some(box_ca_bundle_bytes(&self.paths.ca_dir(), &self.paths.session_tmp(session))?)
             } else {
                 None
             };
@@ -4111,7 +4123,7 @@ impl Inner {
             let st = self.st();
             let k = st.known.get(id).ok_or_else(|| no_session(id))?;
             if k.active.is_some() {
-                return Ok(Activation { already: true, cut: false, woken: false });
+                return Ok(Activation { already: true, cut: false, woken: false, steering: false });
             }
             if k.meta.archived {
                 return Err("This session is archived; unarchive it first.".to_string());
@@ -4141,8 +4153,10 @@ impl Inner {
         let cut = cut_by_restart(session.records());
         let open = open_items(session.records());
         let status = session.status();
-        let woken = session.pending_job_ends() > 0
-            && matches!(status.last_end, Some(TurnEndReason::Waiting | TurnEndReason::Yielded));
+        let woken = (session.pending_job_ends() > 0
+            && matches!(status.last_end, Some(TurnEndReason::Waiting | TurnEndReason::Yielded)))
+            || session.has_unanswered_cut_steering();
+        let steering = session.has_recovered_turn();
         {
             let mut st = self.st();
             for (item, opened_ms) in open {
@@ -4161,7 +4175,7 @@ impl Inner {
             }
             self.launch(&mut st, id, session, parts);
         }
-        Ok(Activation { already: false, cut, woken })
+        Ok(Activation { already: false, cut, woken, steering })
     }
 
     /// `activate_locked` for callers that do not hold the lock.
@@ -5442,6 +5456,20 @@ fn deterministic_box_bridge_port(mission: &str, proxy_port: u16) -> u16 {
     38_000 + (raw % 20_000)
 }
 
+/// Build the full CA bundle PEM bytes (system/WebPKI roots + the ferret interception CA) for a
+/// mission box's `BoxProxyBridge.ca_pem`, so `intercept_passthrough` HTTPS hosts verify inside `box_exec`.
+fn box_ca_bundle_bytes(ca_dir: &Path, out_dir: &Path) -> Result<Vec<u8>, String> {
+    let ca = ferret_net::tls::Ca::load_or_create(ca_dir).map_err(|e| {
+        format!("HTTPS interception is on for this mission but the CA cannot be loaded for the box: {e}")
+    })?;
+    let bundle_path = ferret_net::tls::ca_bundle(&ca, out_dir).map_err(|e| {
+        format!("HTTPS interception is on for this mission but the CA bundle cannot be written for the box: {e}")
+    })?;
+    std::fs::read(&bundle_path).map_err(|e| {
+        format!("HTTPS interception is on for this mission but the CA bundle cannot be read for the box: {e}")
+    })
+}
+
 /// Where the proxy's decisions that name no session are kept, under `logs/`.
 const UNATTRIBUTED_NET: &str = "net-unattributed.jsonl";
 
@@ -5651,7 +5679,8 @@ impl Runtime {
                     let wanted = k.status.phase == Phase::Running
                         || k.status.last_end == Some(TurnEndReason::Waiting)
                         || k.status.open_inbox > 0
-                        || k.meta.parent.is_some();
+                        || k.meta.parent.is_some()
+                        || has_kept_inputs(&inner.paths, id);
                     let yielded = k.status.last_end == Some(TurnEndReason::Yielded);
                     (wanted || yielded).then(|| (id.clone(), !wanted))
                 })
@@ -5666,6 +5695,7 @@ impl Runtime {
         inner.clear_crash_leftovers(&wanted).await;
         let mut cut: HashSet<SessionId> = HashSet::new();
         let mut woken: HashSet<SessionId> = HashSet::new();
+        let mut steered: HashSet<SessionId> = HashSet::new();
         for id in wanted {
             match inner.activate(&id) {
                 Ok(a) => {
@@ -5674,6 +5704,9 @@ impl Runtime {
                     }
                     if a.woken {
                         woken.insert(id.clone());
+                    }
+                    if a.steering {
+                        steered.insert(id.clone());
                     }
                     if !a.already {
                         restored.push(id);
@@ -5721,12 +5754,15 @@ impl Runtime {
                 }
                 continue;
             }
-            // The settlement recovered for it starts a turn by itself.
+            // The settlement recovered for it starts a turn by itself; likewise an immediate steering
+            // message or non-dismissal answer recovered by `Session::drive`.
+            let steering_turn = steered.contains(&id);
             let turn_coming =
                 recovered.contains(&id) && matches!(last_end, Some(TurnEndReason::Waiting | TurnEndReason::Yielded));
             // A session that waited on a job the restart lost is woken, attended or not: the job's
             // arrival would have woken it. A lead that waits for its agents is woken by their reports.
             let carry_on = !turn_coming
+                && !steering_turn
                 && (woken.contains(&id)
                     || (unattended
                         && (cut.contains(&id)
@@ -5734,7 +5770,10 @@ impl Runtime {
             if carry_on {
                 inner.send_input(&id, Input::Resume);
             }
-            if carry_on || turn_coming {
+            if steering_turn {
+                inner.resume_cut_children(&id);
+            }
+            if carry_on || turn_coming || steering_turn {
                 going.insert(id);
             }
         }
@@ -6064,6 +6103,19 @@ impl Runtime {
 
     /// [`Runtime::send_message`] with uploads of the session's workspace attached.
     pub async fn send_message_with(&self, id: &SessionId, text: &str, attachments: &[String]) -> Result<(), String> {
+        self.send_message_with_id(id, text, attachments, None).await
+    }
+
+    /// [`Runtime::send_message_with`] with an optional client `request_id` for idempotent retries.
+    /// Persists the message (`fsync`ed) into `queued/` before returning `Ok` (`202 Accepted`) so a
+    /// daemon crash or shutdown during streaming or a long tool/verifier turn recovers it on restart.
+    pub async fn send_message_with_id(
+        &self,
+        id: &SessionId,
+        text: &str,
+        attachments: &[String],
+        request_id: Option<&str>,
+    ) -> Result<(), String> {
         let meta = self.operable(id, Some("message"))?;
         if text.trim().is_empty() && attachments.is_empty() {
             return Err("Write a message to send.".to_string());
@@ -6087,7 +6139,18 @@ impl Runtime {
         } else {
             Input::UserImages { text: text.to_string(), images }
         };
-        if !self.inner.send_input(id, input) {
+        let queued = match queue_input_with_id(&self.inner.paths, id, input, request_id)? {
+            QueuedSteering::Enqueued(q) => q,
+            QueuedSteering::Duplicate(_) => return Ok(()),
+        };
+        let kept_file = match &queued {
+            Input::Queued { file, .. } => Some(file.clone()),
+            _ => None,
+        };
+        if !self.inner.send_input(id, queued) {
+            if let Some(file) = kept_file {
+                let _ = std::fs::remove_file(file);
+            }
             return Err(format!("Session {} is not accepting input.", id.as_str()));
         }
         // The lead works again, so its agents do: after a restart its turn starts with a note
@@ -6109,10 +6172,21 @@ impl Runtime {
         text: &str,
         attachments: &[String],
     ) -> Result<Option<QueuedMessage>, String> {
+        self.queue_message_with_id(id, text, attachments, None).await
+    }
+
+    /// [`Runtime::queue_message`] with an optional client `request_id` for idempotent retries.
+    pub async fn queue_message_with_id(
+        &self,
+        id: &SessionId,
+        text: &str,
+        attachments: &[String],
+        request_id: Option<&str>,
+    ) -> Result<Option<QueuedMessage>, String> {
         let meta = self.operable(id, Some("message"))?;
         let running = self.inner.st().known.get(id).is_some_and(|k| k.status.phase == Phase::Running);
         if !running {
-            return self.send_message_with(id, text, attachments).await.map(|()| None);
+            return self.send_message_with_id(id, text, attachments, request_id).await.map(|()| None);
         }
         if text.trim().is_empty() && attachments.is_empty() {
             return Err("Write a message to send.".to_string());
@@ -6125,7 +6199,18 @@ impl Runtime {
         self.inner.activate(id)?;
         // Images are stored now, as a message sent at once stores them, so the queued one carries them.
         let images = stored_images(&self.inner.blobs, &files, self.inner.config.tools.max_image_bytes);
-        let message = queue_user_message(&self.inner.paths, id, text, attachments, &composed, &images)?;
+        let message = match queue_user_message_with_id(
+            &self.inner.paths,
+            id,
+            text,
+            attachments,
+            &composed,
+            &images,
+            request_id,
+        )? {
+            QueuedSteering::Enqueued(m) => m,
+            QueuedSteering::Duplicate(existing) => return Ok(existing),
+        };
         // The turn may have ended since the phase was read: the session looks at its queue again.
         if !self.inner.send_input(id, Input::DrainQueued) {
             let _ = take_queued_message(&self.inner.paths, id, &message.id);
@@ -6168,26 +6253,23 @@ impl Runtime {
     }
 
     /// Send queued message `qid` now, as a message sent to a running lead is (at its next step; a turn
-    /// when it is idle), and take it off the queue.
+    /// when it is idle), fencing the promoted entry in `queued/` on disk until the session records its
+    /// `user_message` so a crash or shutdown before the next step cannot lose it.
     pub async fn send_queued_now(&self, id: &SessionId, qid: &str) -> Result<(), String> {
         let meta = self.operable(id, Some("message"))?;
         if meta.archived {
             return Err("This session is archived; unarchive it first.".to_string());
         }
-        let (message, input) = take_queued_message(&self.inner.paths, id, qid)?;
+        let promoted = promote_queued_message(&self.inner.paths, id, qid)?;
         self.inner.publish(BusEvent::Queued { session: id.clone() });
-        let (composed, images) = match &input {
-            Input::UserImages { text, images } => (text.clone(), images.clone()),
-            Input::User(text) => (text.clone(), Vec::new()),
-            _ => (message.text.clone(), Vec::new()),
-        };
+        let input = promoted.input.clone();
         let sent = self.inner.activate(id).is_ok() && {
             self.inner.box_reopen_for(id);
             self.inner.send_input(id, input)
         };
         if !sent {
-            // Not lost: it goes back on the queue (at the end).
-            let _ = queue_user_message(&self.inner.paths, id, &message.text, &message.attachments, &composed, &images);
+            // Not lost: restore the original `after_turn` entry in place.
+            promoted.rollback(&self.inner.paths, id);
             self.inner.publish(BusEvent::Queued { session: id.clone() });
             return Err(format!("Session {} is not accepting input.", id.as_str()));
         }
@@ -7326,7 +7408,16 @@ impl Runtime {
     }
 
     pub async fn answer(&self, item_id: &str, answer: &str) -> Result<(), String> {
+        self.answer_with_id(item_id, answer, None).await
+    }
+
+    /// [`Runtime::answer`] with an optional client `request_id` for idempotent retries, fencing the
+    /// accepted answer (`fsync`ed) into `queued/` before returning `Ok` (`202 Accepted`).
+    pub async fn answer_with_id(&self, item_id: &str, answer: &str, request_id: Option<&str>) -> Result<(), String> {
         self.inner.check_open()?;
+        if has_settled_answer_request_id(&self.inner.paths, item_id, request_id) {
+            return Ok(());
+        }
         let entry = self
             .inner
             .st()
@@ -7342,10 +7433,19 @@ impl Runtime {
         if !answer.trim().is_empty() {
             self.inner.box_reopen_for(&entry.session);
         }
-        if !self
-            .inner
-            .send_input(&entry.session, Input::Answer { item_id: item_id.to_string(), answer: answer.to_string() })
-        {
+        let input = Input::Answer { item_id: item_id.to_string(), answer: answer.to_string() };
+        let queued = match queue_input_with_id(&self.inner.paths, &entry.session, input, request_id)? {
+            QueuedSteering::Enqueued(q) => q,
+            QueuedSteering::Duplicate(_) => return Ok(()),
+        };
+        let kept_file = match &queued {
+            Input::Queued { file, .. } => Some(file.clone()),
+            _ => None,
+        };
+        if !self.inner.send_input(&entry.session, queued) {
+            if let Some(file) = kept_file {
+                let _ = std::fs::remove_file(file);
+            }
             return Err(format!("Session {} is not accepting input.", entry.session.as_str()));
         }
         // An answer starts a turn (an empty one only dismisses the item): as for a message.
@@ -9322,6 +9422,7 @@ mod tests {
 
         let rt2 = Runtime::start(e.config.clone(), Paths::at(e.dir.path().join("home"))).await.unwrap();
         // The lead is not active yet; a file where its queue directory belongs makes keeping the input fail.
+        let _ = std::fs::remove_dir_all(rt2.inner.paths.session_dir(&id).join("queued"));
         std::fs::write(rt2.inner.paths.session_dir(&id).join("queued"), b"x").unwrap();
         let err = rt2.grant_scope(&id, &["api.example.test".to_string()], None).await.unwrap_err();
         assert!(err.contains("send it again"), "{err}");
@@ -17638,5 +17739,95 @@ done
 
         e.rt.shutdown().await;
         e2.rt.shutdown().await;
+    }
+
+    #[test]
+    fn box_ca_bundle_bytes_concatenates_public_roots_and_ferret_ca() {
+        let dir = tempfile::tempdir().unwrap();
+        let ca_dir = dir.path().join("ca");
+        let tmp_dir = dir.path().join("tmp");
+        let ca = ferret_net::tls::Ca::load_or_create(&ca_dir).unwrap();
+        let bytes = box_ca_bundle_bytes(&ca_dir, &tmp_dir).unwrap();
+        let pem = String::from_utf8(bytes).unwrap();
+        let cert_blocks = pem.matches("-----BEGIN CERTIFICATE-----").count();
+        assert!(
+            cert_blocks > 1,
+            "box CA bundle must retain system/WebPKI public roots alongside ferret CA, got {cert_blocks} cert(s)"
+        );
+        assert!(
+            pem.contains(ca.cert_pem.trim()),
+            "box CA bundle must include the ferret interception CA certificate"
+        );
+    }
+
+    #[tokio::test]
+    async fn accepted_steering_and_promoted_queue_survive_runtime_shutdown_and_restart_idempotently() {
+        let saw_first = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let saw_first_c = saw_first.clone();
+        let e = env(Script::new(move |body, _| {
+            if mentions(body, "STEER_AFTER_SHUTDOWN") && mentions(body, "PROMOTED_AFTER_SHUTDOWN") {
+                Action::Reply(Reply::text("handled both recovered messages"))
+            } else {
+                saw_first_c.store(true, std::sync::atomic::Ordering::SeqCst);
+                Action::Stall { ms: 600_000 }
+            }
+        }))
+        .await;
+
+        let mut req = e.new_session(Some("initial prompt"));
+        req.role = Some("chat".into());
+        let id = e.rt.create_session(req).await.unwrap().meta.id;
+        until("first turn in flight", || saw_first.load(std::sync::atomic::Ordering::SeqCst)).await;
+
+        // 1. Accepted `when: "now"` steering with `request_id` + duplicate retry while stalled.
+        e.rt.send_message_with_id(&id, "STEER_AFTER_SHUTDOWN", &[], Some("steer-req-1")).await.unwrap();
+        e.rt.send_message_with_id(&id, "STEER_AFTER_SHUTDOWN", &[], Some("steer-req-1")).await.unwrap();
+
+        // 2. Queue `when: "after_turn"` message, then promote via `send_queued_now` while still stalled.
+        let queued = e
+            .rt
+            .queue_message_with_id(&id, "PROMOTED_AFTER_SHUTDOWN", &[], Some("queue-req-1"))
+            .await
+            .unwrap()
+            .expect("running session queues after_turn message");
+        let dup_queued = e
+            .rt
+            .queue_message_with_id(&id, "PROMOTED_AFTER_SHUTDOWN", &[], Some("queue-req-1"))
+            .await
+            .unwrap()
+            .expect("idempotent retry returns existing queued message");
+        assert_eq!(dup_queued.id, queued.id);
+        e.rt.send_queued_now(&id, &queued.id).await.unwrap();
+        assert!(e.rt.queued(&id).unwrap().is_empty());
+
+        // 3. Clean `Runtime::shutdown()` cancels the stalled turn BEFORE `drain_arrivals()` runs.
+        e.rt.shutdown().await;
+
+        // 4. Restart `Runtime::start` on the same home: even for `chat` (`unattended: false`), both
+        //    accepted messages are recovered once and drive the resumed turn to completion!
+        let rt2 = Runtime::start(e.config.clone(), Paths::at(e.dir.path().join("home"))).await.unwrap();
+        let rt2_c = rt2.clone();
+        until("recovered turn completes on restarted runtime", || {
+            rt2_c
+                .records(&id, None, 200)
+                .is_ok_and(|rs| rs.iter().any(|r| matches!(&r.event, Event::ModelResponse(m) if m.text.contains("handled both recovered messages"))))
+        })
+        .await;
+
+        // Duplicate retry after restart + settlement remains idempotent!
+        rt2.send_message_with_id(&id, "STEER_AFTER_SHUTDOWN", &[], Some("steer-req-1")).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(80)).await;
+
+        let users: Vec<String> = rt2
+            .records(&id, None, 200)
+            .unwrap()
+            .into_iter()
+            .filter_map(|r| match r.event {
+                Event::UserMessage { text, .. } => Some(text),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(users, vec!["initial prompt", "STEER_AFTER_SHUTDOWN", "PROMOTED_AFTER_SHUTDOWN"]);
+        rt2.shutdown().await;
     }
 }

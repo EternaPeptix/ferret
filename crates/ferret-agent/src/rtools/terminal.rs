@@ -4,12 +4,15 @@
 //!
 //! Security acceptance: mandatory asset coverage must be tested or explicitly deferred before either
 //! conclusion or finish, except after an operator release. For `require_oracle` roles, a met-goal
-//! conclusion and finish must cite attested execution evidence whose actual mission producer is
+//! conclusion and finish must cite attested execution evidence (on an open or supported claim — never a
+//! `Refuted` or `Withdrawn` claim) whose actual mission producer is
 //! `oracle_check` in an independent child of the configured verifier role. Its stored root JSON must
 //! say passed=true and name the current operator contract digest. A printed banner, self-verification,
-//! another role/mission, or an older contract never qualifies. Negative conclusions do not run/load an
-//! oracle. Optional verdict disqualifiers synthesize objections and force rejection; existing output-
-//! opening and running-work checks still apply. Omitted disqualifiers preserve the old payload shape.
+//! another role/mission, or an older contract never qualifies. `auto_conclude_on_finish` likewise
+//! refuses evidence whose parent `Claim` is `Refuted` or `Withdrawn`. Negative conclusions do not
+//! run/load an oracle. Optional verdict disqualifiers synthesize objections and force rejection;
+//! existing output-opening and running-work checks still apply. Omitted disqualifiers preserve the old
+//! payload shape.
 //!
 //! These tools decide nothing by themselves about the loop: they record, then leave an
 //! [`Effect`](super::Effect) in `Shared` for the step loop. A tool that returns an error leaves no
@@ -340,6 +343,14 @@ async fn is_valid_oracle_blob(
 
 /// A successful security conclusion cites an actual oracle output from this lead's independently
 /// spawned, named verifier role. Printed JSON and another mission's receipts cannot satisfy it.
+fn claim_is_live(state: &LedgerState, claim_id: &str) -> bool {
+    state
+        .claims
+        .iter()
+        .find(|c| c.id == claim_id)
+        .is_some_and(|c| !matches!(c.status, ClaimStatus::Refuted | ClaimStatus::Withdrawn))
+}
+
 async fn check_mechanical_oracle(
     shared: &Shared,
     ctx: &ToolCtx,
@@ -357,11 +368,13 @@ async fn check_mechanical_oracle(
         "This role requires a mechanical oracle but has no named verifier. Correct the pack before accepting a security result.".to_string())?;
     let digest = ferret_tools::oracle::contract_digest(ctx)?;
     for id in evidence {
-        let Some(e) = state
-            .evidence
-            .iter()
-            .find(|e| &e.id == id && e.input.attested && e.input.supports && e.input.kind == EvidenceKind::Execution)
-        else {
+        let Some(e) = state.evidence.iter().find(|e| {
+            &e.id == id
+                && e.input.attested
+                && e.input.supports
+                && e.input.kind == EvidenceKind::Execution
+                && claim_is_live(state, &e.input.claim)
+        }) else {
             continue;
         };
         let Some(blob) = e.input.blob.as_ref() else {
@@ -920,6 +933,12 @@ impl Finish {
                     "Cannot conclude the goal: `{id}` is not attested supporting evidence in this mission."
                 )));
             };
+            if !claim_is_live(state, &ev.input.claim) {
+                return Err(err_out(format!(
+                    "Evidence {id} belongs to claim {}, which was refuted or withdrawn, so it cannot back the goal-met conclusion. Cite attested, supporting execution evidence on an open or supported claim.",
+                    ev.input.claim
+                )));
+            }
             if ev.input.kind == EvidenceKind::Execution && ev.n > min_n {
                 existing_has_fresh_run = true;
             } else if ev.input.kind != EvidenceKind::Execution {
@@ -5352,5 +5371,61 @@ mod tests {
         });
         let ok = r.call("finish", json!({"answer": "all verified with execution evidence"})).await;
         assert_eq!(ok.status, Status::Ok, "{}", ok.text);
+    }
+
+    #[tokio::test]
+    async fn auto_conclude_on_finish_rejects_evidence_on_refuted_or_withdrawn_claim() {
+        for dead_status in [ClaimStatus::Refuted, ClaimStatus::Withdrawn] {
+            let cfg = ferret_core::config::AgentsCfg {
+                compact_tools: true,
+                verify_finish: false,
+                ..Default::default()
+            };
+            let r = rig_with(core_role("lead"), false, true, cfg);
+            r.user_op(LedgerOp::GoalSet { text: "verify service behaviour".into() });
+            let run_handle = r.output("PASS: smoke check ok\n", "bash", ToolClass::Exec);
+            let run_blob = r.env.ctx.blobs.resolve(&run_handle).unwrap();
+            r.model_op(LedgerOp::ClaimAdd { text: "initial hypothesis".into(), assets: vec![] });
+            r.model_op(LedgerOp::EvidenceAdd(EvidenceInput {
+                claim: "c1".into(),
+                kind: EvidenceKind::Execution,
+                supports: true,
+                session: r.shared.session.clone(),
+                call_id: ferret_core::CallId::from("call-1"),
+                blob: Some(run_blob),
+                lines: Some((1, 1)),
+                quote: Some("PASS: smoke check ok".into()),
+                note: "ran smoke".into(),
+                attested: true,
+                tool: Some("bash".into()),
+                grade: Some(EvidenceGrade::Run),
+            }));
+            r.model_op(LedgerOp::ClaimUpdate {
+                id: "c1".into(),
+                status: dead_status,
+                note: "hypothesis discarded".into(),
+            });
+            let entries_before = r.shared.ledger().unwrap().entries;
+            let res = r
+                .call(
+                    "finish",
+                    json!({
+                        "answer": "service behaviour verified",
+                        "evidence": ["e1"]
+                    }),
+                )
+                .await;
+            assert_eq!(res.status, Status::Error, "{dead_status:?}: {}", res.text);
+            assert!(
+                res.text.contains("refuted or withdrawn") && res.text.contains("c1"),
+                "{dead_status:?}: {}",
+                res.text
+            );
+            assert_eq!(
+                r.shared.ledger().unwrap().entries,
+                entries_before,
+                "failed auto_conclude_on_finish must leave no partial journal entries"
+            );
+        }
     }
 }

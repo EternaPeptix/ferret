@@ -45,8 +45,8 @@
 //! | `GET /sessions/{id}/records?after={seq}&limit={n}` | `runtime.stored_records` (`limit` default 500, at most 2000) | `RecordsPage` (`next_after` = last seq of the page when the page is full, else `null`); a record that comes with its stored line (read as `Event::Unknown`) is that line, verbatim |
 //! | `GET /images/{blob}` | `runtime.image_named`: the blob (a full id) must be named in the `images` of some session's record | the bytes, `Content-Type` the image's mime, `Content-Disposition: inline`, `Cache-Control: private, max-age=31536000, immutable` (this route only); `404` for any other blob |
 //! | `GET /sessions/{id}/stream?after={seq}` | see *Streams* | SSE |
-//! | `POST /sessions/{id}/messages` (`MessageBody`; `attachments` may be left out, and `text` empty when there are some) | `runtime.send_message_with` (`400` with the sentence `texts::not_an_upload` for a path that is not an upload of the workspace) | `202` `{}` |
-//! | `POST /sessions/{id}/messages` with `"when": "after_turn"` (default `"now"`; any other value is `400`) | `runtime.queue_message`: while the lead runs, the message is kept and sent when its turn ends; otherwise as `now` | `202` `{"queued": {id, text, attachments, created_ms}}` when held, `{}` when sent at once |
+//! | `POST /sessions/{id}/messages` (`MessageBody` + optional `request_id` or `Idempotency-Key` / `X-Request-Id` header; `attachments` may be left out, and `text` empty when there are some) | `runtime.send_message_with_id` (`400` with the sentence `texts::not_an_upload` for a path that is not an upload of the workspace) | `202` `{}` |
+//! | `POST /sessions/{id}/messages` with `"when": "after_turn"` (default `"now"`; any other value is `400`; optional `request_id`) | `runtime.queue_message_with_id`: while the lead runs, the message is kept and sent when its turn ends; otherwise as `now` | `202` `{"queued": {id, text, attachments, created_ms}}` when held, `{}` when sent at once |
 //! | `GET /sessions/{id}/queued` | `runtime.queued` (the lead only) | `[{id, text, attachments, created_ms}]`, oldest first |
 //! | `PUT /sessions/{id}/queued/{qid}` (`{text}`) | `runtime.edit_queued` | `200` `{id, text, attachments, created_ms}`; `404` when it is no longer queued |
 //! | `DELETE /sessions/{id}/queued/{qid}` | `runtime.remove_queued` | `200` `{}`; `404` when it is no longer queued |
@@ -100,7 +100,7 @@
 //! | `DELETE /traffic/rewrite-rules/{id}` | `runtime.rewrite_delete` | `204` |
 //! | `GET /missions/{id}/score` | `runtime.score` | `ScoreView` |
 //! | `GET /inbox` | `runtime.inbox` | `[InboxEntry]` |
-//! | `POST /inbox/{item_id}` (`AnswerBody`) | `runtime.answer` | `202` `{}` |
+//! | `POST /inbox/{item_id}` (`AnswerBody` + optional `request_id` or `Idempotency-Key` / `X-Request-Id` header) | `runtime.answer_with_id` | `202` `{}` |
 //! | `GET /blobs/{handle}` | `blobs.resolve` + `meta` | `BlobRef` |
 //! | `GET /blobs/{handle}/raw` | the stored bytes | `application/octet-stream`, `Content-Disposition: attachment` |
 //! | `GET /blobs/{handle}/lines?start={a}&end={b}` | `blobs.read_lines` (1-based inclusive; default `1..=2000`; at most 5000 lines per call) | `LinesView` |
@@ -172,10 +172,10 @@ use crate::auth;
 use crate::fsview;
 use crate::ui;
 use crate::wire::{
-    AnswerBody, ApprovalBody, ArchiveBody, CreatedSession, DirsView, DiskSpace, ErrorBody, FileLinesView, FilesView,
-    GcBody, LinesView, McpCheckBody, MessageBody, MessageWhen, ModelBody, ModelsView, PackDetailView,
-    PackRoleDetailView, PanicBody, QueuedEditBody, QueuedReceipt, ReleaseBody, RenameBody, RoleModelBody, RuleBody,
-    ScopeBody, ScopeImportBody, SessionDetail, SignalHealth, StatusView, UploadView, WithdrawBody,
+    ApprovalBody, ArchiveBody, CreatedSession, DirsView, DiskSpace, ErrorBody, FileLinesView, FilesView, GcBody,
+    LinesView, McpCheckBody, MessageWhen, ModelBody, ModelsView, PackDetailView, PackRoleDetailView, PanicBody,
+    QueuedEditBody, QueuedReceipt, ReleaseBody, RenameBody, RoleModelBody, RuleBody, ScopeBody, ScopeImportBody,
+    SessionDetail, SignalHealth, StatusView, UploadView, WithdrawBody,
 };
 use axum::body::{Body, Bytes};
 use axum::extract::rejection::BytesRejection;
@@ -800,16 +800,52 @@ async fn records(State(s): State<ApiState>, Path(id): Path<String>, q: RawQuery)
     Ok(Json(ServedPage { records: records.into_iter().map(served).collect(), next_after, prev_before: None }))
 }
 
-async fn message(State(s): State<ApiState>, Path(id): Path<String>, body: Bytes) -> Res<Response> {
-    let body: MessageBody = json_body(&body)?;
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct MessageRequest {
+    text: String,
+    #[serde(default)]
+    attachments: Vec<String>,
+    #[serde(default)]
+    when: MessageWhen,
+    #[serde(default)]
+    request_id: Option<String>,
+}
+
+fn header_request_id(headers: &HeaderMap) -> Option<String> {
+    headers
+        .get("idempotency-key")
+        .or_else(|| headers.get("x-request-id"))
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+}
+
+async fn message(
+    State(s): State<ApiState>,
+    Path(id): Path<String>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Res<Response> {
+    let body: MessageRequest = json_body(&body)?;
+    let req_id = body.request_id.or_else(|| header_request_id(&headers));
     let id = SessionId::from(id);
     if body.when == MessageWhen::AfterTurn {
-        return match s.runtime.queue_message(&id, &body.text, &body.attachments).await.map_err(rt_err)? {
+        return match s
+            .runtime
+            .queue_message_with_id(&id, &body.text, &body.attachments, req_id.as_deref())
+            .await
+            .map_err(rt_err)?
+        {
             Some(queued) => Ok((StatusCode::ACCEPTED, Json(QueuedReceipt { queued })).into_response()),
             None => Ok(accepted()),
         };
     }
-    s.runtime.send_message_with(&id, &body.text, &body.attachments).await.map_err(rt_err)?;
+    s.runtime
+        .send_message_with_id(&id, &body.text, &body.attachments, req_id.as_deref())
+        .await
+        .map_err(rt_err)?;
     Ok(accepted())
 }
 
@@ -1418,9 +1454,23 @@ async fn inbox(State(s): State<ApiState>) -> Response {
     Json(s.runtime.inbox()).into_response()
 }
 
-async fn answer(State(s): State<ApiState>, Path(item_id): Path<String>, body: Bytes) -> Res<Response> {
-    let body: AnswerBody = json_body(&body)?;
-    s.runtime.answer(&item_id, &body.answer).await.map_err(rt_err)?;
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct AnswerRequest {
+    answer: String,
+    #[serde(default)]
+    request_id: Option<String>,
+}
+
+async fn answer(
+    State(s): State<ApiState>,
+    Path(item_id): Path<String>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Res<Response> {
+    let body: AnswerRequest = json_body(&body)?;
+    let req_id = body.request_id.or_else(|| header_request_id(&headers));
+    s.runtime.answer_with_id(&item_id, &body.answer, req_id.as_deref()).await.map_err(rt_err)?;
     Ok(accepted())
 }
 
@@ -4664,6 +4714,61 @@ done
         let guard = e.rt.register_desk_notifier();
         drop(guard);
 
+        e.rt.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn message_endpoint_accepts_optional_request_id_idempotently_and_rejects_unknown_fields() {
+        let e = env(Script::sequence(vec![Reply::text("ok").into()])).await;
+        let (_, body) = e
+            .post(
+                "/api/sessions",
+                json!({ "workspace": e.ws, "role": "chat" }),
+            )
+            .await;
+        let id = body["id"].as_str().unwrap().to_string();
+
+        // Unknown field is rejected with 400 (`deny_unknown_fields`).
+        let (st_bad, _) = e
+            .post(&format!("/api/sessions/{id}/messages"), json!({ "text": "hi", "unexpected": 1 }))
+            .await;
+        assert_eq!(st_bad, 400);
+
+        // Retrying with the same `request_id` returns 202 both times and records the message once.
+        let (st1, _) = e
+            .post(&format!("/api/sessions/{id}/messages"), json!({ "text": "hello once", "request_id": "req-api-1" }))
+            .await;
+        assert_eq!(st1, 202);
+        let (st2, _) = e
+            .post(&format!("/api/sessions/{id}/messages"), json!({ "text": "hello once", "request_id": "req-api-1" }))
+            .await;
+        assert_eq!(st2, 202);
+
+        let mut completed = false;
+        for _ in 0..200 {
+            if e.rt
+                .records(&SessionId::from(id.as_str()), None, 100)
+                .is_ok_and(|rs| rs.iter().any(|r| matches!(r.event, LogEvent::TurnEnd { .. })))
+            {
+                completed = true;
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        assert!(completed, "turn did not complete");
+        let (st3, _) = e
+            .post(&format!("/api/sessions/{id}/messages"), json!({ "text": "hello once", "request_id": "req-api-1" }))
+            .await;
+        assert_eq!(st3, 202);
+
+        let user_msgs: Vec<_> = e
+            .rt
+            .records(&SessionId::from(id.as_str()), None, 100)
+            .unwrap()
+            .into_iter()
+            .filter(|r| matches!(r.event, LogEvent::UserMessage { .. }))
+            .collect();
+        assert_eq!(user_msgs.len(), 1);
         e.rt.shutdown().await;
     }
 }

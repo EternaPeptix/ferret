@@ -32,6 +32,8 @@ const S = {
   statusError: null,
   showArchived: false,
   expanded: new Set(),
+  expandedWorkspaces: new Set(),
+  expandedEnded: new Set(),
   latest: new Map(),
   drafts: C.createDraftStore(),
   sending: new Set(),
@@ -43,7 +45,7 @@ const S = {
   notes: { pending: [], shown: new Map(), timer: 0 },
   requests: { ledger: 0, window: 0, net: 0, inbox: 0, status: 0, models: 0, mcp: 0, exch: 0, target: 0, creds: 0, formCreds: 0, packs: 0, noise: 0, rewrites: 0 },
   exch: { session: null, list: [], error: null, loaded: false }, // the open mission's captured exchanges (C1), from the daemon
-  exFilter: { host: "all", status: "all" },
+  exFilter: { host: "all", status: "all", method: "all", principal: "all", has_signal: false, path: "" },
   exview: null, // the exchange open in its viewer
   formCreds: [], // profile names of the new-mission form's chosen target; empty hides the select
   targets: { supported: null, list: [], error: null }, // null until asked; false when the daemon has no targets (404)
@@ -753,18 +755,51 @@ function identityEl(identity) {
 function renderList() {
   const box = $("sessions");
   loadWatermarks();
-  const groups = C.workspaceGroups(S.sessions, S.inbox, S.watermarks, S.now, { showArchived: S.showArchived, expanded: S.expanded, activity: S.activity });
+  const groups = C.workspaceGroups(S.sessions, S.inbox, S.watermarks, S.now, {
+    showArchived: S.showArchived,
+    expanded: S.expanded,
+    activity: S.activity,
+    openId: S.openId,
+    expandedWorkspaces: S.expandedWorkspaces,
+    expandedEnded: S.expandedEnded,
+  });
   const frag = document.createDocumentFragment();
   for (const group of groups) {
     if (!group.rows.length) continue;
     const section = el("section", "mission-group" + (group.key === "needs_you" ? " needs-group" : ""));
     section.setAttribute("aria-label", group.label);
-    const missions = group.rows.filter((row) => !row.depth).length;
+    const missions = group.totalMissions ?? group.rows.filter((row) => !row.depth).length;
     // The space is not drawn between the two ends of the heading; it keeps them two words when read out.
     const head = add(el("h2", "group-title"), el("span", "", group.label), document.createTextNode(" "), el("span", "group-count", String(missions)));
     head.title = group.tip;
     section.append(head);
+    const appendEndedToggle = (rootRow) => {
+      if (!rootRow || !rootRow.expanded || !rootRow.endedAgentCount) return;
+      const missionId = rootRow.info.id;
+      const openEnded = !!rootRow.endedExpanded;
+      const label = `${C.num(rootRow.endedAgentCount)} ended`;
+      const toggle = btn("", "link agent-toggle agent-ended-toggle", () => {
+        if (S.expandedEnded.has(missionId)) S.expandedEnded.delete(missionId);
+        else S.expandedEnded.add(missionId);
+        want("list");
+      });
+      add(toggle, icon("chevron"), document.createTextNode(label));
+      toggle.setAttribute("aria-expanded", String(openEnded));
+      toggle.setAttribute("aria-label", `${label} of ${rootRow.info.title || missionId}`);
+      toggle.dataset.focusKey = "ended:" + missionId;
+      section.append(toggle);
+    };
+    let activeRoot = null;
+    let endedTogglePlaced = false;
     for (const row of group.rows) {
+      if (!row.depth) {
+        if (activeRoot && !endedTogglePlaced) appendEndedToggle(activeRoot);
+        activeRoot = row;
+        endedTogglePlaced = false;
+      } else if (row.foldedEnded && activeRoot && !endedTogglePlaced) {
+        appendEndedToggle(activeRoot);
+        endedTogglePlaced = true;
+      }
       const { info, depth, agentCount, agentsRunning, expanded, mark } = row;
       const wrap = el("div", "mission-row");
       const a = el("a", `row d${Math.min(depth, 2)}${mark.mark === "needs_you" ? " needs" : ""}${mark.mark === "fresh" ? " fresh" : ""}${info.id === S.openId && S.view === "session" ? " sel" : ""}${info.archived ? " arch" : ""}`);
@@ -794,6 +829,19 @@ function renderList() {
         wrap.append(toggle);
       }
       section.append(wrap);
+    }
+    if (activeRoot && !endedTogglePlaced) appendEndedToggle(activeRoot);
+    if (group.hiddenOlderCount > 0 || group.olderExpanded) {
+      const moreLabel = group.hiddenOlderCount > 0 ? C.olderMissionsLabel(group.hiddenOlderCount) : "Show fewer";
+      const moreBtn = btn(moreLabel, "link group-more", () => {
+        if (S.expandedWorkspaces.has(group.key)) S.expandedWorkspaces.delete(group.key);
+        else S.expandedWorkspaces.add(group.key);
+        want("list");
+      });
+      moreBtn.setAttribute("aria-expanded", String(!!group.olderExpanded));
+      moreBtn.setAttribute("aria-label", `${moreLabel} in ${group.label}`);
+      moreBtn.dataset.focusKey = "ws-more:" + group.key;
+      section.append(moreBtn);
     }
     frag.append(section);
   }
@@ -1241,7 +1289,7 @@ function openSession(id) {
   S.net = [];
   S.netError = null;
   S.exch = { session: id, list: [], error: null, loaded: false };
-  S.exFilter = { host: "all", status: "all" };
+  S.exFilter = { host: "all", status: "all", method: "all", principal: "all", has_signal: false, path: "" };
   S.liveEl = null;
   S.win = { ...S.win, data: null, error: null, stale: true, from: null, notesOpen: false };
   S.ledger = { mission: null, model: null, state: null, error: null, stale: true };
@@ -6671,6 +6719,8 @@ function requestsSection() {
   const opts = C.exchangeFilterOptions(all);
   if (!opts.hosts.includes(S.exFilter.host)) S.exFilter.host = "all";
   if (S.exFilter.status !== "all" && !opts.statuses.some((o) => o.key === S.exFilter.status)) S.exFilter.status = "all";
+  if (S.exFilter.method !== "all" && !opts.methods.includes(S.exFilter.method)) S.exFilter.method = "all";
+  if (S.exFilter.principal !== "all" && !opts.principals.includes(S.exFilter.principal)) S.exFilter.principal = "all";
   const bar = el("div", "tfilters");
   bar.setAttribute("role", "group");
   bar.setAttribute("aria-label", "Filter requests");
@@ -6684,7 +6734,28 @@ function requestsSection() {
     l.append(s);
     return l;
   };
-  add(bar, select("Host", "host", [["all", "Any"], ...opts.hosts.map((h) => [h, h])]), select("Status", "status", [["all", "Any"], ...opts.statuses.map((o) => [o.key, o.label])]));
+  const pathInput = el("input");
+  pathInput.type = "search";
+  pathInput.placeholder = "/path…";
+  pathInput.value = S.exFilter.path || "";
+  pathInput.setAttribute("aria-label", "Filter by path");
+  pathInput.dataset.focusKey = "ex-filter:path";
+  pathInput.addEventListener("input", () => { S.exFilter.path = pathInput.value; want("right"); });
+  const sigCheck = el("input");
+  sigCheck.type = "checkbox";
+  sigCheck.checked = !!S.exFilter.has_signal;
+  sigCheck.dataset.focusKey = "ex-filter:has_signal";
+  sigCheck.addEventListener("change", () => { S.exFilter.has_signal = sigCheck.checked; want("right"); });
+  const sigLabel = add(el("label", "ex-check"), sigCheck, document.createTextNode(" Signals"));
+  add(
+    bar,
+    select("Host", "host", [["all", "Any"], ...opts.hosts.map((h) => [h, h])]),
+    select("Method", "method", [["all", "Any"], ...opts.methods.map((m) => [m, m])]),
+    select("Status", "status", [["all", "Any"], ...opts.statuses.map((o) => [o.key, o.label])]),
+    select("Principal", "principal", [["all", "Any"], ...opts.principals.map((p) => [p, p])]),
+    add(el("label", "", "Path "), pathInput),
+    sigLabel,
+  );
   const shown = C.filterExchanges(all, S.exFilter).reverse();
   box.append(bar, el("p", "dim ex-count", C.exchangeCountLine(shown.length, all.length)), exchangeList(shown.slice(0, 500), "net-"));
   return box;
