@@ -143,6 +143,9 @@ pub struct SpawnReq {
     pub prerequisite: Option<DispatchPrerequisite>,
     /// Where the child works.
     pub workspace: Workspace,
+    /// When set, this verifier child is independently auditing a structured security finding (`fn-*`);
+    /// upon verdict settlement the runtime folds `SecurityOp::FindingVerify` into the mission journal.
+    pub verifying_finding: Option<String>,
 }
 
 /// Where a child works.
@@ -319,6 +322,30 @@ pub trait Orchestrator: Send + Sync {
         _surface: &str,
         _param_or_sink: &str,
     ) -> Vec<ferret_core::target::TargetFinding> {
+        Vec::new()
+    }
+    /// Look up prior-mission dead ends in the mission target's graph (optionally filtered to `surface`).
+    /// Empty when the mission has no target or on read error. Historical leads are unverified data.
+    fn target_dead_ends(
+        &self,
+        _session: &SessionId,
+        _surface: Option<&str>,
+    ) -> Vec<ferret_core::target::TargetDeadEnd> {
+        Vec::new()
+    }
+    /// Look up prior-mission risk-area dispositions in the mission target's graph matching `surface`.
+    fn target_dispositions_for_surface(
+        &self,
+        _session: &SessionId,
+        _surface: &str,
+    ) -> Vec<ferret_core::target::TargetDisposition> {
+        Vec::new()
+    }
+    /// Look up prior-mission dispositions in the mission target's graph that carry a `control_sha256` hash.
+    fn target_dispositions_with_control_hash(
+        &self,
+        _session: &SessionId,
+    ) -> Vec<ferret_core::target::TargetDisposition> {
         Vec::new()
     }
     /// The box of the mission of `session`, made ready to be used. The errors are the sentences the box
@@ -766,7 +793,12 @@ mod tests {
         let r = rig("lead", false, true);
         assert!(validate_dispatch_prerequisite(&r.shared, true, None, 100).is_err());
         assert_eq!(validate_dispatch_prerequisite(&r.shared, false, None, 100).unwrap(), None);
-        r.model_op(LedgerOp::ClaimAdd { text: "fixture credential observed".into(), assets: Vec::new() });
+        r.model_op(LedgerOp::ClaimAdd {
+            text: "fixture credential observed".into(),
+            assets: Vec::new(),
+            branches_from: Vec::new(),
+            challenges: Vec::new(),
+        });
         r.model_op(LedgerOp::EvidenceAdd(EvidenceInput {
             claim: "c1".into(),
             kind: EvidenceKind::Execution,
@@ -854,7 +886,12 @@ mod tests {
         for (pack, role_name) in [("redteam", "op_judge"), ("ctf", "flag_judge")] {
             let role = packs.role(Some(pack), Some(role_name)).unwrap().clone();
             let r = rig_with(role, true, true, AgentsCfg::default());
-            r.model_op(LedgerOp::ClaimAdd { text: "candidate reaches target".into(), assets: Vec::new() });
+            r.model_op(LedgerOp::ClaimAdd {
+                text: "candidate reaches target".into(),
+                assets: Vec::new(),
+                branches_from: Vec::new(),
+                challenges: Vec::new(),
+            });
             let h = r.output("verified oracle receipt output\n", "oracle_check", ToolClass::Exec);
             let res = r
                 .call(
@@ -872,7 +909,12 @@ mod tests {
             assert_eq!(res.status, ferret_core::event::ToolStatus::Ok, "{pack}/{role_name}: {}", res.text);
             assert_eq!(r.shared.ledger().unwrap().evidence.len(), 1);
             for op in [
-                LedgerOp::ClaimAdd { text: "new claim".into(), assets: Vec::new() },
+                LedgerOp::ClaimAdd {
+                    text: "new claim".into(),
+                    assets: Vec::new(),
+                    branches_from: Vec::new(),
+                    challenges: Vec::new(),
+                },
                 LedgerOp::ClaimUpdate { id: "c1".into(), status: ClaimStatus::Supported, note: String::new() },
                 LedgerOp::Decision { text: "d".into(), reason: "r".into() },
                 LedgerOp::Security(ferret_core::security_state::SecurityOp::AssetUpsert {
@@ -910,7 +952,12 @@ mod tests {
         // A read-only verifier without `evidence` stays blocked from EvidenceAdd.
         let verifier_role = packs.role(Some("core"), Some("verifier")).unwrap().clone();
         let v = rig_with(verifier_role, true, true, AgentsCfg::default());
-        v.model_op(LedgerOp::ClaimAdd { text: "lead claim".into(), assets: Vec::new() });
+        v.model_op(LedgerOp::ClaimAdd {
+            text: "lead claim".into(),
+            assets: Vec::new(),
+            branches_from: Vec::new(),
+            challenges: Vec::new(),
+        });
         let ev = LedgerOp::EvidenceAdd(EvidenceInput {
             claim: "c1".into(),
             kind: EvidenceKind::Static,
@@ -934,7 +981,12 @@ mod tests {
             .append(
                 &SessionId::from("s-lead"),
                 false,
-                LedgerOp::ClaimAdd { text: "lead claim".into(), assets: Vec::new() },
+                LedgerOp::ClaimAdd {
+                    text: "lead claim".into(),
+                    assets: Vec::new(),
+                    branches_from: Vec::new(),
+                    challenges: Vec::new(),
+                },
                 &|_| Ok(()),
             )
             .unwrap();

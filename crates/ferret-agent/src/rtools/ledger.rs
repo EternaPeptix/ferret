@@ -467,12 +467,16 @@ impl Tool for Note {
     fn spec(&self) -> ToolSpec {
         spec(
             "note",
-            "Record a decision or a dead end so that it stays known for the rest of the mission. A decision: `text` is what was decided and `why` is the reason. A dead end: `text` is what was tried and `why` is what showed it does not work. Recorded dead ends are shown back to you so the same thing is not tried twice.",
+            "Record a decision or a dead end so that it stays known for the rest of the mission. A decision: `text` is what was decided and `why` is the reason. A dead end: `text` is what was tried and `why` is what showed it does not work (optionally tagging `surface`, `parent_claim`, `failed_assumption`, and `remaining_gap` so future agents on that surface start from where you left off). Recorded dead ends are shown back to you so the same thing is not tried twice.",
             ToolClass::State,
             &[
                 req("kind", "string", "What is being recorded.").one_of(&["decision", "dead_end"]),
                 req("text", "string", "What was decided, or what was tried."),
                 req("why", "string", "The reason, or what showed that it does not work."),
+                opt("surface", "string", "Optional (dead_end): asset ID, endpoint, or surface locator this dead end belongs to."),
+                opt("parent_claim", "string", "Optional (dead_end): claim ID (for example c1) this dead end arose from."),
+                opt("failed_assumption", "string", "Optional (dead_end): the specific assumption that failed."),
+                opt("remaining_gap", "string", "Optional (dead_end): what remains untested or what could still reopen this surface."),
             ],
         )
     }
@@ -480,8 +484,19 @@ impl Tool for Note {
         let text = str_arg(args, "text").unwrap_or("").to_string();
         let why = str_arg(args, "why").unwrap_or("").to_string();
         let dead_end = str_arg(args, "kind") == Some("dead_end");
-        let op =
-            if dead_end { LedgerOp::DeadEnd { what: text, why } } else { LedgerOp::Decision { text, reason: why } };
+        let opt_trim = |key: &str| str_arg(args, key).map(str::trim).filter(|s| !s.is_empty()).map(str::to_string);
+        let op = if dead_end {
+            LedgerOp::DeadEnd {
+                what: text,
+                why,
+                surface: opt_trim("surface"),
+                parent_claim: opt_trim("parent_claim"),
+                failed_assumption: opt_trim("failed_assumption"),
+                remaining_gap: opt_trim("remaining_gap"),
+            }
+        } else {
+            LedgerOp::Decision { text, reason: why }
+        };
         match self.0.ledger_append(false, op) {
             Ok((_, state)) => {
                 if dead_end {
@@ -549,6 +564,8 @@ impl Tool for Claim {
                 opt("status", "string", "Optional status to set immediately after attaching evidence.").one_of(&["supported", "refuted", "withdrawn"]),
                 opt("note", "string", "One sentence explaining what the evidence shows, or why the claim is refuted/withdrawn."),
                 opt("assets", "array", "Optional: the assets (ids or locators of the security state) a new claim is about. The hosts of host, service and endpoint assets are the hosts the claim names.").items("string"),
+                opt("branches_from", "array", "Optional: prior claim or dead-end IDs (for example c1, x2) this new line of attack branches from.").items("string"),
+                opt("challenges", "array", "Optional: prior claim or coverage disposition IDs this new claim challenges or rebuts.").items("string"),
             ],
         )
     }
@@ -584,7 +601,10 @@ impl Tool for Claim {
         }
         let text = str_arg(args, "text").unwrap_or("").to_string();
         if text.trim().is_empty() {
-            return match shared.ledger_append(false, LedgerOp::ClaimAdd { text, assets: Vec::new() }) {
+            return match shared.ledger_append(
+                false,
+                LedgerOp::ClaimAdd { text, assets: Vec::new(), branches_from: Vec::new(), challenges: Vec::new() },
+            ) {
                 Ok(_) => unreachable!("empty claim text must be refused by ledger"),
                 Err(err) => ToolOutput::error(err),
             };
@@ -643,16 +663,25 @@ impl Tool for Claim {
             None
         };
 
-        let assets: Vec<String> = match args.get("assets") {
-            Some(Value::Array(a)) => {
-                a.iter().filter_map(|v| v.as_str()).map(|v| v.trim().to_string()).filter(|v| !v.is_empty()).collect()
+        let str_list = |key: &str| -> Vec<String> {
+            match args.get(key) {
+                Some(Value::Array(a)) => a
+                    .iter()
+                    .filter_map(|v| v.as_str())
+                    .map(|v| v.trim().to_string())
+                    .filter(|v| !v.is_empty())
+                    .collect(),
+                _ => Vec::new(),
             }
-            _ => Vec::new(),
         };
-        let (_, mut state) = match shared.ledger_append(false, LedgerOp::ClaimAdd { text, assets }) {
-            Ok(ok) => ok,
-            Err(err) => return ToolOutput::error(err),
-        };
+        let assets = str_list("assets");
+        let branches_from = str_list("branches_from");
+        let challenges = str_list("challenges");
+        let (_, mut state) =
+            match shared.ledger_append(false, LedgerOp::ClaimAdd { text, assets, branches_from, challenges }) {
+                Ok(ok) => ok,
+                Err(err) => return ToolOutput::error(err),
+            };
         let (claim_id, claim_text) = state.claims.last().map(|c| (c.id.clone(), c.text.clone())).unwrap_or_default();
 
         let mut extra_lines = Vec::new();
@@ -1679,7 +1708,12 @@ mod tests {
             .append(
                 &ferret_core::ids::SessionId::from("s-lead"),
                 false,
-                LedgerOp::ClaimAdd { text: "the lead's claim".into(), assets: Vec::new() },
+                LedgerOp::ClaimAdd {
+                    text: "the lead's claim".into(),
+                    assets: Vec::new(),
+                    branches_from: Vec::new(),
+                    challenges: Vec::new(),
+                },
                 &|_| Ok(()),
             )
             .unwrap();
@@ -1727,9 +1761,21 @@ mod tests {
         let before = rig.shared.journal.as_ref().unwrap().read().unwrap();
         assert!(ok(&rig, "ledger", json!({})).await.contains("verify this mission"));
         for op in [
-            LedgerOp::ClaimAdd { text: "my finding".into(), assets: Vec::new() },
+            LedgerOp::ClaimAdd {
+                text: "my finding".into(),
+                assets: Vec::new(),
+                branches_from: Vec::new(),
+                challenges: Vec::new(),
+            },
             LedgerOp::Decision { text: "accept".into(), reason: "looks right".into() },
-            LedgerOp::DeadEnd { what: "try again".into(), why: "failed".into() },
+            LedgerOp::DeadEnd {
+                what: "try again".into(),
+                why: "failed".into(),
+                surface: None,
+                parent_claim: None,
+                failed_assumption: None,
+                remaining_gap: None,
+            },
         ] {
             assert!(rig.shared.ledger_append(false, op).unwrap_err().contains("read-only"));
         }
@@ -2005,5 +2051,44 @@ mod tests {
             assert!(spec.description.contains("line numbers are not needed"), "{}", spec.description);
             assert!(!spec.description.contains("out_read"), "{}", spec.description);
         }
+    }
+
+    #[tokio::test]
+    async fn note_dead_end_and_claim_record_lineage_fields() {
+        let rig = rig("lead", false, true);
+        ok(
+            &rig,
+            "claim",
+            json!({
+                "text": "POST /api/login accepts raw SQL in username",
+                "branches_from": ["c0"],
+                "challenges": ["cv-1234"],
+            }),
+        )
+        .await;
+        ok(
+            &rig,
+            "note",
+            json!({
+                "kind": "dead_end",
+                "text": "Single-quote SQLi payload in username",
+                "why": "Parameter binding escaped quotes",
+                "surface": "POST /api/login",
+                "parent_claim": "c1",
+                "failed_assumption": "Assumed string interpolation in auth.rs",
+                "remaining_gap": "Second-order query in audit logger not yet tested",
+            }),
+        )
+        .await;
+        let state = rig.shared.ledger().unwrap();
+        assert_eq!(state.claims.len(), 1);
+        assert_eq!(state.claims[0].branches_from, vec!["c0"]);
+        assert_eq!(state.claims[0].challenges, vec!["cv-1234"]);
+        assert_eq!(state.dead_ends.len(), 1);
+        let d = &state.dead_ends[0];
+        assert_eq!(d.surface.as_deref(), Some("POST /api/login"));
+        assert_eq!(d.parent_claim.as_deref(), Some("c1"));
+        assert_eq!(d.failed_assumption.as_deref(), Some("Assumed string interpolation in auth.rs"));
+        assert_eq!(d.remaining_gap.as_deref(), Some("Second-order query in audit logger not yet tested"));
     }
 }

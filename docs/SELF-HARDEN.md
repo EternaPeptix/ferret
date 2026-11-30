@@ -1,0 +1,78 @@
+# Self-Hardening Loop ("Ferret on Ferret")
+
+`tools/self-harden.py` runs bounded, diff-triggered or full security audits of Ferret's own security-critical crates using Ferret's `vr` pack and SARIF 2.1.0 export.
+
+## Audit surfaces
+
+The runner defines four internal security boundaries:
+
+| Surface | Primary paths | Security focus |
+| --- | --- | --- |
+| `ferret-net` | `crates/ferret-net/src/{proxy,policy,capture,inject,rewrite,tls,analyze}.rs` | Egress proxy parsing, host/IP/CIDR scope and exclude enforcement, private-IP denial, credential injection isolation, live rewrite framing, post-redaction capture |
+| `ferret-tools` | `crates/ferret-tools/src/{sandbox,boxctl,boxfs,bash,files,fstools,http,mcp,oast,mail}.rs` | Seatbelt & Bubblewrap confinement, pinned descriptor mounts, credential-store hiding, Docker `boxctl` firewall/seccomp isolation, command and path traversal guards |
+| `ferret-core` | `crates/ferret-core/src/{tagsafe,sanitize,creds,journal,ledger,security_state,sarif,target,config}.rs` | Prompt-boundary `tagsafe` escaping, default-on secret scrubbing, `0600`/`O_NOFOLLOW` key loading, sealed journal folding, guard-staleness path containment, `EvidenceGrade::Run` boundaries |
+| `ferret-daemon` | `crates/ferret-daemon/src/{auth,api,fsview,upload,signal,signal_guests,serve,watch}.rs` | Loopback `Host`/`Origin` CSRF gates, bearer/login-code auth & rate limiting, `/healthz` proof-of-possession, workspace file/upload confinement, Signal allowlists & isolated guest chat |
+
+List all surfaces (or emit JSON):
+
+```sh
+python3 -B tools/self-harden.py --list-surfaces
+python3 -B tools/self-harden.py --list-surfaces --json
+```
+
+## Planning a wave (`--dry-run`)
+
+`--dry-run` (the default when neither `--list-surfaces` nor `--run` is passed) prints the exact `ferret target`, `ferret run --pack vr` (or `ferret watch`), and `ferret sarif` commands without requiring a running daemon or live model:
+
+```sh
+# Full plan across all four security surfaces
+python3 -B tools/self-harden.py --dry-run
+
+# Diff-triggered plan: audit only surfaces touched since origin/main
+python3 -B tools/self-harden.py --dry-run --diff-base origin/main
+
+# Restrict to specific surfaces and emit JSON
+python3 -B tools/self-harden.py --dry-run --surface ferret-daemon --surface ferret-net --json
+
+# Plan a single `ferret watch` wave instead of `ferret run`
+python3 -B tools/self-harden.py --dry-run --mode watch --diff-base HEAD~1
+```
+
+If `--diff-base` finds no modified files in any security surface, the plan marks `"skipped": true` and `--run` exits cleanly without spawning a mission.
+
+## Running an audit wave (`--run`)
+
+Prerequisites:
+1. Configure `~/.ferret/config.toml` with `[network] mode = "deny_all"` (local code audit needs zero outbound network access) and your local or hosted model profile.
+2. Start the daemon (`ferret up`) and confirm `ferret status` shows a reachable model.
+
+Run a bounded self-hardening wave and export SARIF 2.1.0 (sanitized by default):
+
+```sh
+python3 -B tools/self-harden.py --run --diff-base origin/main --max-steps 40
+```
+
+Or run continuously on git changes and guard-staleness invalidations with `ferret watch`:
+
+```sh
+ferret target add ferret-self-harden --notes "Ferret self-hardening audit"
+ferret watch --target ferret-self-harden -w /path/to/loom --pack vr --every 6h --on-git-change --max-waves 4
+```
+
+## Reviewing results
+
+Inspect verified findings and compute efficiency after any wave:
+
+```sh
+ferret findings last --verified-only
+ferret findings last --coverage
+ferret score last
+```
+
+The exported SARIF report defaults to `target/self-harden/findings.sarif` (gitignored) and is redacted by default via `ferret_core::sanitize`.
+
+## Offline unit tests
+
+```sh
+python3 -B tools/self-harden.test.py
+```

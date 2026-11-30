@@ -26,4 +26,5 @@ pub mod signal;
 mod signal_guests;
 pub mod ui;
 pub mod upload;
+pub mod watch;
 pub mod wire;

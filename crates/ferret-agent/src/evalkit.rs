@@ -702,6 +702,51 @@ pub fn table(outcomes: &[Outcome]) -> String {
     out
 }
 
+/// Companion compute-efficiency table over the same outcomes: uncached prompt tokens, completion
+/// tokens, verified findings, and verified findings per 1M uncached prompt tokens. Leaves the
+/// 10-column [`table`] layout unchanged.
+pub fn efficiency_table(outcomes: &[Outcome]) -> String {
+    let mut rows: Vec<Vec<String>> = vec![vec![
+        "scenario".into(),
+        "uncached prompt".into(),
+        "completion".into(),
+        "verified findings".into(),
+        "findings / 1M uncached".into(),
+    ]];
+    for o in outcomes {
+        let rate = o
+            .mission
+            .verified_findings_per_1m_uncached()
+            .map(|r| format!("{r:.2}"))
+            .unwrap_or_else(|| "-".to_string());
+        rows.push(vec![
+            o.scenario.clone(),
+            o.mission.uncached_prompt_tokens().to_string(),
+            o.mission.completion_tokens_total.to_string(),
+            o.mission.verified_findings.to_string(),
+            rate,
+        ]);
+    }
+    let columns = rows.iter().map(Vec::len).max().unwrap_or(0);
+    let widths: Vec<usize> = (0..columns)
+        .map(|c| rows.iter().filter_map(|r| r.get(c)).map(|cell| cell.chars().count()).max().unwrap_or(0))
+        .collect();
+    let mut out = String::new();
+    for row in &rows {
+        let mut line = String::new();
+        for (cell, width) in row.iter().zip(&widths) {
+            if !line.is_empty() {
+                line.push_str("  ");
+            }
+            line.push_str(cell);
+            line.extend(std::iter::repeat_n(' ', width.saturating_sub(cell.chars().count())));
+        }
+        out.push_str(line.trim_end());
+        out.push('\n');
+    }
+    out
+}
+
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod tests {
@@ -752,7 +797,7 @@ mod tests {
     /// Strip byte-length-dependent MockServer token estimates while verifying they were recorded.
     fn behavioural(c: &Scorecard) -> Scorecard {
         assert!(c.steps == 0 || c.prompt_tokens_total > 0, "expected prompt_tokens_total > 0 on {c:?}");
-        Scorecard { prompt_tokens_total: 0, cached_tokens_total: 0, ..c.clone() }
+        Scorecard { prompt_tokens_total: 0, cached_tokens_total: 0, completion_tokens_total: 0, ..c.clone() }
     }
 
     #[tokio::test]
@@ -1011,5 +1056,25 @@ gives_up  budget_exhausted  no      1         5      -          12     3 (25%)  
 ";
         assert_eq!(table(&outcomes), expected);
         assert_eq!(table(&[]).lines().count(), 1, "the header alone");
+    }
+
+    #[test]
+    fn efficiency_table_surfaces_uncached_tokens_and_verified_findings_rate() {
+        let mut c1 = card(8, Some(6), 8, 0, (1, 0), 0, (1, 0), 0);
+        c1.prompt_tokens_total = 1_500_000;
+        c1.cached_tokens_total = 500_000;
+        c1.completion_tokens_total = 25_000;
+        c1.verified_findings = 2;
+        let outcomes = [Outcome {
+            scenario: "vr_audit".into(),
+            end: TurnEndReason::Finished,
+            solved: true,
+            sessions: 3,
+            lead: c1.clone(),
+            mission: c1,
+        }];
+        let rendered = efficiency_table(&outcomes);
+        assert!(rendered.contains("uncached prompt") && rendered.contains("findings / 1M uncached"), "{rendered}");
+        assert!(rendered.contains("1000000") && rendered.contains("25000") && rendered.contains("2.00"), "{rendered}");
     }
 }

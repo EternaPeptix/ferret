@@ -105,7 +105,7 @@ revises or withdraws them via `finding_update` (keeping a per-update `revisions`
 Export or inspect any mission's active findings and per-surface coverage provenance (OASIS SARIF 2.1.0,
 compatible with GitHub Code Scanning `upload-sarif` and ASPM tools):
 
-- CLI inspect: `ferret findings <session|mission> [-a/--all] [--severity <critical|high|medium|low|info>] [--json]`
+- CLI inspect: `ferret findings <session|mission> [-a/--all] [--severity <critical|high|medium|low|info>] [--verified-only] [--json]`
 - CLI export: `ferret sarif <session|mission> [-o findings.sarif] [--include-secrets] [--repo-name owner/repo --repo-uri ... --commit ... --branch ... --git-ref ...]`
 - HTTP API: `GET /api/missions/{id}/sarif?sanitize=true` (`sanitize` defaults to `true`, scrubbing sensitive headers, active rewrite secrets, and high-confidence credential/token patterns; pass `?sanitize=false` or `--include-secrets` to opt out)
 - Deterministic advisory rendering (`ferret_core::advisory::render_advisory`): renders active or selected `fn-...` findings into GitHub Security Advisory Markdown (`AdvisoryFormat::GhsaMarkdown`) or Apache Software Foundation plain-text email (`AdvisoryFormat::AsfPlain`) with default-on secret scrubbing across prose, URLs, diffs, attested evidence quotes, and bounded `poc_handle` blob excerpts.
@@ -417,6 +417,15 @@ and post-restart open-blocker reminders) and can answer or steer missions direct
   `action_pack`, refused before directory creation if inside `<ferret home>` or its copies folder) with the
   verbatim guest note fenced as untrusted reference context, while `"reply"` sends only the suggested reply
   and all other text (including `"don't ..."`, `"doing ..."`, `"done"`) relays verbatim to the guest.
+
+## Research lineage, per-finding verification, guard staleness & continuous sweeps
+
+- **Branchable research lineage & dead-end propagation:** `LedgerOp::DeadEnd` and `TargetDeadEnd` record optional `surface`, `parent_claim`, `failed_assumption`, and `remaining_gap` metadata, while `LedgerOp::ClaimAdd` / `Claim` record `branches_from` and `challenges` references (all additive with `#[serde(default)]` for backward compatibility). Prior surface dead ends are surfaced via `TargetStore::dead_ends_for_surface` and injected into child briefs as unverified leads (escaped through `tagsafe` and never promoted to `EvidenceGrade::Run`).
+- **Async per-finding verification (`VerificationStatus`):** Active `fn-*` findings track `verification_status` (`unverified` by default, `verified`, or `refuted`) alongside `verified_by`, `verified_at_ms`, and `verification_notes`, updated via `SecurityOp::FindingVerify` (`finding_verify`, requiring a nonblank note for `refuted` and recording a `FindingRevision` audit entry). `ferret findings` displays the `VERIF` column and supports `--verified-only`; SARIF 2.1.0 exports carry `verificationStatus` / `properties.ferret.*` (sanitized by default) and mark active `refuted` findings with SARIF `suppressions`.
+- **Guard-staleness anchoring on `ruled_out` controls:** `ruled_out` coverage dispositions and target-graph `Disposition` entries may anchor `control_sha256` and `control_commit` (plus `control_location`). `SecurityState::check_ruled_out_staleness` and `check_location_staleness` recompute hashes strictly inside the canonical workspace root (rejecting path traversal or symlink escapes) and flag `missing` or `hash_mismatch` controls for re-verification.
+- **Scorecard compute-efficiency telemetry:** `Scorecard` tracks `completion_tokens_total`, `uncached_prompt_tokens()`, `verified_findings`, and `verified_findings_per_1m_uncached()` while preserving the 10-column `COLUMNS` table layout; `ferret score` prints an `Efficiency:` summary line and emits an `efficiency` object alongside `ScoreView` in `--json`.
+- **Continuous / diff-triggered sweeps (`ferret watch`) & self-hardening:** `ferret watch --target <name> -w <workspace> [--pack vr] [--every 6h] [--on-git-change] [--max-waves N] [--once] [--model <profile>] [--json]` runs bounded waves through the authenticated daemon API, skipping unchanged runs under `--on-git-change` unless git HEAD changed, a `ruled_out` control became stale, `--once` is set, or it is the initial wave. For auditing Ferret's own security crates, see `tools/self-harden.py` and `docs/SELF-HARDEN.md`.
+
 
 
 

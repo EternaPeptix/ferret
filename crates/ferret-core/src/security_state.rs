@@ -46,7 +46,9 @@
 use crate::ledger::LedgerState;
 use crate::SessionId;
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
+use std::path::{Path, PathBuf};
 
 pub const MAX_ATTEMPTS: usize = 6;
 pub const MAX_RECORDS: usize = 10_000;
@@ -153,6 +155,10 @@ pub struct SurfaceCoverageHistory {
     pub reason: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub evidence: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub control_sha256: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub control_commit: Option<String>,
     pub session: SessionId,
     pub n: u64,
 }
@@ -175,12 +181,61 @@ pub struct SurfaceCoverage {
     pub reason: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub evidence: Vec<String>,
+    /// Optional lowercase 64-hex SHA-256 of the file referenced by `location` when `ruled_out` was recorded.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub control_sha256: Option<String>,
+    /// Optional git commit hash at which the `ruled_out` control was verified.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub control_commit: Option<String>,
     pub recorded_by: SessionId,
     pub updated_by: SessionId,
     pub created_n: u64,
     pub updated_n: u64,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub history: Vec<SurfaceCoverageHistory>,
+}
+
+/// Why a `ruled_out` control's recorded file digest no longer matches the workspace.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StalenessReason {
+    Missing,
+    HashMismatch,
+}
+
+impl StalenessReason {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            StalenessReason::Missing => "missing",
+            StalenessReason::HashMismatch => "hash_mismatch",
+        }
+    }
+}
+
+/// Result of checking a single file-anchored control against a workspace root.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LocationStaleness {
+    pub file_path: String,
+    pub reason: StalenessReason,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub current_sha256: Option<String>,
+}
+
+/// A `ruled_out` coverage entry whose backing control file changed or disappeared in the workspace.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StaleControl {
+    pub coverage_id: String,
+    pub surface: String,
+    pub risk_area: String,
+    pub control: String,
+    pub location: String,
+    pub file_path: String,
+    pub recorded_sha256: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub current_sha256: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub control_commit: Option<String>,
+    pub reason: StalenessReason,
 }
 
 /// Canonical content ID for a `(surface, risk_area)` coverage entry (case-insensitive, trimmed).
@@ -284,6 +339,26 @@ impl FindingStatus {
         match self {
             FindingStatus::Active => "active",
             FindingStatus::Withdrawn => "withdrawn",
+        }
+    }
+}
+
+/// Independent verification verdict on a structured finding (`fn-*`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum VerificationStatus {
+    #[default]
+    Unverified,
+    Verified,
+    Refuted,
+}
+
+impl VerificationStatus {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            VerificationStatus::Unverified => "unverified",
+            VerificationStatus::Verified => "verified",
+            VerificationStatus::Refuted => "refuted",
         }
     }
 }
@@ -521,6 +596,194 @@ fn validate_out_handle(handle: &str, name: &str) -> Result<(), String> {
         ));
     }
     Ok(())
+}
+
+/// Validate and normalize a 64-character hexadecimal SHA-256 digest.
+pub fn validate_sha256_hex(raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim();
+    if trimmed.len() != 64 || !trimmed.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err(format!(
+            "Invalid `control_sha256` `{trimmed}`; expected a 64-character hexadecimal SHA-256 digest."
+        ));
+    }
+    Ok(trimmed.to_ascii_lowercase())
+}
+
+/// Validate and normalize a 7 to 64 character hexadecimal git commit hash.
+pub fn validate_git_commit(raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim();
+    if !(7..=64).contains(&trimmed.len()) || !trimmed.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err(format!(
+            "Invalid `control_commit` `{trimmed}`; expected a 7 to 64 character hexadecimal git commit hash."
+        ));
+    }
+    Ok(trimmed.to_ascii_lowercase())
+}
+
+fn is_line_or_range_spec(s: &str) -> bool {
+    if s.is_empty() {
+        return false;
+    }
+    if s.bytes().all(|b| b.is_ascii_digit()) {
+        return true;
+    }
+    if let Some((a, b)) = s.split_once('-') {
+        return !a.is_empty()
+            && !b.is_empty()
+            && a.bytes().all(|c| c.is_ascii_digit())
+            && b.bytes().all(|c| c.is_ascii_digit());
+    }
+    false
+}
+
+/// Extract and validate a repo-relative POSIX file path from a coverage `location` string,
+/// stripping optional trailing `:line`, `:start-end`, or `:line:col` suffixes.
+/// Returns `None` for non-relative paths, path traversal (`..`), URIs, or strings with whitespace.
+pub fn extract_relative_location_path(location: &str) -> Option<String> {
+    let trimmed = location.trim();
+    if trimmed.is_empty()
+        || trimmed.contains("://")
+        || trimmed.chars().any(|c| c.is_whitespace() || c.is_control())
+    {
+        return None;
+    }
+    let mut base = trimmed;
+    for _ in 0..2 {
+        let Some((left, right)) = base.rsplit_once(':') else {
+            break;
+        };
+        if is_line_or_range_spec(right) && !left.is_empty() {
+            base = left;
+        } else {
+            break;
+        }
+    }
+    validate_relative_posix_path(base).ok()
+}
+
+fn resolve_within_root(canon_root: &Path, rel: &str) -> Result<Option<PathBuf>, String> {
+    let mut cur = canon_root.to_path_buf();
+    let parts: Vec<&str> = rel.split('/').filter(|s| !s.is_empty()).collect();
+    for (idx, part) in parts.iter().enumerate() {
+        cur.push(part);
+        match std::fs::symlink_metadata(&cur) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() {
+                    match std::fs::canonicalize(&cur) {
+                        Ok(target) => {
+                            if !target.starts_with(canon_root) {
+                                return Err(format!("Location `{rel}` resolves outside workspace root via symlink."));
+                            }
+                            cur = target;
+                        }
+                        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                            if let Ok(link_target) = std::fs::read_link(&cur) {
+                                if link_target.is_absolute()
+                                    || link_target
+                                        .components()
+                                        .any(|c| matches!(c, std::path::Component::ParentDir))
+                                {
+                                    return Err(format!(
+                                        "Location `{rel}` traverses outside workspace root via symlink."
+                                    ));
+                                }
+                            }
+                            return Ok(None);
+                        }
+                        Err(e) => return Err(format!("Cannot inspect `{rel}`: {e}")),
+                    }
+                } else if idx + 1 == parts.len() {
+                    let canon =
+                        std::fs::canonicalize(&cur).map_err(|e| format!("Cannot canonicalize `{rel}`: {e}"))?;
+                    if !canon.starts_with(canon_root) {
+                        return Err(format!("Location `{rel}` resolves outside workspace root."));
+                    }
+                    return Ok(Some(canon));
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(format!("Cannot inspect `{rel}`: {e}")),
+        }
+    }
+    if cur.starts_with(canon_root) {
+        Ok(Some(cur))
+    } else {
+        Err(format!("Location `{rel}` resolves outside workspace root."))
+    }
+}
+
+fn sha256_file_hex(path: &Path) -> Result<String, String> {
+    use std::io::Read;
+    let mut file = std::fs::File::open(path).map_err(|e| format!("Cannot read `{}`: {e}", path.display()))?;
+    let mut hasher = Sha256::new();
+    let mut buf = [0u8; 16_384];
+    loop {
+        let n = file.read(&mut buf).map_err(|e| format!("Cannot hash `{}`: {e}", path.display()))?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+    }
+    Ok(hex::encode(hasher.finalize()))
+}
+
+/// Resolve `location` strictly inside `workspace_root` (rejecting path traversal and symlinks that
+/// escape `workspace_root`) and return `(normalized_relative_path, sha256_hex)`.
+pub fn hash_control_location(workspace_root: &Path, location: &str) -> Result<(String, String), String> {
+    let rel = extract_relative_location_path(location).ok_or_else(|| {
+        format!("Location `{location}` is not a safe repo-relative file path inside the workspace.")
+    })?;
+    let canon_root = std::fs::canonicalize(workspace_root)
+        .map_err(|e| format!("Cannot resolve workspace root `{}`: {e}", workspace_root.display()))?;
+    let Some(canon_file) = resolve_within_root(&canon_root, &rel)? else {
+        return Err(format!("Control file `{rel}` does not exist under workspace root."));
+    };
+    if !canon_file.is_file() {
+        return Err(format!("Control path `{rel}` is not a regular file."));
+    }
+    let digest = sha256_file_hex(&canon_file)?;
+    Ok((rel, digest))
+}
+
+/// Check whether `location` inside `workspace_root` still matches `recorded_sha256`.
+/// Rejects path traversal and symlink escapes with `Err(...)` without reading outside `workspace_root`.
+/// Returns `Ok(None)` when the current file bytes match `recorded_sha256`, or `Ok(Some(LocationStaleness))`
+/// when the file is missing or its SHA-256 differs.
+pub fn check_location_staleness(
+    workspace_root: &Path,
+    location: &str,
+    recorded_sha256: &str,
+) -> Result<Option<LocationStaleness>, String> {
+    let expected = validate_sha256_hex(recorded_sha256)?;
+    let rel = extract_relative_location_path(location).ok_or_else(|| {
+        format!("Location `{location}` is not a safe repo-relative file path inside the workspace.")
+    })?;
+    let canon_root = std::fs::canonicalize(workspace_root)
+        .map_err(|e| format!("Cannot resolve workspace root `{}`: {e}", workspace_root.display()))?;
+    let Some(canon_file) = resolve_within_root(&canon_root, &rel)? else {
+        return Ok(Some(LocationStaleness {
+            file_path: rel,
+            reason: StalenessReason::Missing,
+            current_sha256: None,
+        }));
+    };
+    if !canon_file.is_file() {
+        return Ok(Some(LocationStaleness {
+            file_path: rel,
+            reason: StalenessReason::Missing,
+            current_sha256: None,
+        }));
+    }
+    let current = sha256_file_hex(&canon_file)?;
+    if current == expected {
+        Ok(None)
+    } else {
+        Ok(Some(LocationStaleness {
+            file_path: rel,
+            reason: StalenessReason::HashMismatch,
+            current_sha256: Some(current),
+        }))
+    }
 }
 
 /// Input payload for recording a new structured security finding (`finding_record`).
@@ -911,7 +1174,7 @@ pub struct FindingUpdateInput {
     pub withdrawn_reason: Option<String>,
 }
 
-/// Audit trail entry recorded whenever a [`Finding`] is revised or withdrawn.
+/// Audit trail entry recorded whenever a [`Finding`] is revised, verified, or withdrawn.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FindingRevision {
     pub reason: String,
@@ -919,6 +1182,8 @@ pub struct FindingRevision {
     pub previous_severity: FindingSeverity,
     pub previous_confidence: FindingConfidence,
     pub previous_status: FindingStatus,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub previous_verification_status: Option<VerificationStatus>,
     pub session: SessionId,
     pub n: u64,
 }
@@ -982,6 +1247,14 @@ pub struct Finding {
     pub status: FindingStatus,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub withdrawn_reason: Option<String>,
+    #[serde(default)]
+    pub verification_status: VerificationStatus,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub verified_by: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub verification_notes: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub verified_at_ms: Option<u64>,
     pub recorded_by: SessionId,
     pub updated_by: SessionId,
     pub created_n: u64,
@@ -1267,6 +1540,10 @@ pub enum SecurityOp {
         evidence: Vec<String>,
         #[serde(default)]
         asset: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        control_sha256: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        control_commit: Option<String>,
     },
     CoverageUpdate {
         id: String,
@@ -1279,12 +1556,26 @@ pub enum SecurityOp {
         reason: Option<String>,
         #[serde(default)]
         evidence: Vec<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        control_sha256: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        control_commit: Option<String>,
     },
     FindingRecord {
         finding: Box<FindingInput>,
     },
     FindingUpdate {
         update: Box<FindingUpdateInput>,
+    },
+    FindingVerify {
+        id: String,
+        status: VerificationStatus,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        verifier: Option<String>,
+        #[serde(default)]
+        note: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        ts_ms: Option<u64>,
     },
     CrashRecord {
         signature: CrashSignature,
@@ -1442,12 +1733,15 @@ fn clean_code_opt(value: Option<&str>) -> Option<String> {
 
 type EvidenceCheck<'a> = &'a dyn Fn(&[String], bool) -> Result<(), String>;
 
+#[allow(clippy::too_many_arguments)]
 fn validate_surface_coverage_fields(
     outcome: SurfaceOutcome,
     control: Option<&str>,
     location: Option<&str>,
     reason: Option<&str>,
     evidence_ids: &[String],
+    control_sha256: Option<&str>,
+    control_commit: Option<&str>,
     check_evidence: EvidenceCheck<'_>,
 ) -> Result<(), String> {
     if let Some(c) = control.filter(|s| !s.is_empty()) {
@@ -1458,6 +1752,12 @@ fn validate_surface_coverage_fields(
     }
     if let Some(r) = reason.filter(|s| !s.is_empty()) {
         prose(r, "coverage reason", 4096)?;
+    }
+    if let Some(sha) = control_sha256.filter(|s| !s.trim().is_empty()) {
+        validate_sha256_hex(sha)?;
+    }
+    if let Some(commit) = control_commit.filter(|s| !s.trim().is_empty()) {
+        validate_git_commit(commit)?;
     }
     let has_control = control.is_some_and(|s| !s.trim().is_empty());
     let has_location = location.is_some_and(|s| !s.trim().is_empty());
@@ -1647,6 +1947,7 @@ impl SecurityOp {
             SecurityOp::CoverageUpdate { .. } => "coverage_update",
             SecurityOp::FindingRecord { .. } => "finding_record",
             SecurityOp::FindingUpdate { .. } => "finding_update",
+            SecurityOp::FindingVerify { .. } => "finding_verify",
             SecurityOp::CrashRecord { .. } => "crash_record",
             SecurityOp::HypothesisOpen { .. } => "hypothesis_open",
             SecurityOp::HypothesisPriority { .. } => "hypothesis_priority",
@@ -1729,6 +2030,63 @@ impl SecurityState {
     /// Active (non-withdrawn) structured findings in deterministic ID order.
     pub fn active_findings(&self) -> Vec<&Finding> {
         self.findings.values().filter(|f| f.status == FindingStatus::Active).collect()
+    }
+
+    /// Active structured findings with [`VerificationStatus::Unverified`], in deterministic ID order.
+    pub fn unverified_findings(&self) -> Vec<&Finding> {
+        self.findings_by_verification(VerificationStatus::Unverified)
+    }
+
+    /// Active structured findings with [`VerificationStatus::Verified`], in deterministic ID order.
+    pub fn verified_findings(&self) -> Vec<&Finding> {
+        self.findings_by_verification(VerificationStatus::Verified)
+    }
+
+    /// Active structured findings with [`VerificationStatus::Refuted`], in deterministic ID order.
+    pub fn refuted_findings(&self) -> Vec<&Finding> {
+        self.findings_by_verification(VerificationStatus::Refuted)
+    }
+
+    /// Active structured findings matching a specific [`VerificationStatus`], in deterministic ID order.
+    pub fn findings_by_verification(&self, status: VerificationStatus) -> Vec<&Finding> {
+        self.findings
+            .values()
+            .filter(|f| f.status == FindingStatus::Active && f.verification_status == status)
+            .collect()
+    }
+
+    /// Inspect active `ruled_out` surface-coverage entries carrying a `control_sha256` and a
+    /// repo-relative `location`, hashing the current file bytes inside `workspace_root` and
+    /// returning entries whose backing file changed or disappeared (deterministic ID order).
+    /// Entries whose `location` attempts path traversal or escapes `workspace_root` via symlink
+    /// are rejected without reading outside `workspace_root`.
+    pub fn check_ruled_out_staleness(&self, workspace_root: &Path) -> Vec<StaleControl> {
+        let mut stale = Vec::new();
+        for entry in self.surface_coverage.values() {
+            if entry.outcome != SurfaceOutcome::RuledOut {
+                continue;
+            }
+            let (Some(recorded_sha256), Some(location)) =
+                (entry.control_sha256.as_deref(), entry.location.as_deref())
+            else {
+                continue;
+            };
+            if let Ok(Some(st)) = check_location_staleness(workspace_root, location, recorded_sha256) {
+                stale.push(StaleControl {
+                    coverage_id: entry.id.clone(),
+                    surface: entry.surface.clone(),
+                    risk_area: entry.risk_area.clone(),
+                    control: entry.control.clone().unwrap_or_default(),
+                    location: location.to_string(),
+                    file_path: st.file_path,
+                    recorded_sha256: recorded_sha256.to_ascii_lowercase(),
+                    current_sha256: st.current_sha256,
+                    control_commit: entry.control_commit.clone(),
+                    reason: st.reason,
+                });
+            }
+        }
+        stale
     }
 
     /// Cleared per-`(surface, risk_area)` entries (`no_issue_found` or `ruled_out`) that carry no
@@ -2129,7 +2487,18 @@ impl SecurityState {
                     CoverageDisposition::Untested => {}
                 }
             }
-            SecurityOp::CoverageRecord { surface, risk_area, outcome, control, location, reason, evidence: ev, asset: asset_id } => {
+            SecurityOp::CoverageRecord {
+                surface,
+                risk_area,
+                outcome,
+                control,
+                location,
+                reason,
+                evidence: ev,
+                asset: asset_id,
+                control_sha256,
+                control_commit,
+            } => {
                 text(surface, "coverage surface")?;
                 text(risk_area, "coverage risk area")?;
                 let id = surface_coverage_id(surface, risk_area);
@@ -2151,10 +2520,21 @@ impl SecurityState {
                     location.as_deref(),
                     reason.as_deref(),
                     ev,
+                    control_sha256.as_deref(),
+                    control_commit.as_deref(),
                     &evidence,
                 )?;
             }
-            SecurityOp::CoverageUpdate { id, outcome, control, location, reason, evidence: ev } => {
+            SecurityOp::CoverageUpdate {
+                id,
+                outcome,
+                control,
+                location,
+                reason,
+                evidence: ev,
+                control_sha256,
+                control_commit,
+            } => {
                 if !self.surface_coverage.contains_key(id) {
                     return Err(format!(
                         "Surface coverage `{id}` does not exist; query security_query view `coverage` before updating."
@@ -2166,6 +2546,8 @@ impl SecurityState {
                     location.as_deref(),
                     reason.as_deref(),
                     ev,
+                    control_sha256.as_deref(),
+                    control_commit.as_deref(),
                     &evidence,
                 )?;
             }
@@ -2408,6 +2790,32 @@ impl SecurityState {
                         next_endpoint.as_deref(),
                         next_locs,
                     )?;
+                }
+            }
+            SecurityOp::FindingVerify { id, status, verifier, note, ts_ms: _ } => {
+                let Some(existing) = self.findings.get(id) else {
+                    return Err(format!(
+                        "Finding `{id}` does not exist; query security_query view `findings` before verifying."
+                    ));
+                };
+                if existing.status != FindingStatus::Active {
+                    return Err(format!(
+                        "Finding `{id}` is withdrawn and cannot be verified; reactivate it with `finding_update` before verifying."
+                    ));
+                }
+                if let Some(v) = verifier.as_deref().filter(|s| !s.trim().is_empty()) {
+                    text(v, "finding verifier")?;
+                }
+                if *status == VerificationStatus::Refuted {
+                    if note.trim().is_empty() {
+                        return Err(
+                            "Verification status `refuted` requires a nonblank `note` stating the objections or refutation basis."
+                                .into(),
+                        );
+                    }
+                    prose(note, "verification note", 8192)?;
+                } else if !note.trim().is_empty() {
+                    prose(note, "verification note", 8192)?;
                 }
             }
             SecurityOp::CrashRecord { signature, attempt } => {
@@ -2681,7 +3089,18 @@ impl SecurityState {
                     a.coverage = disposition.clone();
                 }
             }
-            SecurityOp::CoverageRecord { surface, risk_area, outcome, control, location, reason, evidence, asset } => {
+            SecurityOp::CoverageRecord {
+                surface,
+                risk_area,
+                outcome,
+                control,
+                location,
+                reason,
+                evidence,
+                asset,
+                control_sha256,
+                control_commit,
+            } => {
                 let id = surface_coverage_id(surface, risk_area);
                 if self.surface_coverage.contains_key(&id) {
                     return;
@@ -2700,6 +3119,8 @@ impl SecurityState {
                         location: clean_opt(location.as_deref()),
                         reason: clean_opt(reason.as_deref()),
                         evidence: ev,
+                        control_sha256: control_sha256.as_deref().and_then(|s| validate_sha256_hex(s).ok()),
+                        control_commit: control_commit.as_deref().and_then(|s| validate_git_commit(s).ok()),
                         recorded_by: session.clone(),
                         updated_by: session.clone(),
                         created_n: n,
@@ -2708,7 +3129,16 @@ impl SecurityState {
                     },
                 );
             }
-            SecurityOp::CoverageUpdate { id, outcome, control, location, reason, evidence } => {
+            SecurityOp::CoverageUpdate {
+                id,
+                outcome,
+                control,
+                location,
+                reason,
+                evidence,
+                control_sha256,
+                control_commit,
+            } => {
                 if let Some(entry) = self.surface_coverage.get_mut(id) {
                     entry.history.push(SurfaceCoverageHistory {
                         outcome: entry.outcome,
@@ -2716,6 +3146,8 @@ impl SecurityState {
                         location: entry.location.clone(),
                         reason: entry.reason.clone(),
                         evidence: entry.evidence.clone(),
+                        control_sha256: entry.control_sha256.clone(),
+                        control_commit: entry.control_commit.clone(),
                         session: entry.updated_by.clone(),
                         n: entry.updated_n,
                     });
@@ -2726,6 +3158,8 @@ impl SecurityState {
                     let mut ev = Vec::new();
                     merge(&mut ev, evidence);
                     entry.evidence = ev;
+                    entry.control_sha256 = control_sha256.as_deref().and_then(|s| validate_sha256_hex(s).ok());
+                    entry.control_commit = control_commit.as_deref().and_then(|s| validate_git_commit(s).ok());
                     entry.updated_by = session.clone();
                     entry.updated_n = n;
                 }
@@ -2784,6 +3218,10 @@ impl SecurityState {
                         fingerprint: f.fingerprint(),
                         status: FindingStatus::Active,
                         withdrawn_reason: None,
+                        verification_status: VerificationStatus::Unverified,
+                        verified_by: None,
+                        verification_notes: Vec::new(),
+                        verified_at_ms: None,
                         recorded_by: session.clone(),
                         updated_by: session.clone(),
                         created_n: n,
@@ -2919,6 +3357,7 @@ impl SecurityState {
                         previous_severity: prev_severity,
                         previous_confidence: prev_confidence,
                         previous_status: prev_status,
+                        previous_verification_status: None,
                         session: session.clone(),
                         n,
                     });
@@ -2930,6 +3369,60 @@ impl SecurityState {
                         entry.endpoint.as_deref(),
                         &entry.code_locations,
                     );
+                    entry.updated_by = session.clone();
+                    entry.updated_n = n;
+                }
+            }
+            SecurityOp::FindingVerify { id, status, verifier, note, ts_ms } => {
+                if let Some(entry) = self.findings.get_mut(id) {
+                    if entry.status != FindingStatus::Active {
+                        return;
+                    }
+                    let prev_verification = entry.verification_status;
+                    let prev_verified_by = entry.verified_by.clone();
+                    let prev_verified_at_ms = entry.verified_at_ms;
+                    let trimmed_note = note.trim();
+                    entry.verification_status = *status;
+                    match status {
+                        VerificationStatus::Verified | VerificationStatus::Refuted => {
+                            entry.verified_by = clean_opt(verifier.as_deref())
+                                .or_else(|| (!session.as_str().is_empty()).then(|| session.as_str().to_string()));
+                            entry.verified_at_ms = *ts_ms;
+                        }
+                        VerificationStatus::Unverified => {
+                            entry.verified_by = None;
+                            entry.verified_at_ms = None;
+                        }
+                    }
+                    if !trimmed_note.is_empty() {
+                        entry.verification_notes.push(trimmed_note.to_string());
+                    }
+                    let mut updated_fields = vec!["verification_status".to_string()];
+                    if entry.verified_by != prev_verified_by {
+                        updated_fields.push("verified_by".to_string());
+                    }
+                    if !trimmed_note.is_empty() {
+                        updated_fields.push("verification_notes".to_string());
+                    }
+                    if entry.verified_at_ms != prev_verified_at_ms {
+                        updated_fields.push("verified_at_ms".to_string());
+                    }
+                    updated_fields.sort();
+                    updated_fields.dedup();
+                    entry.revisions.push(FindingRevision {
+                        reason: if trimmed_note.is_empty() {
+                            format!("verification status set to {}", status.as_str())
+                        } else {
+                            trimmed_note.to_string()
+                        },
+                        updated_fields,
+                        previous_severity: entry.severity,
+                        previous_confidence: entry.confidence,
+                        previous_status: entry.status,
+                        previous_verification_status: Some(prev_verification),
+                        session: session.clone(),
+                        n,
+                    });
                     entry.updated_by = session.clone();
                     entry.updated_n = n;
                 }
@@ -3100,7 +3593,16 @@ mod tests {
             },
         );
         assert!(l.security.mandatory_open().is_empty());
-        l.dead_ends.push(crate::ledger::DeadEnd { id: "x1".into(), what: "route".into(), why: "no auth".into(), n: 0 });
+        l.dead_ends.push(crate::ledger::DeadEnd {
+            id: "x1".into(),
+            what: "route".into(),
+            why: "no auth".into(),
+            surface: None,
+            parent_claim: None,
+            failed_assumption: None,
+            remaining_gap: None,
+            n: 0,
+        });
         let condition = Condition { kind: ConditionKind::Auth, value: id.clone() };
         apply(&mut l, SecurityOp::BlockedOn { target: "x1".into(), conditions: vec![condition.clone()] });
         assert!(l.security.newly_unlocked_at(100).is_empty());
@@ -3223,7 +3725,12 @@ mod tests {
             .append(
                 &session,
                 false,
-                LedgerOp::ClaimAdd { text: "scanner observed host".into(), assets: Vec::new() },
+                LedgerOp::ClaimAdd {
+                    text: "scanner observed host".into(),
+                    assets: Vec::new(),
+                    branches_from: Vec::new(),
+                    challenges: Vec::new(),
+                },
                 &|_| Ok(()),
             )
             .unwrap();
@@ -3355,6 +3862,8 @@ mod tests {
             reason: None,
             evidence: vec![],
             asset: Some(aid.clone()),
+            control_sha256: None,
+            control_commit: None,
         };
         assert!(l.validate(&LedgerOp::Security(bad_ruled_out), false).unwrap_err().contains("location"));
 
@@ -3368,6 +3877,8 @@ mod tests {
             reason: Some("  ".into()),
             evidence: vec![],
             asset: None,
+            control_sha256: None,
+            control_commit: None,
         };
         assert!(l.validate(&LedgerOp::Security(bad_na), false).unwrap_err().contains("reason"));
 
@@ -3380,6 +3891,8 @@ mod tests {
             reason: None,
             evidence: vec![],
             asset: None,
+            control_sha256: None,
+            control_commit: None,
         };
         assert!(l.validate(&LedgerOp::Security(bad_fu), false).unwrap_err().contains("reason"));
 
@@ -3393,6 +3906,8 @@ mod tests {
             reason: None,
             evidence: vec![],
             asset: None,
+            control_sha256: None,
+            control_commit: None,
         };
         assert!(l.validate(&LedgerOp::Security(bad_rep), false).is_err());
 
@@ -3406,6 +3921,8 @@ mod tests {
             reason: None,
             evidence: vec![],
             asset: None,
+            control_sha256: None,
+            control_commit: None,
         };
         assert!(l.validate(&LedgerOp::Security(bad_nif), false).is_err());
 
@@ -3421,6 +3938,8 @@ mod tests {
                 reason: Some("Need second user token to test cross-tenant refund.".into()),
                 evidence: vec![],
                 asset: Some(aid.clone()),
+                control_sha256: None,
+                control_commit: None,
             },
         );
         let id = surface_coverage_id("POST /api/refund", "IDOR");
@@ -3436,6 +3955,8 @@ mod tests {
             reason: Some("retested".into()),
             evidence: vec!["e1".into()],
             asset: None,
+            control_sha256: None,
+            control_commit: None,
         };
         let err = l.validate(&LedgerOp::Security(dup), false).unwrap_err();
         assert!(err.contains(&id) && err.contains("needs_follow_up") && err.contains("coverage_update"), "{err}");
@@ -3448,6 +3969,8 @@ mod tests {
             location: Some("src/billing/refund.rs:112".into()),
             reason: Some("Confirmed ownership check runs on every refund handler path.".into()),
             evidence: vec!["e1".into()],
+            control_sha256: None,
+            control_commit: None,
         };
         l.validate(&LedgerOp::Security(upd.clone()), false).unwrap();
         l.apply(&Entry {
@@ -3482,6 +4005,8 @@ mod tests {
                 reason: None,
                 evidence: vec!["e1".into()],
                 asset: None,
+                control_sha256: None,
+                control_commit: None,
             },
         );
         apply(
@@ -3495,6 +4020,8 @@ mod tests {
                 reason: Some("Health endpoint makes no outbound network requests.".into()),
                 evidence: vec![],
                 asset: None,
+                control_sha256: None,
+                control_commit: None,
             },
         );
         let counts = l.security.surface_coverage_counts();
@@ -3947,6 +4474,8 @@ mod tests {
                 reason: Some("checked code".into()),
                 evidence: vec!["e2".into()],
                 asset: None,
+                control_sha256: None,
+                control_commit: None,
             },
         );
         let cv_id = surface_coverage_id("POST /login", "SQLi");
@@ -3963,6 +4492,8 @@ mod tests {
                 location: Some("src/login.rs:10".into()),
                 reason: Some("verified dynamically".into()),
                 evidence: vec!["e3".into()],
+                control_sha256: None,
+                control_commit: None,
             },
         );
         assert!(l.security.unbacked_clears(&l.evidence).is_empty());
@@ -3980,6 +4511,8 @@ mod tests {
                 reason: Some("need second tenant".into()),
                 evidence: vec![],
                 asset: None,
+                control_sha256: None,
+                control_commit: None,
             },
         );
         assert!(l.security.has_open_coverage_gaps(&l.evidence));
@@ -4329,7 +4862,16 @@ mod tests {
         };
 
         // c1: dynamic Run evidence e1; c2: static Read evidence e2; c3: dynamic Run evidence e3.
-        push_op(&mut l, &mut next_n, LedgerOp::ClaimAdd { text: "SQLi on /api/users".into(), assets: vec![] });
+        push_op(
+            &mut l,
+            &mut next_n,
+            LedgerOp::ClaimAdd {
+                text: "SQLi on /api/users".into(),
+                assets: vec![],
+                branches_from: vec![],
+                challenges: vec![],
+            },
+        );
         push_op(
             &mut l,
             &mut next_n,
@@ -4348,7 +4890,16 @@ mod tests {
                 grade: Some(crate::event::EvidenceGrade::Run),
             }),
         );
-        push_op(&mut l, &mut next_n, LedgerOp::ClaimAdd { text: "Static note on /api/users".into(), assets: vec![] });
+        push_op(
+            &mut l,
+            &mut next_n,
+            LedgerOp::ClaimAdd {
+                text: "Static note on /api/users".into(),
+                assets: vec![],
+                branches_from: vec![],
+                challenges: vec![],
+            },
+        );
         push_op(
             &mut l,
             &mut next_n,
@@ -4367,7 +4918,16 @@ mod tests {
                 grade: Some(crate::event::EvidenceGrade::Read),
             }),
         );
-        push_op(&mut l, &mut next_n, LedgerOp::ClaimAdd { text: "IDOR on /api/orders".into(), assets: vec![] });
+        push_op(
+            &mut l,
+            &mut next_n,
+            LedgerOp::ClaimAdd {
+                text: "IDOR on /api/orders".into(),
+                assets: vec![],
+                branches_from: vec![],
+                challenges: vec![],
+            },
+        );
         push_op(
             &mut l,
             &mut next_n,
@@ -4459,6 +5019,8 @@ mod tests {
                 reason: None,
                 evidence: vec!["e2".into()],
                 asset: None,
+                control_sha256: None,
+                control_commit: None,
             }),
         );
         assert_eq!(l.security.unbacked_reports(&l).len(), 1);
@@ -4528,6 +5090,8 @@ mod tests {
                 location: None,
                 reason: None,
                 evidence: vec!["e1".into()],
+                control_sha256: None,
+                control_commit: None,
             }),
         );
         assert_eq!(l.security.unbacked_reports(&l).len(), 1);
@@ -4609,5 +5173,418 @@ mod tests {
         let json = serde_json::to_string(&l).unwrap();
         let reloaded: LedgerState = serde_json::from_str(&json).unwrap();
         assert_eq!(reloaded, l);
+    }
+
+    #[test]
+    fn finding_verification_lifecycle_rejections_queries_and_backward_compat() {
+        let mut l = ledger();
+        let make = |title: &str, ep: &str| FindingInput {
+            title: title.into(),
+            description: "desc".into(),
+            impact: "impact".into(),
+            target: "https://api.example.test".into(),
+            evidence: vec!["e1".into()],
+            counterevidence: "checked guards".into(),
+            confidence: FindingConfidence::High,
+            confidence_rationale: None,
+            severity_change_conditions: "auth check closes it".into(),
+            cvss_breakdown: None,
+            severity: Some(FindingSeverity::High),
+            technical_analysis: None,
+            remediation_steps: None,
+            assumptions: None,
+            poc_description: None,
+            poc_handle: None,
+            fix_effort: None,
+            endpoint: Some(ep.into()),
+            method: Some("GET".into()),
+            cve: None,
+            cwe: Some("CWE-862".into()),
+            code_locations: vec![],
+            fix_verification: None,
+            http_exchanges: vec![],
+            asset: None,
+            claim: None,
+        };
+
+        let f1 = make("Missing auth on /a", "/a");
+        let f1_id = f1.id();
+        let f2 = make("Missing auth on /b", "/b");
+        let f2_id = f2.id();
+        let f3 = make("Missing auth on /c", "/c");
+        let f3_id = f3.id();
+        apply(&mut l, SecurityOp::FindingRecord { finding: Box::new(f1) });
+        apply(&mut l, SecurityOp::FindingRecord { finding: Box::new(f2) });
+        apply(&mut l, SecurityOp::FindingRecord { finding: Box::new(f3) });
+
+        assert_eq!(l.security.unverified_findings().len(), 3);
+        assert!(l.security.verified_findings().is_empty());
+        assert!(l.security.refuted_findings().is_empty());
+
+        // Nonexistent finding is rejected.
+        let missing_op = SecurityOp::FindingVerify {
+            id: "fn-missing".into(),
+            status: VerificationStatus::Verified,
+            verifier: Some("s-judge".into()),
+            note: "ok".into(),
+            ts_ms: Some(100),
+        };
+        assert_eq!(serde_json::to_value(&missing_op).unwrap()["action"], missing_op.action());
+        assert_eq!(missing_op.action(), "finding_verify");
+        assert!(l.validate(&LedgerOp::Security(missing_op), false).unwrap_err().contains("does not exist"));
+
+        // Refuted requires a nonblank note.
+        let blank_refute = SecurityOp::FindingVerify {
+            id: f1_id.clone(),
+            status: VerificationStatus::Refuted,
+            verifier: Some("s-judge".into()),
+            note: "   ".into(),
+            ts_ms: Some(100),
+        };
+        assert!(l.validate(&LedgerOp::Security(blank_refute), false).unwrap_err().contains("nonblank `note`"));
+
+        // Verify f1 -> Verified with explicit verifier and timestamp.
+        apply(
+            &mut l,
+            SecurityOp::FindingVerify {
+                id: f1_id.clone(),
+                status: VerificationStatus::Verified,
+                verifier: Some("s-judge-1".into()),
+                note: "Confirmed reproduction against staging.".into(),
+                ts_ms: Some(1_700_000_001),
+            },
+        );
+        let s1 = &l.security.findings[&f1_id];
+        assert_eq!(s1.verification_status, VerificationStatus::Verified);
+        assert_eq!(s1.verified_by.as_deref(), Some("s-judge-1"));
+        assert_eq!(s1.verified_at_ms, Some(1_700_000_001));
+        assert_eq!(s1.verification_notes, vec!["Confirmed reproduction against staging."]);
+        assert_eq!(s1.revisions.len(), 1);
+        assert_eq!(s1.revisions[0].previous_verification_status, Some(VerificationStatus::Unverified));
+
+        // Refute f2 (with verifier: None -> falls back to entry session "s-lead").
+        apply(
+            &mut l,
+            SecurityOp::FindingVerify {
+                id: f2_id.clone(),
+                status: VerificationStatus::Refuted,
+                verifier: None,
+                note: "Middleware enforces tenant isolation on line 44.".into(),
+                ts_ms: Some(1_700_000_002),
+            },
+        );
+        let s2 = &l.security.findings[&f2_id];
+        assert_eq!(s2.verification_status, VerificationStatus::Refuted);
+        assert_eq!(s2.verified_by.as_deref(), Some("s-lead"));
+        assert_eq!(s2.verification_notes, vec!["Middleware enforces tenant isolation on line 44."]);
+
+        assert_eq!(l.security.verified_findings().iter().map(|f| f.id.as_str()).collect::<Vec<_>>(), vec![f1_id.as_str()]);
+        assert_eq!(l.security.refuted_findings().iter().map(|f| f.id.as_str()).collect::<Vec<_>>(), vec![f2_id.as_str()]);
+        assert_eq!(l.security.unverified_findings().iter().map(|f| f.id.as_str()).collect::<Vec<_>>(), vec![f3_id.as_str()]);
+
+        // Transition f2 back to Verified preserves accumulated notes and revision history.
+        apply(
+            &mut l,
+            SecurityOp::FindingVerify {
+                id: f2_id.clone(),
+                status: VerificationStatus::Verified,
+                verifier: Some("s-judge-2".into()),
+                note: "Bypass confirmed via alternate header.".into(),
+                ts_ms: Some(1_700_000_003),
+            },
+        );
+        let s2 = &l.security.findings[&f2_id];
+        assert_eq!(s2.verification_status, VerificationStatus::Verified);
+        assert_eq!(s2.verified_by.as_deref(), Some("s-judge-2"));
+        assert_eq!(s2.verification_notes.len(), 2);
+        assert_eq!(s2.revisions.len(), 2);
+        assert_eq!(s2.revisions[1].previous_verification_status, Some(VerificationStatus::Refuted));
+
+        // Reset f2 to Unverified clears verified_by / verified_at_ms while keeping audit history.
+        apply(
+            &mut l,
+            SecurityOp::FindingVerify {
+                id: f2_id.clone(),
+                status: VerificationStatus::Unverified,
+                verifier: None,
+                note: "Needs re-check after target patch.".into(),
+                ts_ms: None,
+            },
+        );
+        let s2 = &l.security.findings[&f2_id];
+        assert_eq!(s2.verification_status, VerificationStatus::Unverified);
+        assert_eq!(s2.verified_by, None);
+        assert_eq!(s2.verified_at_ms, None);
+        assert_eq!(s2.revisions.len(), 3);
+
+        // Withdrawn finding cannot be verified.
+        apply(
+            &mut l,
+            SecurityOp::FindingUpdate {
+                update: Box::new(FindingUpdateInput {
+                    id: f3_id.clone(),
+                    update_reason: "false positive".into(),
+                    title: None,
+                    description: None,
+                    impact: None,
+                    target: None,
+                    evidence: vec![],
+                    counterevidence: None,
+                    confidence: None,
+                    confidence_rationale: None,
+                    severity_change_conditions: None,
+                    cvss_breakdown: None,
+                    severity: None,
+                    technical_analysis: None,
+                    remediation_steps: None,
+                    assumptions: None,
+                    poc_description: None,
+                    poc_handle: None,
+                    fix_effort: None,
+                    endpoint: None,
+                    method: None,
+                    cve: None,
+                    cwe: None,
+                    code_locations: None,
+                    fix_verification: None,
+                    http_exchanges: vec![],
+                    status: Some(FindingStatus::Withdrawn),
+                    withdrawn_reason: Some("duplicate".into()),
+                }),
+            },
+        );
+        let withdrawn_verify = SecurityOp::FindingVerify {
+            id: f3_id.clone(),
+            status: VerificationStatus::Verified,
+            verifier: Some("s-judge".into()),
+            note: "trying withdrawn".into(),
+            ts_ms: None,
+        };
+        assert!(l.validate(&LedgerOp::Security(withdrawn_verify), false).unwrap_err().contains("withdrawn"));
+
+        // Backward compatibility: legacy Finding / FindingRevision JSON without verification fields loads cleanly.
+        let mut legacy_json = serde_json::to_value(&l.security.findings[&f1_id]).unwrap();
+        let obj = legacy_json.as_object_mut().unwrap();
+        obj.remove("verification_status");
+        obj.remove("verified_by");
+        obj.remove("verification_notes");
+        obj.remove("verified_at_ms");
+        obj["revisions"][0].as_object_mut().unwrap().remove("previous_verification_status");
+        let parsed: Finding = serde_json::from_value(legacy_json).unwrap();
+        assert_eq!(parsed.verification_status, VerificationStatus::Unverified);
+        assert_eq!(parsed.verified_by, None);
+        assert!(parsed.verification_notes.is_empty());
+        assert_eq!(parsed.verified_at_ms, None);
+        assert_eq!(parsed.revisions[0].previous_verification_status, None);
+    }
+
+    #[test]
+    fn ruled_out_control_staleness_validation_hashing_and_path_traversal_rejection() {
+        // Location path extraction strips :line / :start-end / :line:col and rejects unsafe paths.
+        assert_eq!(extract_relative_location_path("src/auth/login.rs:88"), Some("src/auth/login.rs".into()));
+        assert_eq!(extract_relative_location_path("src/auth/login.rs:88-105"), Some("src/auth/login.rs".into()));
+        assert_eq!(extract_relative_location_path("src/auth/login.rs:88:12"), Some("src/auth/login.rs".into()));
+        assert_eq!(extract_relative_location_path("./src/auth/login.rs"), Some("src/auth/login.rs".into()));
+        assert_eq!(extract_relative_location_path("../etc/passwd:1"), None);
+        assert_eq!(extract_relative_location_path("src/../../etc/passwd:10"), None);
+        assert_eq!(extract_relative_location_path("/etc/passwd:1"), None);
+        assert_eq!(extract_relative_location_path("C:\\Windows\\win.ini:1"), None);
+        assert_eq!(extract_relative_location_path("https://example.com/auth:443"), None);
+        assert_eq!(extract_relative_location_path("auth middleware handler"), None);
+
+        // Setup parent dir containing workspace AND an outside secret file to verify traversal/symlink blocking.
+        let outer = tempfile::tempdir().unwrap();
+        let ws = outer.path().join("workspace");
+        std::fs::create_dir_all(ws.join("src/auth")).unwrap();
+        let outside_file = outer.path().join("outside_secret.txt");
+        std::fs::write(&outside_file, b"TOP SECRET OUTSIDE WORKSPACE").unwrap();
+        let outside_hash = crate::sha256_hex(b"TOP SECRET OUTSIDE WORKSPACE");
+
+        let auth_file = ws.join("src/auth/login.rs");
+        std::fs::write(&auth_file, b"fn check_auth() -> bool { true }\n").unwrap();
+        let delete_me = ws.join("src/auth/legacy.rs");
+        std::fs::write(&delete_me, b"fn legacy_guard() {}\n").unwrap();
+
+        let (rel_auth, sha_auth) = hash_control_location(&ws, "src/auth/login.rs:1-1").unwrap();
+        assert_eq!(rel_auth, "src/auth/login.rs");
+        assert_eq!(sha_auth.len(), 64);
+        let (_, sha_del) = hash_control_location(&ws, "src/auth/legacy.rs:1").unwrap();
+
+        // Direct traversal attempts must error without reading outside_file.
+        assert!(hash_control_location(&ws, "../outside_secret.txt:1").is_err());
+        assert!(check_location_staleness(&ws, "../outside_secret.txt:1", &outside_hash).is_err());
+        assert!(check_location_staleness(&ws, outside_file.to_str().unwrap(), &outside_hash).is_err());
+
+        // Symlink inside workspace pointing outside must also be rejected!
+        #[cfg(unix)]
+        {
+            let escape_link = ws.join("src/escape.rs");
+            std::os::unix::fs::symlink(&outside_file, &escape_link).unwrap();
+            assert!(hash_control_location(&ws, "src/escape.rs:1").is_err());
+            assert!(check_location_staleness(&ws, "src/escape.rs:1", &outside_hash).is_err());
+
+            let dir_escape = ws.join("src/outside_dir");
+            std::os::unix::fs::symlink(outer.path(), &dir_escape).unwrap();
+            assert!(check_location_staleness(&ws, "src/outside_dir/outside_secret.txt:1", &outside_hash).is_err());
+
+            // In-workspace symlink is allowed.
+            let internal_link = ws.join("src/login_alias.rs");
+            std::os::unix::fs::symlink(&auth_file, &internal_link).unwrap();
+            let (_, alias_sha) = hash_control_location(&ws, "src/login_alias.rs:1").unwrap();
+            assert_eq!(alias_sha, sha_auth);
+        }
+
+        // Validation of control_sha256 & control_commit on CoverageRecord / CoverageUpdate.
+        let mut l = ledger();
+        let bad_sha = SecurityOp::CoverageRecord {
+            surface: "POST /login".into(),
+            risk_area: "Auth bypass".into(),
+            outcome: SurfaceOutcome::RuledOut,
+            control: Some("check_auth".into()),
+            location: Some("src/auth/login.rs:1".into()),
+            reason: None,
+            evidence: vec!["e1".into()],
+            asset: None,
+            control_sha256: Some("not-a-sha256".into()),
+            control_commit: None,
+        };
+        assert!(l.validate(&LedgerOp::Security(bad_sha), false).unwrap_err().contains("control_sha256"));
+
+        let bad_commit = SecurityOp::CoverageRecord {
+            surface: "POST /login".into(),
+            risk_area: "Auth bypass".into(),
+            outcome: SurfaceOutcome::RuledOut,
+            control: Some("check_auth".into()),
+            location: Some("src/auth/login.rs:1".into()),
+            reason: None,
+            evidence: vec!["e1".into()],
+            asset: None,
+            control_sha256: Some(sha_auth.clone()),
+            control_commit: Some("zz123".into()),
+        };
+        assert!(l.validate(&LedgerOp::Security(bad_commit), false).unwrap_err().contains("control_commit"));
+
+        // Valid uppercase SHA-256 and commit normalize to lowercase.
+        apply(
+            &mut l,
+            SecurityOp::CoverageRecord {
+                surface: "POST /login".into(),
+                risk_area: "Auth bypass".into(),
+                outcome: SurfaceOutcome::RuledOut,
+                control: Some("check_auth".into()),
+                location: Some("src/auth/login.rs:1-1".into()),
+                reason: Some("Verified auth guard.".into()),
+                evidence: vec!["e1".into()],
+                asset: None,
+                control_sha256: Some(sha_auth.to_ascii_uppercase()),
+                control_commit: Some("ABCDEF1234567".into()),
+            },
+        );
+        apply(
+            &mut l,
+            SecurityOp::CoverageRecord {
+                surface: "POST /legacy".into(),
+                risk_area: "Auth bypass".into(),
+                outcome: SurfaceOutcome::RuledOut,
+                control: Some("legacy_guard".into()),
+                location: Some("src/auth/legacy.rs:1".into()),
+                reason: Some("Verified legacy guard.".into()),
+                evidence: vec!["e1".into()],
+                asset: None,
+                control_sha256: Some(sha_del),
+                control_commit: None,
+            },
+        );
+        // Crafted traversal entry recorded in state must be skipped safely without reading outside_file.
+        apply(
+            &mut l,
+            SecurityOp::CoverageRecord {
+                surface: "POST /traversal".into(),
+                risk_area: "Auth bypass".into(),
+                outcome: SurfaceOutcome::RuledOut,
+                control: Some("fake".into()),
+                location: Some("../outside_secret.txt:1".into()),
+                reason: Some("crafted".into()),
+                evidence: vec!["e1".into()],
+                asset: None,
+                control_sha256: Some("0".repeat(64)),
+                control_commit: None,
+            },
+        );
+
+        let login_id = surface_coverage_id("POST /login", "Auth bypass");
+        assert_eq!(l.security.surface_coverage[&login_id].control_sha256.as_deref(), Some(sha_auth.as_str()));
+        assert_eq!(l.security.surface_coverage[&login_id].control_commit.as_deref(), Some("abcdef1234567"));
+
+        // Unchanged files -> no stale controls.
+        assert!(l.security.check_ruled_out_staleness(&ws).is_empty());
+
+        // Modify auth_file and delete delete_me -> both reported with exact reasons.
+        std::fs::write(&auth_file, b"fn check_auth() -> bool { false /* weakened */ }\n").unwrap();
+        let new_auth_sha = crate::sha256_hex(b"fn check_auth() -> bool { false /* weakened */ }\n");
+        std::fs::remove_file(&delete_me).unwrap();
+
+        let stale = l.security.check_ruled_out_staleness(&ws);
+        assert_eq!(stale.len(), 2);
+        let s_login = stale.iter().find(|s| s.surface == "POST /login").unwrap();
+        assert_eq!(s_login.reason, StalenessReason::HashMismatch);
+        assert_eq!(s_login.file_path, "src/auth/login.rs");
+        assert_eq!(s_login.recorded_sha256, sha_auth);
+        assert_eq!(s_login.current_sha256.as_deref(), Some(new_auth_sha.as_str()));
+        assert_eq!(s_login.control_commit.as_deref(), Some("abcdef1234567"));
+
+        let s_legacy = stale.iter().find(|s| s.surface == "POST /legacy").unwrap();
+        assert_eq!(s_legacy.reason, StalenessReason::Missing);
+        assert_eq!(s_legacy.file_path, "src/auth/legacy.rs");
+        assert_eq!(s_legacy.current_sha256, None);
+
+        // Updating login coverage preserves old control_sha256/control_commit in history and clears staleness.
+        apply(
+            &mut l,
+            SecurityOp::CoverageUpdate {
+                id: login_id.clone(),
+                outcome: SurfaceOutcome::RuledOut,
+                control: Some("check_auth v2".into()),
+                location: Some("src/auth/login.rs:1".into()),
+                reason: Some("Re-verified after refactor.".into()),
+                evidence: vec!["e1".into()],
+                control_sha256: Some(new_auth_sha.clone()),
+                control_commit: Some("1111111222222".into()),
+            },
+        );
+        let row = &l.security.surface_coverage[&login_id];
+        assert_eq!(row.control_sha256.as_deref(), Some(new_auth_sha.as_str()));
+        assert_eq!(row.history.len(), 1);
+        assert_eq!(row.history[0].control_sha256.as_deref(), Some(sha_auth.as_str()));
+        assert_eq!(row.history[0].control_commit.as_deref(), Some("abcdef1234567"));
+        assert_eq!(l.security.check_ruled_out_staleness(&ws).len(), 1);
+
+        // Backward compatibility: legacy CoverageRecord JSON without control_sha256/control_commit
+        // deserializes cleanly and serializes without emitting null fields (sealed MAC compatibility).
+        let legacy_op_json = serde_json::json!({
+            "action": "coverage_record",
+            "surface": "GET /old",
+            "risk_area": "XSS",
+            "outcome": "no_issue_found",
+            "control": null,
+            "location": null,
+            "reason": "old entry",
+            "evidence": ["e1"],
+            "asset": null
+        });
+        let parsed_op: SecurityOp = serde_json::from_value(legacy_op_json).unwrap();
+        let reserialized = serde_json::to_value(&parsed_op).unwrap();
+        assert!(reserialized.get("control_sha256").is_none());
+        assert!(reserialized.get("control_commit").is_none());
+
+        let mut legacy_cov = serde_json::to_value(row).unwrap();
+        legacy_cov.as_object_mut().unwrap().remove("control_sha256");
+        legacy_cov.as_object_mut().unwrap().remove("control_commit");
+        legacy_cov["history"][0].as_object_mut().unwrap().remove("control_sha256");
+        legacy_cov["history"][0].as_object_mut().unwrap().remove("control_commit");
+        let parsed_cov: SurfaceCoverage = serde_json::from_value(legacy_cov).unwrap();
+        assert_eq!(parsed_cov.control_sha256, None);
+        assert_eq!(parsed_cov.control_commit, None);
+        assert_eq!(parsed_cov.history[0].control_sha256, None);
     }
 }

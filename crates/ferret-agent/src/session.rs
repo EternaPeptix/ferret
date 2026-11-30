@@ -4489,6 +4489,15 @@ Name them when you start a new mission instead."
             max_steps: self.st.budget.max_steps.filter(|n| *n > 0),
             max_minutes: self.st.budget.max_minutes.filter(|n| *n > 0),
         };
+        let stale_controls = ledger
+            .as_ref()
+            .filter(|l| {
+                l.security.surface_coverage.values().any(|c| {
+                    c.outcome == ferret_core::security_state::SurfaceOutcome::RuledOut && c.control_sha256.is_some()
+                })
+            })
+            .map(|l| crate::rtools::security::sandbox_safe_stale_controls(&self.deps.ctx, &l.security))
+            .unwrap_or_default();
         let mut text = hud::render(&HudInput {
             now_ms: now_ms(),
             records: self.own(),
@@ -4508,6 +4517,7 @@ Name them when you start a new mission instead."
             finish_gated: shared.role.termination == ferret_core::event::Termination::Explicit
                 && shared.role.tools.iter().any(|t| t == "conclude"),
             solvable: shared.role.solvable,
+            stale_controls: &stale_controls,
         });
         if let Some(activity) = hud::recent_activity(self.own()) {
             text.push_str("\n\n");

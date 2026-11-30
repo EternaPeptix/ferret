@@ -878,7 +878,12 @@ mod tests {
             });
         };
         // Bare hostname (no http:// scheme) matched ONLY when real target Scope is wired.
-        apply(LedgerOp::ClaimAdd { text: "api.acme.test leaks admin tokens".into(), assets: vec![] });
+        apply(LedgerOp::ClaimAdd {
+            text: "api.acme.test leaks admin tokens".into(),
+            assets: vec![],
+            branches_from: vec![],
+            challenges: vec![],
+        });
         apply(LedgerOp::EvidenceAdd(EvidenceInput {
             claim: "c1".into(),
             kind: EvidenceKind::Execution,
@@ -928,7 +933,12 @@ mod tests {
                 mac: String::new(),
             });
         };
-        apply(LedgerOp::ClaimAdd { text: "finding evidence holder".into(), assets: vec![] });
+        apply(LedgerOp::ClaimAdd {
+            text: "finding evidence holder".into(),
+            assets: vec![],
+            branches_from: vec![],
+            challenges: vec![],
+        });
         apply(LedgerOp::EvidenceAdd(EvidenceInput {
             claim: "c1".into(),
             kind: EvidenceKind::Execution,
@@ -992,7 +1002,7 @@ mod tests {
             ts_ms: 1,
             session: SessionId::from("s-1"),
             from_user: false,
-            op: LedgerOp::ClaimAdd { text: "holder".into(), assets: vec![] },
+            op: LedgerOp::ClaimAdd { text: "holder".into(), assets: vec![], branches_from: vec![], challenges: vec![] },
             mac: String::new(),
         });
         state2.apply(&Entry {
@@ -1059,7 +1069,7 @@ mod tests {
                     mac: String::new(),
                 });
             };
-            apply(LedgerOp::ClaimAdd { text: text.into(), assets: vec![] });
+            apply(LedgerOp::ClaimAdd { text: text.into(), assets: vec![], branches_from: vec![], challenges: vec![] });
             apply(LedgerOp::EvidenceAdd(EvidenceInput {
                 claim: "c1".into(),
                 kind: EvidenceKind::Execution,
@@ -1128,7 +1138,12 @@ mod tests {
                 mac: String::new(),
             });
         };
-        apply(LedgerOp::ClaimAdd { text: "KMLReader parses external entities in local JTS build".into(), assets: vec![] });
+        apply(LedgerOp::ClaimAdd {
+            text: "KMLReader parses external entities in local JTS build".into(),
+            assets: vec![],
+            branches_from: vec![],
+            challenges: vec![],
+        });
         apply(LedgerOp::EvidenceAdd(EvidenceInput {
             claim: "c1".into(),
             kind: EvidenceKind::Execution,

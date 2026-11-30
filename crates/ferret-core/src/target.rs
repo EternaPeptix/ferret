@@ -315,6 +315,10 @@ pub enum GraphLine {
         risk_area: String,
         disposition: String,
         note: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        control_sha256: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        control_location: Option<String>,
         at_ms: u64,
         #[serde(default)]
         prev: String,
@@ -324,6 +328,12 @@ pub enum GraphLine {
         mission: String,
         surface: String,
         summary: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        parent_claim: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        failed_assumption: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        remaining_gap: Option<String>,
         at_ms: u64,
         #[serde(default)]
         prev: String,
@@ -372,6 +382,10 @@ pub struct TargetDisposition {
     pub risk_area: String,
     pub disposition: String,
     pub note: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub control_sha256: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub control_location: Option<String>,
     pub at_ms: u64,
 }
 
@@ -381,6 +395,12 @@ pub struct TargetDeadEnd {
     pub mission: String,
     pub surface: String,
     pub summary: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_claim: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub failed_assumption: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remaining_gap: Option<String>,
     pub at_ms: u64,
 }
 
@@ -759,6 +779,59 @@ pub(crate) fn normalize_surface(raw: &str) -> String {
         return format!("{lead_norm}{p}");
     }
     norm_host(no_query)
+}
+
+fn canonical_surface_prefix(raw: &str) -> String {
+    let mut norm = normalize_surface(raw);
+    if norm.len() > 1 {
+        while norm.ends_with('/') {
+            norm.pop();
+        }
+    }
+    norm
+}
+
+fn prefix_on_boundary(prefix: &str, full: &str) -> bool {
+    if full == prefix {
+        return true;
+    }
+    if prefix == "/" {
+        return full.starts_with('/');
+    }
+    full.strip_prefix(prefix).is_some_and(|rest| rest.starts_with('/') || rest.starts_with(':'))
+}
+
+fn path_suffix(norm_surface: &str) -> Option<&str> {
+    if norm_surface.starts_with('/') {
+        Some(norm_surface)
+    } else {
+        norm_surface.find('/').and_then(|i| norm_surface.get(i..))
+    }
+}
+
+/// Whether `candidate` matches `query` by canonical surface, host, or path/asset prefix.
+/// Matches symmetrically along path/port boundaries (so a host-level query matches endpoint records
+/// under that host, and a host-level record applies to endpoint queries under that host), while
+/// keeping sibling paths and lookalike hostnames distinct.
+pub fn surface_matches(query: &str, candidate: &str) -> bool {
+    let q = canonical_surface_prefix(query);
+    let c = canonical_surface_prefix(candidate);
+    if q.is_empty() || c.is_empty() {
+        return false;
+    }
+    if prefix_on_boundary(&q, &c) || prefix_on_boundary(&c, &q) {
+        return true;
+    }
+    if q.starts_with('/') && !c.starts_with('/') {
+        if let Some(cp) = path_suffix(&c) {
+            return prefix_on_boundary(&q, cp) || prefix_on_boundary(cp, &q);
+        }
+    } else if c.starts_with('/') && !q.starts_with('/') {
+        if let Some(qp) = path_suffix(&q) {
+            return prefix_on_boundary(&c, qp) || prefix_on_boundary(qp, &c);
+        }
+    }
+    false
 }
 
 fn normalize_param_or_sink(raw: &str) -> String {
@@ -1354,10 +1427,50 @@ impl TargetStore {
         Ok(extract_dispositions(&lines))
     }
 
+    /// Persisted risk-area dispositions matching `surface` (by canonical surface, host, path/asset
+    /// prefix, or node ID resolution), latest timestamp first.
+    pub fn dispositions_for_surface(&self, target: &str, surface: &str) -> Result<Vec<TargetDisposition>, String> {
+        let trimmed = surface.trim();
+        if trimmed.is_empty() {
+            return Ok(Vec::new());
+        }
+        let (lines, _) = read_graph(&self.graph_path(target)?)?;
+        let locators = node_locator_map(&lines);
+        Ok(extract_dispositions(&lines)
+            .into_iter()
+            .filter(|d| matches_surface_with_nodes(trimmed, &d.surface, &locators))
+            .collect())
+    }
+
+    /// Persisted dispositions carrying a non-empty `control_sha256` (e.g. `ruled_out` controls
+    /// anchored to a file hash), so staleness detection works across missions.
+    pub fn dispositions_with_control_hash(&self, target: &str) -> Result<Vec<TargetDisposition>, String> {
+        let dispositions = self.dispositions(target)?;
+        Ok(dispositions
+            .into_iter()
+            .filter(|d| d.control_sha256.as_deref().is_some_and(|h| !h.trim().is_empty()))
+            .collect())
+    }
+
     /// All persisted dead ends for `target`, latest timestamp first.
     pub fn dead_ends(&self, target: &str) -> Result<Vec<TargetDeadEnd>, String> {
         let (lines, _) = read_graph(&self.graph_path(target)?)?;
         Ok(extract_dead_ends(&lines))
+    }
+
+    /// Persisted dead ends matching `surface` (by canonical surface, host, path/asset prefix, or
+    /// node ID resolution), latest timestamp first.
+    pub fn dead_ends_for_surface(&self, target: &str, surface: &str) -> Result<Vec<TargetDeadEnd>, String> {
+        let trimmed = surface.trim();
+        if trimmed.is_empty() {
+            return Ok(Vec::new());
+        }
+        let (lines, _) = read_graph(&self.graph_path(target)?)?;
+        let locators = node_locator_map(&lines);
+        Ok(extract_dead_ends(&lines)
+            .into_iter()
+            .filter(|d| matches_surface_with_nodes(trimmed, &d.surface, &locators))
+            .collect())
     }
 
     /// All persisted passive security signals for `target`, deduplicated by `(host, path, kind, summary)`.
@@ -1520,11 +1633,56 @@ fn extract_resolves(lines: &[GraphLine]) -> Vec<TargetResolves> {
     out
 }
 
+fn node_locator_map(lines: &[GraphLine]) -> std::collections::HashMap<String, String> {
+    let mut map = std::collections::HashMap::new();
+    for g in lines {
+        if let GraphLine::NodeSeen { id, locator, .. } = g {
+            map.insert(id.clone(), locator.clone());
+        }
+    }
+    map
+}
+
+fn matches_surface_with_nodes(
+    query: &str,
+    candidate: &str,
+    locators: &std::collections::HashMap<String, String>,
+) -> bool {
+    let mut q_forms = vec![query];
+    if let Some(loc) = locators.get(query) {
+        q_forms.push(loc.as_str());
+    }
+    let cand_trimmed = candidate.trim();
+    let mut c_forms = vec![cand_trimmed];
+    if let Some(loc) = locators.get(cand_trimmed) {
+        c_forms.push(loc.as_str());
+    }
+    for q in &q_forms {
+        for c in &c_forms {
+            if surface_matches(q, c) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 fn extract_dispositions(lines: &[GraphLine]) -> Vec<TargetDisposition> {
     use std::collections::BTreeMap;
     let mut by_key: BTreeMap<(String, String), TargetDisposition> = BTreeMap::new();
     for g in lines {
-        if let GraphLine::Disposition { mission, surface, risk_area, disposition, note, at_ms, .. } = g {
+        if let GraphLine::Disposition {
+            mission,
+            surface,
+            risk_area,
+            disposition,
+            note,
+            control_sha256,
+            control_location,
+            at_ms,
+            ..
+        } = g
+        {
             by_key.insert(
                 (normalize_surface(surface), risk_area.trim().to_ascii_lowercase()),
                 TargetDisposition {
@@ -1533,6 +1691,8 @@ fn extract_dispositions(lines: &[GraphLine]) -> Vec<TargetDisposition> {
                     risk_area: risk_area.clone(),
                     disposition: disposition.clone(),
                     note: note.clone(),
+                    control_sha256: control_sha256.clone(),
+                    control_location: control_location.clone(),
                     at_ms: *at_ms,
                 },
             );
@@ -1549,13 +1709,26 @@ fn extract_dead_ends(lines: &[GraphLine]) -> Vec<TargetDeadEnd> {
     use std::collections::BTreeMap;
     let mut by_key: BTreeMap<(String, String), TargetDeadEnd> = BTreeMap::new();
     for g in lines {
-        if let GraphLine::DeadEnd { mission, surface, summary, at_ms, .. } = g {
+        if let GraphLine::DeadEnd {
+            mission,
+            surface,
+            summary,
+            parent_claim,
+            failed_assumption,
+            remaining_gap,
+            at_ms,
+            ..
+        } = g
+        {
             by_key.insert(
                 (normalize_surface(surface), summary.trim().to_ascii_lowercase()),
                 TargetDeadEnd {
                     mission: mission.clone(),
                     surface: surface.clone(),
                     summary: summary.clone(),
+                    parent_claim: parent_claim.clone(),
+                    failed_assumption: failed_assumption.clone(),
+                    remaining_gap: remaining_gap.clone(),
                     at_ms: *at_ms,
                 },
             );
@@ -2099,6 +2272,8 @@ mod tests {
                     risk_area: "sqli".into(),
                     disposition: "ruled_out".into(),
                     note: "Parameterized query verified".into(),
+                    control_sha256: None,
+                    control_location: None,
                     at_ms: 300,
                     prev: String::new(),
                 },
@@ -2108,6 +2283,8 @@ mod tests {
                     risk_area: "ssrf".into(),
                     disposition: "needs_follow_up".into(),
                     note: "Need OAST callback test".into(),
+                    control_sha256: None,
+                    control_location: None,
                     at_ms: 301,
                     prev: String::new(),
                 },
@@ -2115,6 +2292,9 @@ mod tests {
                     mission: "m-1".into(),
                     surface: "https://api.acme.test/v1/legacy".into(),
                     summary: "Returns 410 Gone across all methods".into(),
+                    parent_claim: None,
+                    failed_assumption: None,
+                    remaining_gap: None,
                     at_ms: 400,
                     prev: String::new(),
                 },
@@ -2284,6 +2464,8 @@ mod tests {
                     risk_area: "SQL injection".into(),
                     disposition: "ruled_out".into(),
                     note: "sqlx bound query".into(),
+                    control_sha256: None,
+                    control_location: None,
                     at_ms: 210,
                     prev: String::new(),
                 },
@@ -2291,6 +2473,9 @@ mod tests {
                     mission: "m-3".into(),
                     surface: "https://api.acme.test/v1/legacy".into(),
                     summary: "410 Gone".into(),
+                    parent_claim: None,
+                    failed_assumption: None,
+                    remaining_gap: None,
                     at_ms: 220,
                     prev: String::new(),
                 },
@@ -2430,5 +2615,212 @@ mod tests {
         assert_eq!(by(&api_ep).status, NodeStatus::Finding);
         assert_eq!(by(&pct_slash_ep).status, NodeStatus::Untested);
         assert_eq!(by(&pct_brace_ep).status, NodeStatus::Untested);
+    }
+
+    #[test]
+    fn dead_end_lineage_and_disposition_control_hashes_are_backward_compatible() {
+        // Legacy JSON lines without new optional fields deserialize cleanly.
+        let old_dead_end = r#"{"op":"dead_end","mission":"m-0","surface":"https://api.acme.test/v1/old","summary":"404","at_ms":10,"prev":"0000"}"#;
+        let parsed_de: GraphLine = serde_json::from_str(old_dead_end).unwrap();
+        assert_eq!(
+            parsed_de,
+            GraphLine::DeadEnd {
+                mission: "m-0".into(),
+                surface: "https://api.acme.test/v1/old".into(),
+                summary: "404".into(),
+                parent_claim: None,
+                failed_assumption: None,
+                remaining_gap: None,
+                at_ms: 10,
+                prev: "0000".into(),
+            }
+        );
+        // Re-serializing with all new fields None omits them completely (hash-chain safe).
+        let reser_de = serde_json::to_string(&parsed_de).unwrap();
+        assert!(!reser_de.contains("parent_claim") && !reser_de.contains("failed_assumption") && !reser_de.contains("remaining_gap"));
+
+        let old_disp = r#"{"op":"disposition","mission":"m-0","surface":"https://api.acme.test/v1/login","risk_area":"sqli","disposition":"ruled_out","note":"bound params","at_ms":11,"prev":"0000"}"#;
+        let parsed_disp: GraphLine = serde_json::from_str(old_disp).unwrap();
+        assert_eq!(
+            parsed_disp,
+            GraphLine::Disposition {
+                mission: "m-0".into(),
+                surface: "https://api.acme.test/v1/login".into(),
+                risk_area: "sqli".into(),
+                disposition: "ruled_out".into(),
+                note: "bound params".into(),
+                control_sha256: None,
+                control_location: None,
+                at_ms: 11,
+                prev: "0000".into(),
+            }
+        );
+        let reser_disp = serde_json::to_string(&parsed_disp).unwrap();
+        assert!(!reser_disp.contains("control_sha256") && !reser_disp.contains("control_location"));
+
+        // Legacy TargetDeadEnd / TargetDisposition JSON without new fields also deserializes.
+        let old_tde: TargetDeadEnd = serde_json::from_str(
+            r#"{"mission":"m-0","surface":"https://api.acme.test/v1/old","summary":"404","at_ms":10}"#,
+        )
+        .unwrap();
+        assert_eq!((old_tde.parent_claim, old_tde.failed_assumption, old_tde.remaining_gap), (None, None, None));
+
+        let old_td: TargetDisposition = serde_json::from_str(
+            r#"{"mission":"m-0","surface":"https://api.acme.test/v1/login","risk_area":"sqli","disposition":"ruled_out","note":"ok","at_ms":11}"#,
+        )
+        .unwrap();
+        assert_eq!((old_td.control_sha256, old_td.control_location), (None, None));
+    }
+
+    #[test]
+    fn dead_ends_for_surface_and_dispositions_with_control_hash_filter_cleanly() {
+        let d = tempfile::tempdir().unwrap();
+        let s = store(&d);
+        let orders_ep = "GET https://api.acme.test:443/v1/orders/{id}";
+        let orders_id = node_id(NodeKind::Endpoint, orders_ep);
+        let sha_login = "a".repeat(64);
+        let sha_export = "b".repeat(64);
+
+        s.append(
+            "acme",
+            vec![
+                seen(NodeKind::Endpoint, orders_ep, "m-1", 10),
+                GraphLine::DeadEnd {
+                    mission: "m-1".into(),
+                    surface: "https://api.acme.test".into(),
+                    summary: "Host WAF strips X-Forwarded-For".into(),
+                    parent_claim: Some("c1".into()),
+                    failed_assumption: Some("Proxy trusted client XFF".into()),
+                    remaining_gap: Some("Check alternate hop headers".into()),
+                    at_ms: 100,
+                    prev: String::new(),
+                },
+                GraphLine::DeadEnd {
+                    mission: "m-1".into(),
+                    surface: "GET https://api.acme.test/v1/orders/42".into(),
+                    summary: "Direct IDOR returns 403 for user_b".into(),
+                    parent_claim: Some("c2".into()),
+                    failed_assumption: Some("Missing owner check on GET".into()),
+                    remaining_gap: Some("Test batch endpoint /v1/orders/bulk".into()),
+                    at_ms: 200,
+                    prev: String::new(),
+                },
+                GraphLine::DeadEnd {
+                    mission: "m-1".into(),
+                    surface: "https://api.acme.test/v1/auth/login".into(),
+                    summary: "Rate limiter active".into(),
+                    parent_claim: None,
+                    failed_assumption: None,
+                    remaining_gap: None,
+                    at_ms: 150,
+                    prev: String::new(),
+                },
+                GraphLine::DeadEnd {
+                    mission: "m-1".into(),
+                    surface: "https://api.acme.test/v10/orders/42".into(),
+                    summary: "Unrelated v10 endpoint".into(),
+                    parent_claim: None,
+                    failed_assumption: None,
+                    remaining_gap: None,
+                    at_ms: 160,
+                    prev: String::new(),
+                },
+                GraphLine::Disposition {
+                    mission: "m-1".into(),
+                    surface: "https://api.acme.test/v1/auth/login".into(),
+                    risk_area: "sqli".into(),
+                    disposition: "ruled_out".into(),
+                    note: "sqlx query".into(),
+                    control_sha256: Some(sha_login.clone()),
+                    control_location: Some("src/auth/login.rs:42".into()),
+                    at_ms: 300,
+                    prev: String::new(),
+                },
+                GraphLine::Disposition {
+                    mission: "m-1".into(),
+                    surface: "https://api.acme.test/v1/export".into(),
+                    risk_area: "ssrf".into(),
+                    disposition: "ruled_out".into(),
+                    note: "allowlisted host".into(),
+                    control_sha256: Some(sha_export.clone()),
+                    control_location: Some("src/export.rs:10-25".into()),
+                    at_ms: 310,
+                    prev: String::new(),
+                },
+                GraphLine::Disposition {
+                    mission: "m-1".into(),
+                    surface: "https://api.acme.test/v1/orders/42".into(),
+                    risk_area: "xss".into(),
+                    disposition: "ruled_out".into(),
+                    note: "json only".into(),
+                    control_sha256: None,
+                    control_location: None,
+                    at_ms: 320,
+                    prev: String::new(),
+                },
+            ],
+        )
+        .unwrap();
+
+        assert!(s.verify("acme").unwrap());
+
+        // Exact + host-ancestor match via endpoint URL (and different numeric ID).
+        let orders_de = s.dead_ends_for_surface("acme", "https://api.acme.test/v1/orders/999").unwrap();
+        assert_eq!(orders_de.len(), 2, "{orders_de:?}");
+        assert_eq!(orders_de[0].summary, "Direct IDOR returns 403 for user_b");
+        assert_eq!(orders_de[0].parent_claim.as_deref(), Some("c2"));
+        assert_eq!(orders_de[0].failed_assumption.as_deref(), Some("Missing owner check on GET"));
+        assert_eq!(orders_de[0].remaining_gap.as_deref(), Some("Test batch endpoint /v1/orders/bulk"));
+        assert_eq!(orders_de[1].summary, "Host WAF strips X-Forwarded-For");
+
+        // Asset ID resolves through NodeSeen to the same endpoint!
+        let by_asset_id = s.dead_ends_for_surface("acme", &orders_id).unwrap();
+        assert_eq!(by_asset_id, orders_de);
+
+        // Path prefix `/v1` matches `/v1/orders/{id}` and `/v1/auth/login`, NOT `/v10/orders/{id}`!
+        let v1_de = s.dead_ends_for_surface("acme", "https://api.acme.test/v1").unwrap();
+        let v1_summaries: Vec<&str> = v1_de.iter().map(|x| x.summary.as_str()).collect();
+        assert!(v1_summaries.contains(&"Direct IDOR returns 403 for user_b"));
+        assert!(v1_summaries.contains(&"Rate limiter active"));
+        assert!(v1_summaries.contains(&"Host WAF strips X-Forwarded-For"));
+        assert!(!v1_summaries.contains(&"Unrelated v10 endpoint"));
+
+        // Lookalike host never matches.
+        assert!(!surface_matches("api.acme.test", "api.acme.test.evil.com/v1/orders"));
+        assert!(!surface_matches("src/auth", "src/authz/login.rs"));
+        assert!(surface_matches("src/auth", "src/auth/login.rs"));
+        assert!(s.dead_ends_for_surface("acme", "   ").unwrap().is_empty());
+
+        // Dispositions for surface.
+        let login_disp = s.dispositions_for_surface("acme", "POST https://api.acme.test/v1/auth/login").unwrap();
+        assert_eq!(login_disp.len(), 1);
+        assert_eq!(login_disp[0].control_sha256.as_deref(), Some(sha_login.as_str()));
+        assert_eq!(login_disp[0].control_location.as_deref(), Some("src/auth/login.rs:42"));
+
+        // Dispositions with control hash lists only the two anchored entries.
+        let hashed = s.dispositions_with_control_hash("acme").unwrap();
+        assert_eq!(hashed.len(), 2);
+        assert_eq!(hashed[0].risk_area, "ssrf");
+        assert_eq!(hashed[1].risk_area, "sqli");
+
+        // Superseding a hashed disposition with a newer unhashed disposition removes it from hashed list.
+        s.append(
+            "acme",
+            vec![GraphLine::Disposition {
+                mission: "m-2".into(),
+                surface: "https://api.acme.test/v1/export".into(),
+                risk_area: "ssrf".into(),
+                disposition: "needs_follow_up".into(),
+                note: "control file changed, re-testing".into(),
+                control_sha256: None,
+                control_location: None,
+                at_ms: 400,
+                prev: String::new(),
+            }],
+        )
+        .unwrap();
+        let hashed_after = s.dispositions_with_control_hash("acme").unwrap();
+        assert_eq!(hashed_after.len(), 1);
+        assert_eq!(hashed_after[0].risk_area, "sqli");
     }
 }

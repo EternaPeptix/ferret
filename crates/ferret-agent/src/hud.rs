@@ -114,7 +114,7 @@ use ferret_core::event::{
 use ferret_core::ids::CallId;
 use ferret_core::ledger::{BriefOpts, LedgerState, ObligationKind};
 use ferret_core::observe::{self, StaleKind};
-use ferret_core::security_state::SecurityState;
+use ferret_core::security_state::{SecurityState, StaleControl};
 use serde_json::Value;
 use std::collections::HashSet;
 
@@ -161,6 +161,8 @@ pub struct HudInput<'a> {
     pub finish_gated: bool,
     /// The role's pack is solvable: the finish line never offers a conclusion of `unreachable`.
     pub solvable: bool,
+    /// Pre-computed stale `ruled_out` controls whose backing workspace file changed or disappeared.
+    pub stale_controls: &'a [StaleControl],
 }
 
 /// The brief options for a reader holding `tools`: the capped defaults when it can call `ledger` to read
@@ -182,12 +184,12 @@ pub fn render(input: &HudInput<'_>) -> String {
             sections
                 .push(format!("Mission state (from the ledger — the ledger tools change it):\n{}", brief.trim_end()));
         }
-        let mut f = frontier::frontier(ledger, input.now_ms);
+        let mut f = frontier::frontier_with_stale(ledger, input.now_ms, input.stale_controls);
         f.attempts_run = frontier::attempts_run(input.records);
         if let Some(block) = frontier::render(&f) {
             sections.push(block);
         }
-        security_sections(&mut sections, &ledger.security, input.now_ms);
+        security_sections(&mut sections, &ledger.security, input.now_ms, input.stale_controls);
         if !input.is_child {
             if let Some(line) = finish_line(ledger, input.finish_gated, input.solvable) {
                 sections.push(line);
@@ -265,7 +267,7 @@ pub fn render(input: &HudInput<'_>) -> String {
 
 /// A compact index, not a copy of the security ledger: credentials and free-form observations can
 /// contain secrets. Explicit queries supply details only when the agent actually needs them.
-fn security_sections(sections: &mut Vec<String>, state: &SecurityState, now_ms: u64) {
+fn security_sections(sections: &mut Vec<String>, state: &SecurityState, now_ms: u64, stale_controls: &[StaleControl]) {
     let mandatory = state
         .mandatory_open()
         .into_iter()
@@ -282,6 +284,20 @@ fn security_sections(sections: &mut Vec<String>, state: &SecurityState, now_ms: 
         })
         .collect();
     push_list(sections, "Open surface coverage follow-ups", "", follow_ups);
+    if !stale_controls.is_empty() {
+        let stale_items: Vec<String> = stale_controls
+            .iter()
+            .map(|s| {
+                let short_id: String = s.coverage_id.chars().take(12).collect();
+                format!(
+                    "- {short_id} ({}): backing file {} — inspect security_query view: stale and re-verify",
+                    s.file_path,
+                    s.reason.as_str()
+                )
+            })
+            .collect();
+        push_list(sections, "Stale ruled-out controls", "", stale_items);
+    }
     let active_findings = state.active_findings();
     if !active_findings.is_empty() {
         let items = active_findings
@@ -292,10 +308,27 @@ fn security_sections(sections: &mut Vec<String>, state: &SecurityState, now_ms: 
                     .cvss
                     .map(|s| format!(" CVSS {}", s.format_one_decimal()))
                     .unwrap_or_default();
-                format!("- {short_id} [{}{score}, confidence: {}]: {}", f.severity.as_str(), f.confidence.as_str(), f.title)
+                format!(
+                    "- {short_id} [{}{score}, confidence: {}, {}]: {}",
+                    f.severity.as_str(),
+                    f.confidence.as_str(),
+                    f.verification_status.as_str(),
+                    f.title
+                )
             })
             .collect();
         push_list(sections, "Recorded security findings", "", items);
+    }
+    let refuted = state.refuted_findings();
+    if !refuted.is_empty() {
+        let items = refuted
+            .into_iter()
+            .map(|f| {
+                let short_id: String = f.id.chars().take(12).collect();
+                format!("- {short_id}: refuted by verifier — inspect security_query view: findings and address objections or withdraw")
+            })
+            .collect();
+        push_list(sections, "Refuted security findings", "", items);
     }
     let unlocked = state.newly_unlocked_at(now_ms).into_iter()
         .map(|id| format!("- {id}: prerequisites available; inspect the route, then acknowledge with security_record revisit_acknowledge"))
@@ -622,6 +655,7 @@ mod tests {
             budget: Budget::default(),
             finish_gated: true,
             solvable: false,
+            stale_controls: &[],
         }
     }
 
@@ -981,6 +1015,8 @@ Waiting on the operator (1):\n- q2: Which branch should this target?",
         let mut l = ledger();
         l.claims = vec![Claim {
             assets: Vec::new(),
+            branches_from: Vec::new(),
+            challenges: Vec::new(),
             id: "c1".into(),
             text: "the parser drops the last token".into(),
             status: ClaimStatus::Supported,
@@ -1184,6 +1220,8 @@ Waiting on the operator (1):\n- q2: Which branch should this target?",
                 outcome: SurfaceOutcome::NeedsFollowUp,
                 control: None,
                 location: None,
+                control_sha256: None,
+                control_commit: None,
                 reason: Some("Need second tenant token".into()),
                 evidence: vec![],
                 recorded_by: SessionId::from("s-lead"),
@@ -1228,6 +1266,10 @@ Waiting on the operator (1):\n- q2: Which branch should this target?",
                 fingerprint: Some("fp-test".into()),
                 status: FindingStatus::Active,
                 withdrawn_reason: None,
+                verification_status: ferret_core::security_state::VerificationStatus::Unverified,
+                verified_by: None,
+                verification_notes: vec![],
+                verified_at_ms: None,
                 recorded_by: SessionId::from("s-lead"),
                 updated_by: SessionId::from("s-lead"),
                 created_n: 2,
@@ -1366,5 +1408,83 @@ Waiting on the operator (1):\n- q2: Which branch should this target?",
         // Succeeding on the same tool clears the streak immediately.
         recs.push(result(5, "c5", "security_record", ToolClass::State, None, false, json!({})));
         assert!(!render(&input(&recs)).contains("Failing tool streak"));
+    }
+
+    #[test]
+    fn hud_surfaces_refuted_findings_and_stale_ruled_out_controls() {
+        use ferret_core::security_state::{
+            Finding, FindingConfidence, FindingSeverity, FindingStatus, StaleControl, StalenessReason,
+            VerificationStatus,
+        };
+        use ferret_core::SessionId;
+
+        let mut ledger = LedgerState::default();
+        ledger.security.findings.insert(
+            "fn-refuted0001".into(),
+            Finding {
+                id: "fn-refuted0001".into(),
+                title: "Auth bypass candidate".into(),
+                description: "desc".into(),
+                impact: "impact".into(),
+                target: "https://app.test".into(),
+                severity: FindingSeverity::High,
+                cvss: None,
+                cvss_vector: None,
+                cvss_breakdown: None,
+                evidence: vec!["e1".into()],
+                counterevidence: "none".into(),
+                confidence: FindingConfidence::High,
+                confidence_rationale: None,
+                severity_change_conditions: "auth".into(),
+                technical_analysis: None,
+                remediation_steps: None,
+                assumptions: None,
+                poc_description: None,
+                poc_handle: None,
+                fix_effort: None,
+                endpoint: None,
+                method: None,
+                cve: None,
+                cwe: None,
+                code_locations: vec![],
+                fix_verification: None,
+                http_exchanges: vec![],
+                asset: None,
+                claim: None,
+                fingerprint: None,
+                status: FindingStatus::Active,
+                withdrawn_reason: None,
+                verification_status: VerificationStatus::Refuted,
+                verified_by: Some("s-judge".into()),
+                verification_notes: vec!["Missing repro".into()],
+                verified_at_ms: Some(1234),
+                recorded_by: SessionId::from("s-lead"),
+                updated_by: SessionId::from("s-lead"),
+                created_n: 1,
+                updated_n: 2,
+                revisions: vec![],
+            },
+        );
+        let stale = [StaleControl {
+            coverage_id: "cv-stale0001".into(),
+            surface: "POST /api/admin".into(),
+            risk_area: "authz".into(),
+            control: "check_auth".into(),
+            location: "src/auth.rs:10".into(),
+            file_path: "src/auth.rs".into(),
+            recorded_sha256: "a".repeat(64),
+            current_sha256: Some("b".repeat(64)),
+            control_commit: None,
+            reason: StalenessReason::HashMismatch,
+        }];
+        let mut args = input(&[]);
+        args.ledger = Some(&ledger);
+        args.stale_controls = &stale;
+        let out = render(&args);
+        assert!(out.contains("Stale ruled-out controls (1):"), "{out}");
+        assert!(out.contains("cv-stale0001 (src/auth.rs): backing file hash_mismatch"), "{out}");
+        assert!(out.contains("Recorded security findings (1):"), "{out}");
+        assert!(out.contains("confidence: high, refuted"), "{out}");
+        assert!(out.contains("Refuted security findings (1):"), "{out}");
     }
 }

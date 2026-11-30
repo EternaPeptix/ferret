@@ -223,7 +223,7 @@ pub(super) struct Read {
 }
 
 /// Every `SecurityOp` action `security_record` offers, in the order of the enum.
-pub(super) const ACTIONS: [&str; 17] = [
+pub(super) const ACTIONS: [&str; 18] = [
     "batch",
     "asset_upsert",
     "credential_add",
@@ -236,6 +236,7 @@ pub(super) const ACTIONS: [&str; 17] = [
     "coverage_update",
     "finding_record",
     "finding_update",
+    "finding_verify",
     "crash_record",
     "relation_add",
     "fact_assert",
@@ -567,6 +568,41 @@ fn read_one(
             );
             if let Some(Value::Object(w)) = m.get_mut("update") {
                 normalize_finding_fields(w, true, &l, &mut notes);
+            }
+        }
+        "finding_verify" => {
+            if !caller.tools.iter().any(|t| t == "verdict") {
+                let how = if caller.tools.iter().any(|t| t == "verify") {
+                    " Use the `verify` tool with `finding` to dispatch an independent verifier."
+                } else {
+                    ""
+                };
+                return Err(refuse(
+                    &p,
+                    &format!("`finding_verify` is reserved for independent verifiers/judges.{how}"),
+                ));
+            }
+            if !m.contains_key("id") {
+                for alias in ["finding_id", "report_id"] {
+                    if let Some(val) = m.remove(alias) {
+                        m.insert("id".into(), val);
+                        notes.push(format!("In {l}, `{alias}` was read as `id`."));
+                        break;
+                    }
+                }
+            }
+            if !m.contains_key("note") {
+                if let Some(val) = m.remove("reason") {
+                    m.insert("note".into(), val);
+                    notes.push(format!("In {l}, `reason` was read as `note`."));
+                }
+            }
+            if let Some(raw) = m.get("status").and_then(Value::as_str).map(str::to_string) {
+                let folded = fold_enum_sep(&raw);
+                if matches!(folded.as_str(), "verified" | "refuted" | "unverified") && folded != raw {
+                    m.insert("status".into(), Value::String(folded.clone()));
+                    notes.push(format!("In {l}, `status` was normalized to `{folded}`."));
+                }
             }
         }
         _ => {}
@@ -1388,10 +1424,11 @@ pub(super) fn shape(action: &str) -> Option<&'static str> {
     Some(match action {
         "asset_upsert" => "{action:asset_upsert, asset:{kind:host|service|endpoint|file|identity, locator, evidence:[eN], mandatory?:true, parent?:assetID}}; a host locator is a bare name or IP such as 10.0.0.5; a service or endpoint locator is one absolute URL such as http://10.0.0.5:8080/login?next=, without a method or a description",
         "coverage_set" => "{action:coverage_set, asset:assetID, disposition:{status:tested, evidence:[eN]} or {status:deferred, reason}}",
-        "coverage_record" => "{action:coverage_record, surface, risk_area, outcome:reported|no_issue_found|ruled_out|not_applicable|needs_follow_up, control?, location?, reason?, evidence?:[eN], asset?:assetID}; ruled_out requires control+location; not_applicable and needs_follow_up require reason; reported requires attested evidence; duplicates are rejected — use coverage_update instead",
-        "coverage_update" => "{action:coverage_update, id:cvID, outcome:reported|no_issue_found|ruled_out|not_applicable|needs_follow_up, control?, location?, reason?, evidence?:[eN]}; updates an existing coverage row while preserving transition history",
+        "coverage_record" => "{action:coverage_record, surface, risk_area, outcome:reported|no_issue_found|ruled_out|not_applicable|needs_follow_up, control?, location?, control_sha256?, control_commit?, reason?, evidence?:[eN], asset?:assetID}; ruled_out requires control+location (control_sha256/control_commit are auto-captured for workspace files); not_applicable and needs_follow_up require reason; reported requires attested evidence; duplicates are rejected — use coverage_update instead",
+        "coverage_update" => "{action:coverage_update, id:cvID, outcome:reported|no_issue_found|ruled_out|not_applicable|needs_follow_up, control?, location?, control_sha256?, control_commit?, reason?, evidence?:[eN]}; updates an existing coverage row while preserving transition history",
         "finding_record" => "{action:finding_record, finding:{title, description, impact, target, evidence:[eN], counterevidence, confidence:high|medium|low, confidence_rationale?, severity_change_conditions, cvss_breakdown?:{attack_vector, attack_complexity, privileges_required, user_interaction, scope, confidentiality, integrity, availability}, severity?:critical|high|medium|low|info, technical_analysis?, remediation_steps?, assumptions?, poc_description?, poc_handle?, fix_effort?, endpoint?, method?, cve?, cwe?, code_locations?:[{file, start_line, end_line, snippet?, label?, fix_before?, fix_after?}], fix_verification?, http_exchanges?, asset?, claim?}}",
         "finding_update" => "{action:finding_update, update:{id:fnID, update_reason, ...fields to replace..., status?:active|withdrawn, withdrawn_reason?}}",
+        "finding_verify" => "{action:finding_verify, id:fnID, status:verified|refuted|unverified, verifier?, note?, ts_ms?}; reserved for independent verifiers/judges",
         "credential_add" => "{action:credential_add, credential:{asset:assetID, principal, secret_handle:out handle of the stored secret, evidence:[eN], unlocks?:[condition], expires_ms?}}",
         "foothold_add" => "{action:foothold_add, foothold:{asset:assetID, principal, access, evidence:[eN], unlocks?:[condition], expires_ms?}}",
         "condition_unlock" => "{action:condition_unlock, conditions:[condition], evidence:[eN]}",
@@ -1528,7 +1565,7 @@ mod tests {
         let mut sorted = ACTIONS.to_vec();
         sorted.sort_unstable();
         sorted.dedup();
-        assert_eq!(sorted.len(), 17);
+        assert_eq!(sorted.len(), 18);
     }
 
     #[test]

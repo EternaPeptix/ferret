@@ -4691,6 +4691,8 @@ done
                         disposition: "ruled_out".into(),
                         note: "bound params".into(),
                         at_ms: 300,
+                        control_sha256: None,
+                        control_location: None,
                         prev: String::new(),
                     },
                 ],

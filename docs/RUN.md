@@ -642,6 +642,7 @@ Exit status of `run` and `send`: 0 after `Finished` or `Yielded`; 2 when you are
 | `ferret status [--json]` | the daemon, each model profile and whether its server answered, live Signal bridge state, counts, free disk space |
 | `ferret open [--print]` | open the web UI in the browser (`--print` prints the address instead) |
 | `ferret run [options] [--file PATH]... <task...>` | start a session and follow it; `-d` starts it and returns; `--file` attaches files (the workspace must already exist) |
+| `ferret watch --target <name> -w <dir> [--pack vr] [--every 6h] [--on-git-change] [--max-waves N] [--once] [--model P] [--json]` | run bounded continuous or diff-triggered discovery waves against a target, checking git diffs, stale `ruled_out` controls, and untested surfaces |
 | `ferret chat [options]` | turn-by-turn `chat` session; `--session <id>` continues one (reprinting recent context); `/quit` leaves |
 | `ferret ls [-a] [--wide] [--json]` (alias `list`) | list sessions with mission IDs (`-a`: archived too; `--wide`: add pack and workspace columns) |
 | `ferret tail <session> [--since <seq> \| -n/--last <N>] [--no-follow] [--no-exchanges] [--json/--jsonl]` | print a session's record and follow it (`-n` shows the last `N` records; `-v` prints `#seq` numbers; `--json` emits JSONL) |
@@ -661,7 +662,7 @@ Exit status of `run` and `send`: 0 after `Finished` or `Yielded`; 2 when you are
 | `ferret inbox [--json]` | list questions, approvals, scope requests and blockers waiting for you |
 | `ferret answer <item> [text... \| --dismiss]` | answer or dismiss an inbox item (`<item>`: id, prefix, unique 4+ char suffix, `last`, or `.` for the sole waiting item; bare `1..N` selects a numbered option; reads piped stdin when `text` is omitted; `--dismiss` or empty on TTY dismisses non-blocking items) |
 | `ferret ledger <session\|mission> [--json]` | print the mission ledger |
-| `ferret findings <session\|mission> [-a/--all] [--severity <level>] [--json]` | show a mission's structured security findings and surface coverage (`-a`: include withdrawn; `--severity`: `critical\|high\|medium\|low\|info`) |
+| `ferret findings <session\|mission> [-a/--all] [--severity <level>] [--verified-only] [--json]` | show a mission's structured security findings (with verification status) and surface coverage (`-a`: include withdrawn; `--verified-only`: only `verified` findings; `--severity`: `critical\|high\|medium\|low\|info`) |
 | `ferret sarif <session\|mission> [-o <path>] [--include-secrets] [--repo-name ...] [--repo-uri ...] [--commit ...] [--branch ...] [--git-ref ...]` | export active findings and coverage provenance as SARIF 2.1.0 (secrets redacted by default; pass `--include-secrets` to opt out) |
 | `ferret traffic <session> [--host <host>] [--after <seq>] [-n <limit>] [--json]` (alias `exchanges`) | inspect captured HTTP exchanges for a session (`--target <name> [--node <node>]` inspects across all missions of a target instead) |
 | `ferret har export <session\|mission> [-o <path>] [--host <host>] [--limit <N>] [--include-secrets]` | export captured HTTP exchanges as HAR 1.2 JSON (sanitized by default; pass `--include-secrets` to opt out) |
@@ -670,7 +671,7 @@ Exit status of `run` and `send`: 0 after `Finished` or `Yielded`; 2 when you are
 | `ferret mail check` | verify `[mail]` configuration, credentials, read-only mailbox access, and sender allowlist |
 | `ferret signal check` / `signal test [message...]` | verify `[signal]` config, `signal-cli` health, account registration and daemon bridge status / send a test message |
 | `ferret packs [--json]` (alias `pack`) | list installed packs and their roles |
-| `ferret score <session\|mission> [--json]` | what the mission's work took: steps, malformed calls, refused finishes and quotes, verifier verdicts, fresh starts, `hand_off` and `ask_for` uses |
+| `ferret score <session\|mission> [--json]` | what the mission's work took: steps, malformed calls, refused finishes and quotes, verifier verdicts, fresh starts, `hand_off`/`ask_for` uses, harness tax, and compute efficiency (completion tokens, uncached prompt tokens, verified findings per 1M uncached tokens) |
 | `ferret window <session> [--json]` | what is in the model's context, and what was folded out |
 | `ferret net <session> [-n <limit>] [--json]` / `ferret net --noise [--json]` | network decisions and granted hosts for a session, or (`--noise`) live egress noise-governor status |
 | `ferret out <handle> [--lines a:b]` | print a stored tool output |
@@ -735,11 +736,28 @@ then its agents and verifiers) and a total. `steps` and `to finish` (steps up to
 `-` when there was none), `calls` and how many were `malformed` (cut short or refused as invalid),
 `finish refused` (of how many finish calls), `quote refused` (a finish or an evidence record whose
 quote did not check), `verifier` (finishes accepted, of those a verifier judged), `fresh starts`, and how often a session used
-`hand_off` and `ask_for`.
+`hand_off` and `ask_for`, followed by `Harness tax:` and `Efficiency:` (completion tokens, uncached prompt tokens, and verified findings per 1M uncached tokens).
 `?` marks a count that a log written by an older ferret did not record. `--json` prints the same counts
-for a script. They say what the work cost and how often the harness sent it back, not whether the
+plus an `efficiency` object for a script. They say what the work cost and how often the harness sent it back, not whether the
 result is right. To see whether a change to a prompt, a pack or the configuration helped, score the
 same tasks before and after it.
+
+### Continuous sweeps (`ferret watch`) & self-hardening
+
+`ferret watch` runs bounded discovery waves against a named target through the daemon API:
+
+```
+ferret watch --target acme -w /path/to/repo --pack vr --every 6h --on-git-change --max-waves 4
+```
+
+Each wave compares the workspace's git HEAD against `~/.ferret/targets/<name>/watch.json`, inspects `ruled_out`
+controls for file-hash staleness (strictly within the workspace root), and prioritizes untested target surfaces.
+Under `--on-git-change`, waves with neither a git HEAD change nor any stale `ruled_out` control are skipped
+(except on the first run or with `--once`). Each completed wave summarizes newly `verified` findings and
+scorecard efficiency.
+
+To audit Ferret's own security-critical crates (`ferret-net`, `ferret-tools`, `ferret-core`, `ferret-daemon`),
+use `python3 -B tools/self-harden.py --dry-run` (or `--run --diff-base origin/main`); see `docs/SELF-HARDEN.md`.
 
 `ferret gc` reports the stored outputs that appear in no file under `~/.ferret/sessions` or
 `~/.ferret/missions` and are older than one hour; `--apply` deletes them. Deleting a session's directory

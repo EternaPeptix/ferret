@@ -52,6 +52,10 @@ pub struct FakeOrch {
     pub target: Mutex<Option<(String, Vec<ferret_core::target::NodeView>)>>,
     /// Prior-mission findings returned by `find_duplicate_findings` in tests.
     pub duplicate_findings: Mutex<Vec<ferret_core::target::TargetFinding>>,
+    /// Prior-mission dead ends returned by `target_dead_ends` in tests.
+    pub target_dead_ends: Mutex<Vec<ferret_core::target::TargetDeadEnd>>,
+    /// Prior-mission dispositions returned by `target_dispositions_*` in tests.
+    pub target_dispositions: Mutex<Vec<ferret_core::target::TargetDisposition>>,
 }
 
 fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
@@ -226,6 +230,41 @@ impl Orchestrator for FakeOrch {
         _param_or_sink: &str,
     ) -> Vec<ferret_core::target::TargetFinding> {
         lock(&self.duplicate_findings).clone()
+    }
+
+    fn target_dead_ends(
+        &self,
+        _session: &SessionId,
+        surface: Option<&str>,
+    ) -> Vec<ferret_core::target::TargetDeadEnd> {
+        let all = lock(&self.target_dead_ends).clone();
+        match surface.map(str::trim).filter(|s| !s.is_empty()) {
+            Some(q) => all.into_iter().filter(|d| ferret_core::target::surface_matches(q, &d.surface)).collect(),
+            None => all,
+        }
+    }
+
+    fn target_dispositions_for_surface(
+        &self,
+        _session: &SessionId,
+        surface: &str,
+    ) -> Vec<ferret_core::target::TargetDisposition> {
+        lock(&self.target_dispositions)
+            .iter()
+            .filter(|d| ferret_core::target::surface_matches(surface, &d.surface))
+            .cloned()
+            .collect()
+    }
+
+    fn target_dispositions_with_control_hash(
+        &self,
+        _session: &SessionId,
+    ) -> Vec<ferret_core::target::TargetDisposition> {
+        lock(&self.target_dispositions)
+            .iter()
+            .filter(|d| d.control_sha256.as_deref().is_some_and(|h| !h.is_empty()))
+            .cloned()
+            .collect()
     }
 
     async fn box_access(&self, _session: &SessionId) -> Result<Arc<ferret_tools::boxctl::MissionBox>, String> {

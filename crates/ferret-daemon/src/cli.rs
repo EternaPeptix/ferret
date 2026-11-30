@@ -232,6 +232,8 @@ pub enum Command {
     Open(OpenArgs),
     /// Start a session with a message and follow it
     Run(RunArgs),
+    /// Run bounded continuous or diff-triggered discovery waves against a target
+    Watch(WatchArgs),
     /// Talk to a chat session on the terminal
     Chat(ChatArgs),
     /// List sessions
@@ -421,6 +423,9 @@ pub struct FindingsArgs {
     /// Filter by severity: critical, high, medium, low, or info
     #[arg(long)]
     pub severity: Option<String>,
+    /// Show only findings with verification status `verified`
+    #[arg(long)]
+    pub verified_only: bool,
     /// Show the per-(surface, risk_area) security coverage matrix
     #[arg(long)]
     pub coverage: bool,
@@ -666,6 +671,37 @@ pub struct RunArgs {
     pub files: Vec<PathBuf>,
     /// The task ("-" or nothing: read standard input)
     pub message: Vec<String>,
+}
+
+#[derive(Args, Debug, Clone, PartialEq, Eq)]
+pub struct WatchArgs {
+    /// Target name (`ferret target add`) to sweep continuously
+    #[arg(long, value_name = "NAME")]
+    pub target: String,
+    /// Workspace directory to inspect for git changes and stale `ruled_out` controls
+    #[arg(short = 'w', long, value_name = "PATH")]
+    pub workspace: PathBuf,
+    /// Pack to run each wave with (default: vr)
+    #[arg(long, default_value = "vr")]
+    pub pack: String,
+    /// Interval between waves (e.g. 30s, 30m, 6h, 1d; default: 6h)
+    #[arg(long, value_name = "DURATION")]
+    pub every: Option<String>,
+    /// Skip launching a wave when neither git HEAD changed nor any `ruled_out` control became stale
+    #[arg(long)]
+    pub on_git_change: bool,
+    /// Stop after running at most N waves
+    #[arg(long, value_name = "N")]
+    pub max_waves: Option<u32>,
+    /// Run a single evaluation/wave and exit without waiting
+    #[arg(long)]
+    pub once: bool,
+    /// Model profile from the configuration (`ferret models list`)
+    #[arg(short, long)]
+    pub model: Option<String>,
+    /// Output wave summaries as JSON (one object per line)
+    #[arg(long)]
+    pub json: bool,
 }
 
 #[derive(Args, Debug)]
@@ -1340,7 +1376,36 @@ fn format_score_text(view: &ferret_agent::runtime::ScoreView, style: &Style) -> 
         text.push('\n');
     }
     text.push_str(&format!("Harness tax: {}\n", view.total.harness_tax_summary()));
+    text.push_str(&format!("Efficiency: {}\n", render::score_efficiency_summary(&view.total)));
     text
+}
+
+#[derive(serde::Serialize)]
+struct ScoreEfficiencyJson {
+    completion_tokens_total: u64,
+    uncached_prompt_tokens: u64,
+    verified_findings: u64,
+    verified_findings_per_1m_uncached: Option<f64>,
+}
+
+#[derive(serde::Serialize)]
+struct ScoreJsonView<'a> {
+    #[serde(flatten)]
+    view: &'a ferret_agent::runtime::ScoreView,
+    efficiency: ScoreEfficiencyJson,
+}
+
+fn format_score_json(view: &ferret_agent::runtime::ScoreView) -> Result<String, String> {
+    let payload = ScoreJsonView {
+        view,
+        efficiency: ScoreEfficiencyJson {
+            completion_tokens_total: view.total.completion_tokens_total,
+            uncached_prompt_tokens: view.total.uncached_prompt_tokens(),
+            verified_findings: view.total.verified_findings,
+            verified_findings_per_1m_uncached: view.total.verified_findings_per_1m_uncached(),
+        },
+    };
+    serde_json::to_string_pretty(&payload).map_err(|e| format!("The score could not be written: {e}"))
 }
 
 fn json_out<T: serde::Serialize>(value: &T) -> Result<i32, String> {
@@ -2185,6 +2250,7 @@ async fn dispatch(command: Command) -> Result<i32, String> {
         }
         Command::Open(a) => cmd_open(&paths, &a).await,
         Command::Run(a) => cmd_run(&paths, a).await,
+        Command::Watch(a) => crate::watch::run(&paths, a).await,
         Command::Chat(a) => cmd_chat(&paths, a).await,
         Command::Ls(a) => {
             let list = client_of(&paths)?.sessions(a.all).await?;
@@ -2461,6 +2527,10 @@ async fn dispatch(command: Command) -> Result<i32, String> {
                     .values()
                     .filter(|f| a.all || f.status == ferret_core::security_state::FindingStatus::Active)
                     .filter(|f| {
+                        !a.verified_only
+                            || f.verification_status == ferret_core::security_state::VerificationStatus::Verified
+                    })
+                    .filter(|f| {
                         a.severity.as_deref().is_none_or(|s| f.severity.as_str().eq_ignore_ascii_case(s.trim()))
                     })
                     .collect();
@@ -2480,7 +2550,8 @@ async fn dispatch(command: Command) -> Result<i32, String> {
             if a.coverage {
                 return block(&render::surface_coverage_table(&view.state, &st)).map(|()| 0);
             }
-            block(&render::findings_table(&view.state, a.all, a.severity.as_deref(), &st)).map(|()| 0)
+            block(&render::findings_table_opts(&view.state, a.all, a.severity.as_deref(), a.verified_only, &st))
+                .map(|()| 0)
         }
         Command::Traffic(a) => {
             let c = client_of(&paths)?;
@@ -2744,7 +2815,7 @@ async fn dispatch(command: Command) -> Result<i32, String> {
             let mission = c.mission_of(&a.session).await?;
             let view = c.score(&mission).await?;
             let text = if a.json {
-                serde_json::to_string_pretty(&view).map_err(|e| format!("The score could not be written: {e}"))?
+                format_score_json(&view)?
             } else {
                 format_score_text(&view, &style())
             };
@@ -4744,8 +4815,74 @@ mod tests {
         let style = Style { color: false, width: 100 };
         let rendered = format_score_text(&view, &style);
         let table = render::score_table(&view, &style);
-        assert_eq!(rendered, format!("{table}Harness tax: {}\n", card.harness_tax_summary()));
-        assert!(rendered.ends_with(&format!("Harness tax: {}\n", card.harness_tax_summary())));
+        assert_eq!(
+            rendered,
+            format!(
+                "{table}Harness tax: {}\nEfficiency: {}\n",
+                card.harness_tax_summary(),
+                render::score_efficiency_summary(&card)
+            )
+        );
+        let json_str = format_score_json(&view).unwrap();
+        let parsed: serde_json::Value = serde_json::from_str(&json_str).unwrap();
+        assert_eq!(parsed["mission"], "m-1");
+        assert_eq!(parsed["efficiency"]["completion_tokens_total"], 0);
+        assert_eq!(parsed["efficiency"]["uncached_prompt_tokens"], 0);
+        assert_eq!(parsed["efficiency"]["verified_findings"], 0);
+        assert!(parsed["efficiency"]["verified_findings_per_1m_uncached"].is_null());
+        // Remains backward-compatible with ScoreView deserialization.
+        let _: ScoreView = serde_json::from_str(&json_str).unwrap();
+    }
+
+    #[test]
+    fn watch_and_findings_verified_only_cli_parse() {
+        let Command::Watch(w) = ok(&[
+            "watch",
+            "--target",
+            "acme",
+            "-w",
+            "/tmp/repo",
+            "--every",
+            "30m",
+            "--on-git-change",
+            "--max-waves",
+            "3",
+            "--once",
+            "--model",
+            "local",
+            "--json",
+        ]) else {
+            panic!("not watch");
+        };
+        assert_eq!(w.target, "acme");
+        assert_eq!(w.workspace, PathBuf::from("/tmp/repo"));
+        assert_eq!(w.pack, "vr");
+        assert_eq!(w.every.as_deref(), Some("30m"));
+        assert!(w.on_git_change);
+        assert_eq!(w.max_waves, Some(3));
+        assert!(w.once);
+        assert_eq!(w.model.as_deref(), Some("local"));
+        assert!(w.json);
+
+        let Command::Watch(w_def) = ok(&["watch", "--target", "acme", "-w", "/tmp/repo", "--pack", "webapp"]) else {
+            panic!("not watch default");
+        };
+        assert_eq!(w_def.pack, "webapp");
+        assert_eq!(w_def.every, None);
+        assert!(!w_def.on_git_change);
+        assert!(!w_def.once);
+        assert!(!w_def.json);
+
+        // Missing required --target or -w is rejected.
+        rejected(&["watch", "--target", "acme"]);
+        rejected(&["watch", "-w", "/tmp/repo"]);
+
+        // `ferret findings --verified-only`
+        let Command::Findings(f) = ok(&["findings", "last", "--verified-only", "--json"]) else {
+            panic!("not findings");
+        };
+        assert!(f.verified_only);
+        assert!(f.json);
     }
 
     #[test]

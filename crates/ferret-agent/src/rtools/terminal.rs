@@ -1017,7 +1017,15 @@ impl Finish {
         if !verified.is_empty() {
             let summary = cut_chars(answer.trim(), 240);
             let (_, st) = s
-                .ledger_append(false, LedgerOp::ClaimAdd { text: summary.clone(), assets: Vec::new() })
+                .ledger_append(
+                    false,
+                    LedgerOp::ClaimAdd {
+                        text: summary.clone(),
+                        assets: Vec::new(),
+                        branches_from: Vec::new(),
+                        challenges: Vec::new(),
+                    },
+                )
                 .map_err(err_out)?;
             let claim_id =
                 st.claims.last().map(|c| c.id.clone()).ok_or_else(|| {
@@ -1199,6 +1207,7 @@ impl Finish {
                 harness: true,
                 prerequisite: None,
                 workspace: Workspace::Shared,
+                verifying_finding: None,
             };
             // A verifier that cannot be run is a fault of the harness: it is retried with a fresh one, and when
             // it still cannot be run the finish is held, never escalated and never delivered as verified.
@@ -2451,7 +2460,7 @@ mod tests {
 
     fn observed_evidence(r: &Rig, body: &str, tool: &str, session: &str, role: Option<&str>) -> String {
         r.user_op(LedgerOp::GoalSet { text: "fixture goal".into() });
-        r.model_op(LedgerOp::ClaimAdd { text: "fixture observation".into(), assets: Vec::new() });
+        r.model_op(LedgerOp::ClaimAdd { text: "fixture observation".into(), assets: Vec::new(), branches_from: Vec::new(), challenges: Vec::new() });
         let blob = r.env.ctx.blobs.put_bytes(body.as_bytes()).unwrap();
         r.orch.produced(&blob, session, "oracle-call", tool, ToolClass::Exec);
         if let Some(role) = role {
@@ -2946,7 +2955,7 @@ mod tests {
     #[tokio::test]
     async fn lead_finish_with_open_items_is_refused() {
         let r = lead();
-        r.model_op(LedgerOp::ClaimAdd { text: "the parser is fixed".into(), assets: Vec::new() });
+        r.model_op(LedgerOp::ClaimAdd { text: "the parser is fixed".into(), assets: Vec::new(), branches_from: Vec::new(), challenges: Vec::new() });
         let res = r.call("finish", json!({"answer": "all done"})).await;
         assert_eq!(res.status, Status::Error);
         assert!(res.text.contains("still has open items"), "{}", res.text);
@@ -3065,7 +3074,7 @@ mod tests {
     /// Record a run of the target: a supported claim with attested execution evidence. Returns the evidence id.
     fn record_run(r: &Rig) -> String {
         let claim = format!("c{}", r.shared.ledger().unwrap().claims.len() + 1);
-        r.model_op(LedgerOp::ClaimAdd { text: "the target runs".into(), assets: Vec::new() });
+        r.model_op(LedgerOp::ClaimAdd { text: "the target runs".into(), assets: Vec::new(), branches_from: Vec::new(), challenges: Vec::new() });
         r.model_op(LedgerOp::EvidenceAdd(EvidenceInput {
             claim: claim.clone(),
             kind: EvidenceKind::Execution,
@@ -3089,7 +3098,7 @@ mod tests {
     /// it fails if the evidence tool records a scan as a run. Returns the evidence id.
     async fn record_analysis(r: &Rig) -> String {
         let claim = format!("c{}", r.shared.ledger().unwrap().claims.len() + 1);
-        r.model_op(LedgerOp::ClaimAdd { text: "the target has a vulnerable dependency".into(), assets: Vec::new() });
+        r.model_op(LedgerOp::ClaimAdd { text: "the target has a vulnerable dependency".into(), assets: Vec::new(), branches_from: Vec::new(), challenges: Vec::new() });
         let h = r.output_graded(
             "pkg:cargo/time@0.1.44 RUSTSEC-2020-0071 reachable\n",
             "dep_scan",
@@ -3293,7 +3302,7 @@ mod tests {
         let id = asset.id().unwrap();
         r.model_op(LedgerOp::Security(SecurityOp::AssetUpsert { asset }));
         r.model_op(LedgerOp::PlanAdd { text: "try the other parser".into() });
-        r.model_op(LedgerOp::DeadEnd { what: "regex parser".into(), why: "no recursion".into() });
+        r.model_op(LedgerOp::DeadEnd { what: "regex parser".into(), why: "no recursion".into(), surface: None, parent_claim: None, failed_assumption: None, remaining_gap: None });
         let before = r.shared.ledger().unwrap();
         let res = r.call("finish", json!({"answer": "No result."})).await;
         assert_eq!(res.status, Status::Error, "{}", res.text);
@@ -3456,7 +3465,7 @@ mod tests {
         assert_eq!(spawn_count(&r), 1);
         assert_eq!(open_objections(&r), 2);
         // Static evidence and unattested records settle nothing; an execution record after them does.
-        r.model_op(LedgerOp::ClaimAdd { text: "read the source".into(), assets: Vec::new() });
+        r.model_op(LedgerOp::ClaimAdd { text: "read the source".into(), assets: Vec::new(), branches_from: Vec::new(), challenges: Vec::new() });
         r.model_op(LedgerOp::EvidenceAdd(EvidenceInput {
             claim: "c2".into(),
             kind: EvidenceKind::Static,
@@ -4734,6 +4743,8 @@ mod tests {
     fn brief_lists_supported_claims_and_cuts_long_quotes() {
         let claim = |id: &str, text: &str, status| ferret_core::ledger::Claim {
             assets: Vec::new(),
+            branches_from: Vec::new(),
+            challenges: Vec::new(),
             id: id.into(),
             text: text.into(),
             status,
@@ -4782,6 +4793,8 @@ mod tests {
         let st = LedgerState {
             claims: vec![ferret_core::ledger::Claim {
                 assets: Vec::new(),
+                branches_from: Vec::new(),
+                challenges: Vec::new(),
                 id: "c1".into(),
                 text: "it works".into(),
                 status: ClaimStatus::Supported,
@@ -4814,7 +4827,7 @@ mod tests {
     #[tokio::test]
     async fn finish_gives_the_verifier_the_handles_of_the_evidence_it_rests_on() {
         let r = lead();
-        r.model_op(LedgerOp::ClaimAdd { text: "the parser is fixed".into(), assets: Vec::new() });
+        r.model_op(LedgerOp::ClaimAdd { text: "the parser is fixed".into(), assets: Vec::new(), branches_from: Vec::new(), challenges: Vec::new() });
         let h = r.output("line one\nline two\n", "bash", ToolClass::Exec);
         r.model_op(LedgerOp::EvidenceAdd(EvidenceInput {
             claim: "c1".into(),
@@ -4997,7 +5010,7 @@ mod tests {
 
         // Once concluded, an open claim causes check_finish_lead refusal tagged REFUSAL_CEREMONY.
         conclude_met(&r_std).await;
-        r_std.model_op(LedgerOp::ClaimAdd { text: "left open".into(), assets: Vec::new() });
+        r_std.model_op(LedgerOp::ClaimAdd { text: "left open".into(), assets: Vec::new(), branches_from: Vec::new(), challenges: Vec::new() });
         let open_ref = r_std.call("finish", json!({"answer": "Done"})).await;
         assert_eq!(open_ref.status, Status::Error);
         assert_eq!(open_ref.meta.get(META_REFUSAL), Some(&json!(REFUSAL_CEREMONY)));
@@ -5101,7 +5114,12 @@ mod tests {
     /// A supported claim with attested execution evidence from `call-0`; returns the evidence id.
     fn claim_about(r: &Rig, text: &str, assets: Vec<String>) -> String {
         let claim = format!("c{}", r.shared.ledger().unwrap().claims.len() + 1);
-        r.model_op(LedgerOp::ClaimAdd { text: text.into(), assets });
+        r.model_op(LedgerOp::ClaimAdd {
+            text: text.into(),
+            assets,
+            branches_from: Vec::new(),
+            challenges: Vec::new(),
+        });
         r.model_op(LedgerOp::EvidenceAdd(EvidenceInput {
             claim: claim.clone(),
             kind: EvidenceKind::Execution,
@@ -5235,7 +5253,7 @@ mod tests {
             true,
             ferret_core::config::AgentsCfg::default(),
         );
-        r.model_op(LedgerOp::ClaimAdd { text: "surface check".into(), assets: vec![] });
+        r.model_op(LedgerOp::ClaimAdd { text: "surface check".into(), assets: vec![], branches_from: Vec::new(), challenges: Vec::new() });
         let read_blob = r.env.ctx.blobs.put_bytes(b"fn check_auth() {}\n").unwrap();
         r.model_op(LedgerOp::EvidenceAdd(EvidenceInput {
             claim: "c1".into(),
@@ -5258,6 +5276,8 @@ mod tests {
             reason: None,
             control: Some("check_auth".into()),
             location: Some("src/auth.rs:1".into()),
+            control_sha256: None,
+            control_commit: None,
             evidence: vec!["e1".into()],
             asset: None,
         }));
@@ -5273,6 +5293,8 @@ mod tests {
             reason: Some("need runtime test".into()),
             control: None,
             location: None,
+            control_sha256: None,
+            control_commit: None,
             evidence: vec![],
         }));
         let blocked_fu = r.call("finish", json!({"answer": "still open"})).await;
@@ -5301,6 +5323,8 @@ mod tests {
             reason: None,
             control: Some("check_auth".into()),
             location: Some("src/auth.rs:1".into()),
+            control_sha256: None,
+            control_commit: None,
             evidence: vec!["e2".into()],
         }));
 
@@ -5394,7 +5418,7 @@ mod tests {
             r.user_op(LedgerOp::GoalSet { text: "verify service behaviour".into() });
             let run_handle = r.output("PASS: smoke check ok\n", "bash", ToolClass::Exec);
             let run_blob = r.env.ctx.blobs.resolve(&run_handle).unwrap();
-            r.model_op(LedgerOp::ClaimAdd { text: "initial hypothesis".into(), assets: vec![] });
+            r.model_op(LedgerOp::ClaimAdd { text: "initial hypothesis".into(), assets: vec![], branches_from: Vec::new(), challenges: Vec::new() });
             r.model_op(LedgerOp::EvidenceAdd(EvidenceInput {
                 claim: "c1".into(),
                 kind: EvidenceKind::Execution,
@@ -5450,7 +5474,7 @@ mod tests {
             true,
             ferret_core::config::AgentsCfg::default(),
         );
-        r.model_op(LedgerOp::ClaimAdd { text: "SQLi on /api/users".into(), assets: vec![] });
+        r.model_op(LedgerOp::ClaimAdd { text: "SQLi on /api/users".into(), assets: vec![], branches_from: Vec::new(), challenges: Vec::new() });
         let read_blob = r.env.ctx.blobs.put_bytes(b"SELECT * FROM users\n").unwrap();
         r.model_op(LedgerOp::EvidenceAdd(EvidenceInput {
             claim: "c1".into(),
@@ -5473,6 +5497,8 @@ mod tests {
             reason: None,
             control: None,
             location: None,
+            control_sha256: None,
+            control_commit: None,
             evidence: vec!["e1".into()],
             asset: None,
         }));
@@ -5514,6 +5540,8 @@ mod tests {
             reason: None,
             control: None,
             location: None,
+            control_sha256: None,
+            control_commit: None,
             evidence: vec!["e2".into()],
         }));
 

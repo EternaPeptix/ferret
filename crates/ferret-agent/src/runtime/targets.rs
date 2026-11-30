@@ -9,8 +9,8 @@ use ferret_core::security_state::{
     canonical_locator, AssetKind, CodeLocation, CoverageDisposition, Finding, FindingStatus, SecurityOp, SurfaceOutcome,
 };
 use ferret_core::target::{
-    claim_hosts, locator_host, node_id, path_template, registrable_domain, GraphLine, NodeKind, Scope, TargetFinding,
-    TargetStore,
+    claim_hosts, locator_host, node_id, path_template, registrable_domain, GraphLine, NodeKind, Scope, TargetDeadEnd,
+    TargetDisposition, TargetFinding, TargetStore,
 };
 use std::net::IpAddr;
 use std::time::Instant;
@@ -236,6 +236,50 @@ impl Inner {
         }
     }
 
+    /// Prior-mission dead ends in the mission target's graph (optionally filtered to `surface`).
+    pub(super) fn target_dead_ends(&self, session: &SessionId, surface: Option<&str>) -> Vec<TargetDeadEnd> {
+        let Some((t, mission)) = self.target_of(session) else { return Vec::new() };
+        let res = match surface.map(str::trim).filter(|s| !s.is_empty()) {
+            Some(s) => self.target_store().dead_ends_for_surface(&t.name, s),
+            None => self.target_store().dead_ends(&t.name),
+        };
+        match res {
+            Ok(items) => items.into_iter().filter(|d| d.mission != mission).collect(),
+            Err(e) => {
+                tracing::warn!(target_name = %t.name, "dead-end lookup failed: {e}");
+                Vec::new()
+            }
+        }
+    }
+
+    /// Prior-mission risk-area dispositions in the mission target's graph matching `surface`.
+    pub(super) fn target_dispositions_for_surface(
+        &self,
+        session: &SessionId,
+        surface: &str,
+    ) -> Vec<TargetDisposition> {
+        let Some((t, mission)) = self.target_of(session) else { return Vec::new() };
+        match self.target_store().dispositions_for_surface(&t.name, surface) {
+            Ok(items) => items.into_iter().filter(|d| d.mission != mission).collect(),
+            Err(e) => {
+                tracing::warn!(target_name = %t.name, "disposition surface lookup failed: {e}");
+                Vec::new()
+            }
+        }
+    }
+
+    /// Prior-mission dispositions in the mission target's graph that carry a `control_sha256` hash.
+    pub(super) fn target_dispositions_with_control_hash(&self, session: &SessionId) -> Vec<TargetDisposition> {
+        let Some((t, mission)) = self.target_of(session) else { return Vec::new() };
+        match self.target_store().dispositions_with_control_hash(&t.name) {
+            Ok(items) => items.into_iter().filter(|d| d.mission != mission).collect(),
+            Err(e) => {
+                tracing::warn!(target_name = %t.name, "disposition hash lookup failed: {e}");
+                Vec::new()
+            }
+        }
+    }
+
     /// Record a host -> IP DNS resolution observed by the proxy audit hook, deduplicated per `(target, host, ip)`.
     pub(super) fn target_resolves(&self, session: &SessionId, ts: u64, host: &str, ip: &str) {
         let host = host.trim().trim_end_matches('.').trim_matches(['[', ']']).to_ascii_lowercase();
@@ -301,6 +345,11 @@ impl Inner {
         self.target_write(&t, l.out);
     }
 
+    pub(super) fn session_secrets(&self, session: &SessionId) -> Option<Arc<ferret_core::creds::Secrets>> {
+        let st = self.st();
+        st.known.get(session).and_then(|k| k.active.as_ref()).and_then(|a| a.shared.traffic.secrets.get()).cloned()
+    }
+
     /// A ledger op the mission's ledger took (T4 + Wave B): assets, coverage, structured findings,
     /// risk-area dispositions, dead ends, host -> IP resolves, and claims.
     pub(super) fn target_ledger(&self, session: &SessionId, op: &LedgerOp, state: &LedgerState) {
@@ -309,22 +358,32 @@ impl Inner {
         let mut l = Lines { out: Vec::new(), mission, session: session.as_str().to_string(), ts: now_ms() };
         match op {
             LedgerOp::Security(s) => security_lines(&mut l, s, state),
-            LedgerOp::DeadEnd { what, why } => {
+            LedgerOp::DeadEnd { what, why, surface, parent_claim, failed_assumption, remaining_gap } => {
                 let what_t = what.trim();
                 let why_t = why.trim();
                 if what_t.is_empty() {
                     return;
                 }
-                let surface = extract_dead_end_surface(what_t);
-                let summary = if why_t.is_empty() {
+                let secrets = self.session_secrets(session);
+                let scrub = |s: &str| sanitize_embedded_urls_and_text(s, secrets.as_deref());
+                let raw_surface = surface
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string)
+                    .unwrap_or_else(|| extract_dead_end_surface(what_t));
+                let raw_summary = if why_t.is_empty() {
                     what_t.to_string()
                 } else {
                     format!("{what_t}: {why_t}")
                 };
                 l.out.push(GraphLine::DeadEnd {
                     mission: l.mission.clone(),
-                    surface,
-                    summary,
+                    surface: scrub(&raw_surface),
+                    summary: scrub(&raw_summary),
+                    parent_claim: parent_claim.clone(),
+                    failed_assumption: failed_assumption.as_deref().map(&scrub),
+                    remaining_gap: remaining_gap.as_deref().map(&scrub),
                     at_ms: l.ts,
                     prev: String::new(),
                 });
@@ -367,6 +426,52 @@ fn format_code_sink(loc: &CodeLocation) -> String {
     let file = ferret_core::security_state::validate_relative_posix_path(&loc.file)
         .unwrap_or_else(|_| loc.file.trim().to_string());
     format!("{file}:{}", loc.start_line)
+}
+
+/// Redact mounted credential secrets, embedded URL/relative-path query secrets (even when wrapped in
+/// quotes, backticks, or brackets/parentheses), and generic secret patterns before persisting or
+/// injecting untrusted text across missions.
+pub(crate) fn sanitize_embedded_urls_and_text(raw: &str, secrets: Option<&ferret_core::creds::Secrets>) -> String {
+    let mut text = match secrets.filter(|s| !s.is_empty()) {
+        Some(sec) => sec.redact(raw).into_owned(),
+        None => raw.to_string(),
+    };
+    if text.contains("://") || text.contains('?') {
+        const LEAD: &[char] = &['(', '[', '<', '"', '\'', '`'];
+        const TRAIL: &[char] = &[')', ']', '>', '"', '\'', '`', ',', ';'];
+        text = text
+            .split_whitespace()
+            .map(|tok| {
+                let lead_end = tok.find(|c: char| !LEAD.contains(&c)).unwrap_or(tok.len());
+                let rest = &tok[lead_end..];
+                let core_end = {
+                    let mut end = rest.len();
+                    while end > 0 {
+                        if rest[..end].ends_with("[redacted]") {
+                            break;
+                        }
+                        let Some(ch) = rest[..end].chars().next_back() else { break };
+                        if TRAIL.contains(&ch) {
+                            end -= ch.len_utf8();
+                        } else {
+                            break;
+                        }
+                    }
+                    end
+                };
+                let prefix = &tok[..lead_end];
+                let core = &rest[..core_end];
+                let suffix = &rest[core_end..];
+                if core.contains("://") || (core.starts_with('/') && core.contains('?')) {
+                    format!("{prefix}{}{suffix}", ferret_core::sanitize::sanitize_url(core, &[]))
+                } else {
+                    tok.to_string()
+                }
+            })
+            .collect::<Vec<_>>()
+            .join(" ");
+    }
+    ferret_core::sanitize::sanitize_text(&text, &[]).into_owned()
 }
 
 /// Compute the 3-axis `(vuln_class, surface, param_or_sink)` tuple shared by `GraphLine::SecurityFinding`
@@ -613,7 +718,7 @@ fn security_lines(l: &mut Lines, op: &SecurityOp, state: &LedgerState) {
                 prev: String::new(),
             });
         }
-        SecurityOp::CoverageRecord { surface, risk_area, outcome, control, location, reason, .. } => {
+        SecurityOp::CoverageRecord { surface, risk_area, outcome, control, location, control_sha256, reason, .. } => {
             if matches!(outcome, SurfaceOutcome::RuledOut | SurfaceOutcome::NeedsFollowUp) {
                 l.out.push(GraphLine::Disposition {
                     mission: l.mission.clone(),
@@ -621,23 +726,37 @@ fn security_lines(l: &mut Lines, op: &SecurityOp, state: &LedgerState) {
                     risk_area: risk_area.clone(),
                     disposition: outcome.as_str().to_string(),
                     note: format_disposition_note(control.as_deref(), location.as_deref(), reason.as_deref()),
+                    control_sha256: (*outcome == SurfaceOutcome::RuledOut).then(|| control_sha256.clone()).flatten(),
+                    control_location: (*outcome == SurfaceOutcome::RuledOut).then(|| location.clone()).flatten(),
                     at_ms: l.ts,
                     prev: String::new(),
                 });
             }
         }
-        SecurityOp::CoverageUpdate { id, outcome, control, location, reason, .. } => {
+        SecurityOp::CoverageUpdate { id, outcome, control, location, control_sha256, reason, .. } => {
             if matches!(outcome, SurfaceOutcome::RuledOut | SurfaceOutcome::NeedsFollowUp) {
                 let entry = state.security.surface_coverage.get(id).or_else(|| {
                     state.security.resolve(id).ok().and_then(|rid| state.security.surface_coverage.get(&rid))
                 });
                 if let Some(entry) = entry {
+                    let sha = if *outcome == SurfaceOutcome::RuledOut {
+                        control_sha256.clone().or_else(|| entry.control_sha256.clone())
+                    } else {
+                        None
+                    };
+                    let loc = if *outcome == SurfaceOutcome::RuledOut {
+                        location.clone().or_else(|| entry.location.clone())
+                    } else {
+                        None
+                    };
                     l.out.push(GraphLine::Disposition {
                         mission: l.mission.clone(),
                         surface: entry.surface.clone(),
                         risk_area: entry.risk_area.clone(),
                         disposition: outcome.as_str().to_string(),
                         note: format_disposition_note(control.as_deref(), location.as_deref(), reason.as_deref()),
+                        control_sha256: sha,
+                        control_location: loc,
                         at_ms: l.ts,
                         prev: String::new(),
                     });
@@ -711,5 +830,24 @@ mod tests {
 
         let (cls3, _, _) = finding_dedup_axes(None, "Out of bounds read in table", "local workspace", None, &trace_unlabeled);
         assert_eq!(cls3, "out_of_bounds");
+    }
+
+    #[test]
+    fn sanitize_embedded_urls_and_text_redacts_mounted_wrapped_urls_and_relative_queries() {
+        let mounted = ferret_core::creds::Secrets::new(vec!["MOUNTED_COOKIE_VAL_999".into()]);
+        let raw = "Tried MOUNTED_COOKIE_VAL_999 on (https://alice:pw123@api.acme.test/v1/x?api_key=leakme999), \"/v1/orders?token=relsecret777\", and `/v1/export?access_token=btsecret888` with Authorization: Bearer eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxIn0.sig1234567890";
+        let scrubbed = sanitize_embedded_urls_and_text(raw, Some(&mounted));
+        for forbidden in [
+            "MOUNTED_COOKIE_VAL_999",
+            "pw123",
+            "leakme999",
+            "relsecret777",
+            "btsecret888",
+            "sig1234567890",
+        ] {
+            assert!(!scrubbed.contains(forbidden), "leaked `{forbidden}` in: {scrubbed}");
+        }
+        assert!(scrubbed.contains("https://api.acme.test/v1/x"), "{scrubbed}");
+        assert!(scrubbed.contains("/v1/orders"), "{scrubbed}");
     }
 }

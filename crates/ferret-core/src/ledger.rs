@@ -64,6 +64,18 @@ pub enum LedgerOp {
     DeadEnd {
         what: String,
         why: String,
+        /// Asset ID or surface locator this dead end applies to.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        surface: Option<String>,
+        /// Claim ID this dead end arose from.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        parent_claim: Option<String>,
+        /// Assumption that failed during exploration.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        failed_assumption: Option<String>,
+        /// Remaining gap or follow-up angle left open by this dead end.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        remaining_gap: Option<String>,
     },
     /// A statement that could reach a report.
     ClaimAdd {
@@ -72,6 +84,12 @@ pub enum LedgerOp {
         /// names (CONTRACTS-TRAFFIC-TARGETS F1). Not serialized when empty, so older entries keep their bytes.
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         assets: Vec<String>,
+        /// Prior claim or dead-end IDs this line of attack branches from.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        branches_from: Vec<String>,
+        /// Prior claim or disposition IDs this claim challenges or rebuts.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        challenges: Vec<String>,
     },
     ClaimUpdate {
         id: String,
@@ -304,6 +322,14 @@ pub struct DeadEnd {
     pub id: String,
     pub what: String,
     pub why: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub surface: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_claim: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub failed_assumption: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remaining_gap: Option<String>,
     pub n: u64,
 }
 
@@ -331,6 +357,12 @@ pub struct Claim {
     /// Assets the claim is about (CONTRACTS-TRAFFIC-TARGETS F1).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub assets: Vec<String>,
+    /// Prior claim or dead-end IDs this line of attack branches from.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub branches_from: Vec<String>,
+    /// Prior claim or disposition IDs this claim challenges or rebuts.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub challenges: Vec<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -873,11 +905,20 @@ impl LedgerState {
                     n,
                 });
             }
-            LedgerOp::DeadEnd { what, why } => {
+            LedgerOp::DeadEnd { what, why, surface, parent_claim, failed_assumption, remaining_gap } => {
                 let id = next_id("x", self.dead_ends.len());
-                self.dead_ends.push(DeadEnd { id, what: what.clone(), why: why.clone(), n });
+                self.dead_ends.push(DeadEnd {
+                    id,
+                    what: what.clone(),
+                    why: why.clone(),
+                    surface: surface.clone(),
+                    parent_claim: parent_claim.clone(),
+                    failed_assumption: failed_assumption.clone(),
+                    remaining_gap: remaining_gap.clone(),
+                    n,
+                });
             }
-            LedgerOp::ClaimAdd { text, assets } => {
+            LedgerOp::ClaimAdd { text, assets, branches_from, challenges } => {
                 let id = next_id("c", self.claims.len());
                 self.claim_sessions.push(entry.session.clone());
                 self.security.set_claim_status(&id, ClaimStatus::Open);
@@ -888,6 +929,8 @@ impl LedgerState {
                     note: String::new(),
                     evidence: Vec::new(),
                     assets: assets.clone(),
+                    branches_from: branches_from.clone(),
+                    challenges: challenges.clone(),
                 });
             }
             LedgerOp::ClaimUpdate { id, status, note } => {
@@ -1117,7 +1160,7 @@ impl LedgerState {
                     return Err(needs_text("the reflection", "`would_change`"));
                 }
             }
-            LedgerOp::DeadEnd { what, why } => {
+            LedgerOp::DeadEnd { what, why, .. } => {
                 if blank(what) {
                     return Err(needs_text("the dead end", "`text`"));
                 }
@@ -1602,6 +1645,12 @@ impl LedgerState {
                 if !c.evidence.is_empty() {
                     l.push_str(&format!(" (evidence: {})", self.evidence_labels(&c.evidence)));
                 }
+                if !c.branches_from.is_empty() {
+                    l.push_str(&format!(" (from: {})", c.branches_from.join(", ")));
+                }
+                if !c.challenges.is_empty() {
+                    l.push_str(&format!(" (challenges: {})", c.challenges.join(", ")));
+                }
                 s.push('\n');
                 s.push_str(&line(&l, max));
             }
@@ -1630,8 +1679,15 @@ impl LedgerState {
                 s.push_str(&hidden);
             }
             for d in self.dead_ends.iter().skip(skip) {
+                let mut l = match d.surface.as_deref().filter(|surf| !blank(surf)) {
+                    Some(surf) => format!("- {} [{surf}]: {} — {}", d.id, d.what, d.why),
+                    None => format!("- {}: {} — {}", d.id, d.what, d.why),
+                };
+                if let Some(gap) = d.remaining_gap.as_deref().filter(|g| !blank(g)) {
+                    l.push_str(&format!(" (gap: {gap})"));
+                }
                 s.push('\n');
-                s.push_str(&line(&format!("- {}: {} — {}", d.id, d.what, d.why), max));
+                s.push_str(&line(&l, max));
             }
             sections.push(s);
         }
@@ -1746,6 +1802,18 @@ impl LedgerState {
         }
         for d in &self.dead_ends {
             o.push_str(&format!("- **{}** (entry {}): {} — {}\n", d.id, d.n, md_inline(&d.what), md_inline(&d.why)));
+            if let Some(surf) = d.surface.as_deref().filter(|s| !blank(s)) {
+                o.push_str(&format!("  - surface: {}\n", md_inline(surf)));
+            }
+            if let Some(parent) = d.parent_claim.as_deref().filter(|s| !blank(s)) {
+                o.push_str(&format!("  - parent claim: {}\n", md_inline(parent)));
+            }
+            if let Some(failed) = d.failed_assumption.as_deref().filter(|s| !blank(s)) {
+                o.push_str(&format!("  - failed assumption: {}\n", md_inline(failed)));
+            }
+            if let Some(gap) = d.remaining_gap.as_deref().filter(|s| !blank(s)) {
+                o.push_str(&format!("  - remaining gap: {}\n", md_inline(gap)));
+            }
         }
 
         o.push_str("\n## Reflections\n\n");
@@ -1769,6 +1837,12 @@ impl LedgerState {
             }
             if !c.evidence.is_empty() {
                 o.push_str(&format!(" (evidence: {})", c.evidence.join(", ")));
+            }
+            if !c.branches_from.is_empty() {
+                o.push_str(&format!(" (from: {})", md_inline(&c.branches_from.join(", "))));
+            }
+            if !c.challenges.is_empty() {
+                o.push_str(&format!(" (challenges: {})", md_inline(&c.challenges.join(", "))));
             }
             o.push('\n');
         }
@@ -1908,7 +1982,7 @@ impl LedgerState {
             }
             LedgerOp::Reflection { next_route, .. } => format!("reflection: {next_route}"),
             LedgerOp::Decision { text, reason } => format!("decision: {text} — {reason}"),
-            LedgerOp::DeadEnd { what, why } => format!("dead end: {what} — {why}"),
+            LedgerOp::DeadEnd { what, why, .. } => format!("dead end: {what} — {why}"),
             LedgerOp::ClaimAdd { text, .. } => format!("claim added: {text}"),
             LedgerOp::ClaimUpdate { id, status, note } => {
                 format!("claim {id} -> {}{}", claim_status(*status), suffix(note))
@@ -2175,8 +2249,8 @@ mod tests {
                 would_change: "a clean run of the target".into(),
             },
             LedgerOp::Decision { text: "t".into(), reason: "r".into() },
-            LedgerOp::DeadEnd { what: "w".into(), why: "y".into() },
-            LedgerOp::ClaimAdd { text: "it works".into(), assets: Vec::new() },
+            LedgerOp::DeadEnd { what: "w".into(), why: "y".into(), surface: None, parent_claim: None, failed_assumption: None, remaining_gap: None },
+            LedgerOp::ClaimAdd { text: "it works".into(), assets: Vec::new(), branches_from: Vec::new(), challenges: Vec::new() },
             LedgerOp::ClaimUpdate { id: "c1".into(), status: ClaimStatus::Supported, note: String::new() },
             LedgerOp::EvidenceAdd(ev("c1", true, true)),
             LedgerOp::ObligationOpen { kind: ObligationKind::Job, text: "job".into(), reference: "pid 4".into() },
@@ -2214,8 +2288,8 @@ mod tests {
             LedgerOp::PlanSet { steps: vec!["one".into(), "two".into()] },
             LedgerOp::PlanAdd { text: "three".into() },
             LedgerOp::Decision { text: "d".into(), reason: "r".into() },
-            LedgerOp::DeadEnd { what: "w".into(), why: "y".into() },
-            LedgerOp::ClaimAdd { text: "c".into(), assets: Vec::new() },
+            LedgerOp::DeadEnd { what: "w".into(), why: "y".into(), surface: None, parent_claim: None, failed_assumption: None, remaining_gap: None },
+            LedgerOp::ClaimAdd { text: "c".into(), assets: Vec::new(), branches_from: Vec::new(), challenges: Vec::new() },
             LedgerOp::EvidenceAdd(ev("c1", true, true)),
             LedgerOp::ObligationOpen { kind: ObligationKind::Promise, text: "o".into(), reference: String::new() },
             LedgerOp::ApprovalGrant { text: "a".into(), scope: "s".into() },
@@ -2289,7 +2363,7 @@ mod tests {
                 note: "ok".into(),
                 evidence: vec!["e2".into()],
             },
-            LedgerOp::ClaimAdd { text: "c".into(), assets: Vec::new() },
+            LedgerOp::ClaimAdd { text: "c".into(), assets: Vec::new(), branches_from: Vec::new(), challenges: Vec::new() },
             LedgerOp::ClaimUpdate { id: "c1".into(), status: ClaimStatus::Withdrawn, note: "wrong".into() },
             LedgerOp::ObligationOpen { kind: ObligationKind::Job, text: "o".into(), reference: String::new() },
             LedgerOp::ObligationSettle { id: "o1".into(), outcome: "finished".into() },
@@ -2321,7 +2395,7 @@ mod tests {
     #[test]
     fn apply_ignores_unknown_ids() {
         let base = build(vec![
-            LedgerOp::ClaimAdd { text: "c".into(), assets: Vec::new() },
+            LedgerOp::ClaimAdd { text: "c".into(), assets: Vec::new(), branches_from: Vec::new(), challenges: Vec::new() },
             LedgerOp::PlanAdd { text: "p".into() },
         ]);
         let mut s = base.clone();
@@ -2380,7 +2454,7 @@ mod tests {
         let s = build(vec![
             LedgerOp::ConstraintAdd { text: "a".into() },
             LedgerOp::PlanSet { steps: vec!["a".into(), "b".into()] },
-            LedgerOp::ClaimAdd { text: "c".into(), assets: Vec::new() },
+            LedgerOp::ClaimAdd { text: "c".into(), assets: Vec::new(), branches_from: Vec::new(), challenges: Vec::new() },
             LedgerOp::ObligationOpen { kind: ObligationKind::Job, text: "o".into(), reference: String::new() },
             LedgerOp::ApprovalGrant { text: "a".into(), scope: "s".into() },
             LedgerOp::QuestionAsk { text: "q".into(), blocking: false },
@@ -2442,8 +2516,8 @@ mod tests {
             LedgerOp::PlanSet { steps: vec!["ok".into(), "  \n".into()] },
             LedgerOp::PlanAdd { text: " ".into() },
             LedgerOp::Decision { text: "".into(), reason: "r".into() },
-            LedgerOp::DeadEnd { what: "\t".into(), why: "y".into() },
-            LedgerOp::ClaimAdd { text: "".into(), assets: Vec::new() },
+            LedgerOp::DeadEnd { what: "\t".into(), why: "y".into(), surface: None, parent_claim: None, failed_assumption: None, remaining_gap: None },
+            LedgerOp::ClaimAdd { text: "".into(), assets: Vec::new(), branches_from: Vec::new(), challenges: Vec::new() },
             LedgerOp::ObligationOpen { kind: ObligationKind::Job, text: " ".into(), reference: String::new() },
             LedgerOp::QuestionAsk { text: "".into(), blocking: false },
             LedgerOp::FinishClaim { summary: "  ".into(), evidence: vec![] },
@@ -2454,9 +2528,9 @@ mod tests {
         refusal(&s, LedgerOp::GoalSet { text: " ".into() }, true);
         refusal(&s, LedgerOp::ConstraintAdd { text: "".into() }, true);
         // The sentence names the parameter of the `note` tool that was empty, not the field of the record.
-        let m = refusal(&s, LedgerOp::DeadEnd { what: "\t".into(), why: "y".into() }, false);
+        let m = refusal(&s, LedgerOp::DeadEnd { what: "\t".into(), why: "y".into(), surface: None, parent_claim: None, failed_assumption: None, remaining_gap: None }, false);
         assert!(m.starts_with("The `text` of the dead end is empty."), "{m}");
-        let m = refusal(&s, LedgerOp::DeadEnd { what: "w".into(), why: "".into() }, false);
+        let m = refusal(&s, LedgerOp::DeadEnd { what: "w".into(), why: "".into(), surface: None, parent_claim: None, failed_assumption: None, remaining_gap: None }, false);
         assert!(m.starts_with("The `why` of the dead end is empty."), "{m}");
         let m = refusal(&s, LedgerOp::Decision { text: "t".into(), reason: " ".into() }, false);
         assert!(m.starts_with("The `why` of the decision is empty."), "{m}");
@@ -2467,7 +2541,7 @@ mod tests {
     fn plan_update_rules() {
         let s = build(vec![
             LedgerOp::PlanAdd { text: "a".into() },
-            LedgerOp::ClaimAdd { text: "c".into(), assets: Vec::new() },
+            LedgerOp::ClaimAdd { text: "c".into(), assets: Vec::new(), branches_from: Vec::new(), challenges: Vec::new() },
             LedgerOp::EvidenceAdd(ev("c1", true, true)),
         ]);
         let upd = |status, note: &str, evidence: Vec<&str>| LedgerOp::PlanUpdate {
@@ -2488,7 +2562,7 @@ mod tests {
 
     #[test]
     fn claim_update_rules() {
-        let mut ops = vec![LedgerOp::ClaimAdd { text: "c".into(), assets: Vec::new() }];
+        let mut ops = vec![LedgerOp::ClaimAdd { text: "c".into(), assets: Vec::new(), branches_from: Vec::new(), challenges: Vec::new() }];
         let upd = |status, note: &str| LedgerOp::ClaimUpdate { id: "c1".into(), status, note: note.into() };
         let s = build(ops.clone());
         let m = refusal(&s, upd(ClaimStatus::Supported, ""), false);
@@ -2508,7 +2582,7 @@ mod tests {
 
     #[test]
     fn evidence_add_rules() {
-        let s = build(vec![LedgerOp::ClaimAdd { text: "c".into(), assets: Vec::new() }]);
+        let s = build(vec![LedgerOp::ClaimAdd { text: "c".into(), assets: Vec::new(), branches_from: Vec::new(), challenges: Vec::new() }]);
         assert!(s.validate(&LedgerOp::EvidenceAdd(ev("c1", true, true)), false).is_ok());
         let mut no_note = ev("c1", true, true);
         no_note.note = "  ".into();
@@ -2554,7 +2628,7 @@ mod tests {
                 text: "benchmark job".into(),
                 reference: String::new(),
             },
-            LedgerOp::ClaimAdd { text: "it is fast".into(), assets: Vec::new() },
+            LedgerOp::ClaimAdd { text: "it is fast".into(), assets: Vec::new(), branches_from: Vec::new(), challenges: Vec::new() },
             LedgerOp::QuestionAsk { text: "blocking q".into(), blocking: true },
             LedgerOp::QuestionAsk { text: "idle q".into(), blocking: false },
         ]);
@@ -2605,8 +2679,8 @@ mod tests {
             LedgerOp::ObligationOpen { kind: ObligationKind::Job, text: "a".into(), reference: String::new() },
             LedgerOp::ObligationOpen { kind: ObligationKind::Job, text: "b".into(), reference: String::new() },
             LedgerOp::ObligationSettle { id: "o1".into(), outcome: "x".into() },
-            LedgerOp::ClaimAdd { text: "a".into(), assets: Vec::new() },
-            LedgerOp::ClaimAdd { text: "b".into(), assets: Vec::new() },
+            LedgerOp::ClaimAdd { text: "a".into(), assets: Vec::new(), branches_from: Vec::new(), challenges: Vec::new() },
+            LedgerOp::ClaimAdd { text: "b".into(), assets: Vec::new(), branches_from: Vec::new(), challenges: Vec::new() },
             LedgerOp::ClaimUpdate { id: "c2".into(), status: ClaimStatus::Withdrawn, note: "n".into() },
             LedgerOp::QuestionAsk { text: "a".into(), blocking: true },
             LedgerOp::QuestionAsk { text: "b".into(), blocking: true },
@@ -2668,13 +2742,27 @@ mod tests {
                 reference: String::new(),
             },
             LedgerOp::ObligationSettle { id: "o2".into(), outcome: "kept".into() },
-            LedgerOp::ClaimAdd { text: "parser handles nesting".into(), assets: Vec::new() },
+            LedgerOp::ClaimAdd { text: "parser handles nesting".into(), assets: Vec::new(), branches_from: Vec::new(), challenges: Vec::new() },
             LedgerOp::EvidenceAdd(ev("c1", true, true)),
             LedgerOp::Decision { text: "use nom".into(), reason: "speed".into() },
             LedgerOp::Decision { text: "drop serde".into(), reason: "size".into() },
             LedgerOp::Decision { text: "pin rust".into(), reason: "ci".into() },
-            LedgerOp::DeadEnd { what: "regex parser".into(), why: "no recursion".into() },
-            LedgerOp::DeadEnd { what: "peg".into(), why: "slow".into() },
+            LedgerOp::DeadEnd {
+                what: "regex parser".into(),
+                why: "no recursion".into(),
+                surface: None,
+                parent_claim: None,
+                failed_assumption: None,
+                remaining_gap: None,
+            },
+            LedgerOp::DeadEnd {
+                what: "peg".into(),
+                why: "slow".into(),
+                surface: None,
+                parent_claim: None,
+                failed_assumption: None,
+                remaining_gap: None,
+            },
             LedgerOp::Reflection {
                 ruled_out: "regex and peg parsers".into(),
                 next_route: "instrument the recursive descent path".into(),
@@ -2729,7 +2817,7 @@ mod tests {
             LedgerOp::GoalSet { text: long.clone() },
             LedgerOp::ConstraintAdd { text: long.clone() },
             LedgerOp::PlanAdd { text: long.clone() },
-            LedgerOp::ClaimAdd { text: "é".repeat(100), assets: Vec::new() },
+            LedgerOp::ClaimAdd { text: "é".repeat(100), assets: Vec::new(), branches_from: Vec::new(), challenges: Vec::new() },
         ]);
         let b = s.brief(&BriefOpts { max_decisions: 1, max_dead_ends: 1, max_line: 20, ..BriefOpts::default() });
         // the operator's words are never cut
@@ -2775,14 +2863,14 @@ mod tests {
             });
         }
         for i in 0..settled {
-            ops.push(LedgerOp::ClaimAdd { text: format!("settled claim {i}"), assets: Vec::new() });
+            ops.push(LedgerOp::ClaimAdd { text: format!("settled claim {i}"), assets: Vec::new(), branches_from: Vec::new(), challenges: Vec::new() });
             ops.push(LedgerOp::ClaimUpdate {
                 id: format!("c{}", i + 1),
                 status: ClaimStatus::Withdrawn,
                 note: "no".into(),
             });
         }
-        ops.push(LedgerOp::ClaimAdd { text: "still open".into(), assets: Vec::new() });
+        ops.push(LedgerOp::ClaimAdd { text: "still open".into(), assets: Vec::new(), branches_from: Vec::new(), challenges: Vec::new() });
         build(ops)
     }
 
@@ -2846,8 +2934,8 @@ mod tests {
         assert!(b.contains("(1 older settled not shown: c1;"), "{b}");
         // an open claim older than the settled ones is kept at cap 0
         let s = build(vec![
-            LedgerOp::ClaimAdd { text: "first, open".into(), assets: Vec::new() },
-            LedgerOp::ClaimAdd { text: "second".into(), assets: Vec::new() },
+            LedgerOp::ClaimAdd { text: "first, open".into(), assets: Vec::new(), branches_from: Vec::new(), challenges: Vec::new() },
+            LedgerOp::ClaimAdd { text: "second".into(), assets: Vec::new(), branches_from: Vec::new(), challenges: Vec::new() },
             LedgerOp::ClaimUpdate { id: "c2".into(), status: ClaimStatus::Withdrawn, note: "no".into() },
         ]);
         let b = s.brief(&BriefOpts { max_claims: 0, ..BriefOpts::default() });
@@ -2911,7 +2999,7 @@ mod tests {
             });
         }
         for i in 0..74 {
-            ops.push(LedgerOp::ClaimAdd { text: text("claim", i), assets: Vec::new() });
+            ops.push(LedgerOp::ClaimAdd { text: text("claim", i), assets: Vec::new(), branches_from: Vec::new(), challenges: Vec::new() });
             if i < 60 {
                 ops.push(LedgerOp::ClaimUpdate {
                     id: format!("c{}", i + 1),
@@ -3032,7 +3120,7 @@ mod tests {
                 note: String::new(),
                 evidence: vec![],
             });
-            ops.push(LedgerOp::ClaimAdd { text: format!("claim {i}"), assets: Vec::new() });
+            ops.push(LedgerOp::ClaimAdd { text: format!("claim {i}"), assets: Vec::new(), branches_from: Vec::new(), challenges: Vec::new() });
             ops.push(LedgerOp::ClaimUpdate { id: format!("c{i}"), status: ClaimStatus::Withdrawn, note: "no".into() });
             ops.push(LedgerOp::ObligationOpen {
                 kind: ObligationKind::Job,
@@ -3128,7 +3216,7 @@ mod tests {
     fn with_goal_and_run() -> LedgerState {
         build(vec![
             LedgerOp::GoalSet { text: "g".into() },
-            LedgerOp::ClaimAdd { text: "it runs".into(), assets: Vec::new() },
+            LedgerOp::ClaimAdd { text: "it runs".into(), assets: Vec::new(), branches_from: Vec::new(), challenges: Vec::new() },
             LedgerOp::EvidenceAdd(ev("c1", true, true)),
         ])
     }
@@ -3144,13 +3232,13 @@ mod tests {
     #[test]
     fn goal_met_is_absent_before_a_goal_and_open_after() {
         assert_eq!(LedgerState::default().goal_met, None);
-        assert_eq!(build(vec![LedgerOp::ClaimAdd { text: "c".into(), assets: Vec::new() }]).goal_met, None);
+        assert_eq!(build(vec![LedgerOp::ClaimAdd { text: "c".into(), assets: Vec::new(), branches_from: Vec::new(), challenges: Vec::new() }]).goal_met, None);
         let s = build(vec![LedgerOp::GoalSet { text: "g".into() }]);
         assert_eq!(s.goal_met.as_ref().map(|g| g.status), Some(GoalMetStatus::Open));
         // Setting the goal again does not reopen a conclusion.
         let s = build(vec![
             LedgerOp::GoalSet { text: "g".into() },
-            LedgerOp::ClaimAdd { text: "c".into(), assets: Vec::new() },
+            LedgerOp::ClaimAdd { text: "c".into(), assets: Vec::new(), branches_from: Vec::new(), challenges: Vec::new() },
             LedgerOp::EvidenceAdd(ev("c1", true, true)),
             conclude(GoalMetStatus::Supported, &["e1"]),
             LedgerOp::GoalSet { text: "g2".into() },
@@ -3162,7 +3250,7 @@ mod tests {
     fn goal_met_needs_a_goal_and_execution_evidence() {
         // before any goal
         let s = build(vec![
-            LedgerOp::ClaimAdd { text: "c".into(), assets: Vec::new() },
+            LedgerOp::ClaimAdd { text: "c".into(), assets: Vec::new(), branches_from: Vec::new(), challenges: Vec::new() },
             LedgerOp::EvidenceAdd(ev("c1", true, true)),
         ]);
         for st in [GoalMetStatus::Supported, GoalMetStatus::Refuted] {
@@ -3174,7 +3262,7 @@ mod tests {
         assert!(s.validate(&conclude(GoalMetStatus::Refuted, &["e1"]), false).is_ok());
         let folded = build(vec![
             LedgerOp::GoalSet { text: "g".into() },
-            LedgerOp::ClaimAdd { text: "c".into(), assets: Vec::new() },
+            LedgerOp::ClaimAdd { text: "c".into(), assets: Vec::new(), branches_from: Vec::new(), challenges: Vec::new() },
             LedgerOp::EvidenceAdd(ev("c1", true, true)),
             conclude(GoalMetStatus::Refuted, &["e1"]),
         ]);
@@ -3190,7 +3278,7 @@ mod tests {
         // static-only basis
         let s = build(vec![
             LedgerOp::GoalSet { text: "g".into() },
-            LedgerOp::ClaimAdd { text: "c".into(), assets: Vec::new() },
+            LedgerOp::ClaimAdd { text: "c".into(), assets: Vec::new(), branches_from: Vec::new(), challenges: Vec::new() },
             LedgerOp::EvidenceAdd(static_ev("c1")),
             LedgerOp::EvidenceAdd(ev("c1", true, true)),
         ]);
@@ -3203,7 +3291,7 @@ mod tests {
         // evidence that does not support, or is not attested, is refused
         let s = build(vec![
             LedgerOp::GoalSet { text: "g".into() },
-            LedgerOp::ClaimAdd { text: "c".into(), assets: Vec::new() },
+            LedgerOp::ClaimAdd { text: "c".into(), assets: Vec::new(), branches_from: Vec::new(), challenges: Vec::new() },
             LedgerOp::EvidenceAdd(ev("c1", false, true)),
             LedgerOp::EvidenceAdd(ev("c1", true, false)),
         ]);
@@ -3224,7 +3312,7 @@ mod tests {
         // A forged Open entry cannot retract a conclusion.
         let mut s = build(vec![
             LedgerOp::GoalSet { text: "g".into() },
-            LedgerOp::ClaimAdd { text: "c".into(), assets: Vec::new() },
+            LedgerOp::ClaimAdd { text: "c".into(), assets: Vec::new(), branches_from: Vec::new(), challenges: Vec::new() },
             LedgerOp::EvidenceAdd(ev("c1", true, true)),
             conclude(GoalMetStatus::Supported, &["e1"]),
         ]);
@@ -3247,7 +3335,7 @@ mod tests {
     fn concluded_and_finished(status: GoalMetStatus) -> Vec<LedgerOp> {
         vec![
             LedgerOp::GoalSet { text: "g".into() },
-            LedgerOp::ClaimAdd { text: "it runs".into(), assets: Vec::new() },
+            LedgerOp::ClaimAdd { text: "it runs".into(), assets: Vec::new(), branches_from: Vec::new(), challenges: Vec::new() },
             LedgerOp::EvidenceAdd(ev("c1", true, true)),
             conclude(status, &["e1"]),
             LedgerOp::FinishClaim { summary: "done".into(), evidence: vec![] },
@@ -3356,7 +3444,7 @@ mod tests {
     fn goal_met_is_not_an_ordinary_open_claim() {
         let s = build(vec![
             LedgerOp::GoalSet { text: "g".into() },
-            LedgerOp::ClaimAdd { text: "c".into(), assets: Vec::new() },
+            LedgerOp::ClaimAdd { text: "c".into(), assets: Vec::new(), branches_from: Vec::new(), challenges: Vec::new() },
             LedgerOp::EvidenceAdd(ev("c1", true, true)),
             LedgerOp::ClaimUpdate { id: "c1".into(), status: ClaimStatus::Supported, note: String::new() },
         ]);
@@ -3376,7 +3464,7 @@ mod tests {
         let ops = |st| {
             vec![
                 LedgerOp::GoalSet { text: "g".into() },
-                LedgerOp::ClaimAdd { text: "c".into(), assets: Vec::new() },
+                LedgerOp::ClaimAdd { text: "c".into(), assets: Vec::new(), branches_from: Vec::new(), challenges: Vec::new() },
                 LedgerOp::EvidenceAdd(ev("c1", true, true)),
                 conclude(st, &["e1"]),
             ]
@@ -3495,7 +3583,7 @@ mod tests {
 
     fn goal_with(evs: Vec<EvidenceInput>) -> LedgerState {
         let mut ops =
-            vec![LedgerOp::GoalSet { text: "g".into() }, LedgerOp::ClaimAdd { text: "c".into(), assets: Vec::new() }];
+            vec![LedgerOp::GoalSet { text: "g".into() }, LedgerOp::ClaimAdd { text: "c".into(), assets: Vec::new(), branches_from: Vec::new(), challenges: Vec::new() }];
         ops.extend(evs.into_iter().map(LedgerOp::EvidenceAdd));
         build(ops)
     }
@@ -3541,7 +3629,7 @@ mod tests {
 
     #[test]
     fn a_grade_that_contradicts_the_kind_is_refused() {
-        let s = build(vec![LedgerOp::ClaimAdd { text: "c".into(), assets: Vec::new() }]);
+        let s = build(vec![LedgerOp::ClaimAdd { text: "c".into(), assets: Vec::new(), branches_from: Vec::new(), challenges: Vec::new() }]);
         let run_but_static = EvidenceInput { kind: EvidenceKind::Static, ..graded("c1", "bash", EvidenceGrade::Run) };
         let analysis_but_exec =
             EvidenceInput { kind: EvidenceKind::Execution, ..graded("c1", "dep_scan", EvidenceGrade::Analysis) };
@@ -3594,7 +3682,7 @@ mod tests {
         assert!(brief.contains("- c1 [open] c (evidence: e1 analysis by dep_scan, e2 run, e3 read)"), "{brief}");
         let met = build(vec![
             LedgerOp::GoalSet { text: "g".into() },
-            LedgerOp::ClaimAdd { text: "c".into(), assets: Vec::new() },
+            LedgerOp::ClaimAdd { text: "c".into(), assets: Vec::new(), branches_from: Vec::new(), challenges: Vec::new() },
             LedgerOp::EvidenceAdd(graded("c1", "bash", EvidenceGrade::Run)),
             conclude_with(&["e1"]),
         ]);
@@ -3617,7 +3705,7 @@ mod tests {
         use crate::security_state::{AssetInput, AssetKind, SecurityOp};
         let s = build(vec![
             LedgerOp::GoalSet { text: "Audit the service".into() },
-            LedgerOp::ClaimAdd { text: "Host responds".into(), assets: Vec::new() },
+            LedgerOp::ClaimAdd { text: "Host responds".into(), assets: Vec::new(), branches_from: Vec::new(), challenges: Vec::new() },
             LedgerOp::EvidenceAdd(ev("c1", true, true)),
             LedgerOp::Security(SecurityOp::AssetUpsert {
                 asset: AssetInput {
@@ -3647,9 +3735,9 @@ mod tests {
 
         let mut s = build(vec![
             LedgerOp::GoalSet { text: "Verify auth bypass".into() },
-            LedgerOp::ClaimAdd { text: "Endpoint allows unauth read".into(), assets: Vec::new() },
+            LedgerOp::ClaimAdd { text: "Endpoint allows unauth read".into(), assets: Vec::new(), branches_from: Vec::new(), challenges: Vec::new() },
             LedgerOp::EvidenceAdd(ev("c1", true, true)),
-            LedgerOp::ClaimAdd { text: "Secondary check".into(), assets: Vec::new() },
+            LedgerOp::ClaimAdd { text: "Secondary check".into(), assets: Vec::new(), branches_from: Vec::new(), challenges: Vec::new() },
             LedgerOp::EvidenceAdd(static_ev("c2")),
         ]);
         assert!(!s.claim_is_live("c999"));
@@ -3773,5 +3861,114 @@ mod tests {
         // Fresh execution evidence on live claim c2 succeeds.
         s.apply(&entry(11, LedgerOp::EvidenceAdd(ev("c2", true, true))));
         assert!(s.validate(&conclude(GoalMetStatus::Refuted, &["e3"]), false).is_ok());
+    }
+
+    #[test]
+    fn lineage_fields_are_backward_compatible_and_fold_cleanly() {
+        // 1. Old sealed-journal JSON without lineage fields deserializes cleanly, and re-serializes
+        //    to exact legacy bytes without emitting any new keys.
+        let legacy_dead_end_json = r#"{"op":"dead_end","what":"SQLi on login","why":"parameterized"}"#;
+        let de_op: LedgerOp = serde_json::from_str(legacy_dead_end_json).unwrap();
+        assert_eq!(
+            de_op,
+            LedgerOp::DeadEnd {
+                what: "SQLi on login".into(),
+                why: "parameterized".into(),
+                surface: None,
+                parent_claim: None,
+                failed_assumption: None,
+                remaining_gap: None,
+            }
+        );
+        assert_eq!(serde_json::to_string(&de_op).unwrap(), legacy_dead_end_json);
+
+        let legacy_claim_json = r#"{"op":"claim_add","text":"Order endpoint leaks data"}"#;
+        let cl_op: LedgerOp = serde_json::from_str(legacy_claim_json).unwrap();
+        assert_eq!(
+            cl_op,
+            LedgerOp::ClaimAdd {
+                text: "Order endpoint leaks data".into(),
+                assets: Vec::new(),
+                branches_from: Vec::new(),
+                challenges: Vec::new(),
+            }
+        );
+        assert_eq!(serde_json::to_string(&cl_op).unwrap(), legacy_claim_json);
+
+        // Old folded DeadEnd and Claim snapshots without new fields also deserialize cleanly.
+        let legacy_de: DeadEnd =
+            serde_json::from_str(r#"{"id":"x1","what":"w","why":"y","n":1}"#).unwrap();
+        assert_eq!(
+            (legacy_de.surface, legacy_de.parent_claim, legacy_de.failed_assumption, legacy_de.remaining_gap),
+            (None, None, None, None)
+        );
+        let legacy_claim: Claim = serde_json::from_str(
+            r#"{"id":"c1","text":"t","status":"open","note":"","evidence":[]}"#,
+        )
+        .unwrap();
+        assert!(legacy_claim.branches_from.is_empty() && legacy_claim.challenges.is_empty());
+
+        // 2. Lineage-enriched ClaimAdd & DeadEnd round-trip, validate, fold, and render cleanly.
+        let ops = vec![
+            LedgerOp::ClaimAdd {
+                text: "Direct order GET lacks owner check".into(),
+                assets: vec!["as-orders".into()],
+                branches_from: Vec::new(),
+                challenges: Vec::new(),
+            },
+            LedgerOp::DeadEnd {
+                what: "GET /v1/orders/42 as user_b".into(),
+                why: "Returned 403 Forbidden".into(),
+                surface: Some("https://api.acme.test/v1/orders/{id}".into()),
+                parent_claim: Some("c1".into()),
+                failed_assumption: Some("Assumed controller omitted tenant check".into()),
+                remaining_gap: Some("Batch export endpoint may skip middleware".into()),
+            },
+            LedgerOp::ClaimAdd {
+                text: "Batch order export bypasses owner check".into(),
+                assets: vec!["as-orders".into()],
+                branches_from: vec!["c1".into(), "x1".into()],
+                challenges: vec!["cov-ruled-out-1".into()],
+            },
+        ];
+        let mut state = LedgerState::default();
+        for (idx, op) in ops.iter().enumerate() {
+            assert!(state.validate(op, false).is_ok(), "op {idx} failed validate");
+            let json = serde_json::to_string(op).unwrap();
+            let round: LedgerOp = serde_json::from_str(&json).unwrap();
+            assert_eq!(&round, op);
+            state.apply(&entry(idx as u64 + 1, op.clone()));
+        }
+        let folded = build(ops);
+        assert_eq!(folded, state);
+
+        assert_eq!(folded.dead_ends.len(), 1);
+        let x1 = &folded.dead_ends[0];
+        assert_eq!(x1.id, "x1");
+        assert_eq!(x1.surface.as_deref(), Some("https://api.acme.test/v1/orders/{id}"));
+        assert_eq!(x1.parent_claim.as_deref(), Some("c1"));
+        assert_eq!(x1.failed_assumption.as_deref(), Some("Assumed controller omitted tenant check"));
+        assert_eq!(x1.remaining_gap.as_deref(), Some("Batch export endpoint may skip middleware"));
+
+        assert_eq!(folded.claims.len(), 2);
+        let c2 = &folded.claims[1];
+        assert_eq!(c2.id, "c2");
+        assert_eq!(c2.branches_from, vec!["c1", "x1"]);
+        assert_eq!(c2.challenges, vec!["cov-ruled-out-1"]);
+
+        // Brief and Markdown surface the lineage annotations.
+        let brief = folded.brief(&BriefOpts::default());
+        assert!(brief.contains("(from: c1, x1)"), "{brief}");
+        assert!(brief.contains("(challenges: cov-ruled-out-1)"), "{brief}");
+        assert!(brief.contains("[https://api.acme.test/v1/orders/{id}]"), "{brief}");
+        assert!(brief.contains("(gap: Batch export endpoint may skip middleware)"), "{brief}");
+
+        let md = folded.render_markdown();
+        assert!(md.contains("surface: https://api.acme.test/v1/orders/{id}"), "{md}");
+        assert!(md.contains("parent claim: c1"), "{md}");
+        assert!(md.contains("failed assumption: Assumed controller omitted tenant check"), "{md}");
+        assert!(md.contains("remaining gap: Batch export endpoint may skip middleware"), "{md}");
+        assert!(md.contains("(from: c1, x1)"), "{md}");
+        assert!(md.contains("(challenges: cov-ruled-out-1)"), "{md}");
     }
 }

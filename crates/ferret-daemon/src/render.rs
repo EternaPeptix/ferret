@@ -129,8 +129,10 @@ use ferret_core::event::{
     TurnEndReason,
 };
 use ferret_core::ledger::LedgerState;
-use ferret_core::scorecard::COLUMNS;
-use ferret_core::security_state::{Finding, FindingSeverity, FindingStatus, SurfaceCoverage, SurfaceOutcome};
+use ferret_core::scorecard::{Scorecard, COLUMNS};
+use ferret_core::security_state::{
+    Finding, FindingSeverity, FindingStatus, SurfaceCoverage, SurfaceOutcome, VerificationStatus,
+};
 use ferret_core::weave::ItemState;
 use ferret_core::{BlobStore, MissionId};
 use std::collections::HashSet;
@@ -1545,16 +1547,46 @@ pub fn findings_table(
     severity_filter: Option<&str>,
     style: &Style,
 ) -> String {
+    findings_table_opts(state, include_withdrawn, severity_filter, false, style)
+}
+
+/// `ferret findings` with optional `--verified-only` filtering and verification status column.
+pub fn findings_table_opts(
+    state: &LedgerState,
+    include_withdrawn: bool,
+    severity_filter: Option<&str>,
+    verified_only: bool,
+    style: &Style,
+) -> String {
     let mut list: Vec<&Finding> = state
         .security
         .findings
         .values()
         .filter(|f| include_withdrawn || f.status == FindingStatus::Active)
+        .filter(|f| !verified_only || f.verification_status == VerificationStatus::Verified)
         .filter(|f| severity_filter.is_none_or(|s| f.severity.as_str().eq_ignore_ascii_case(s.trim())))
         .collect();
     list.sort_by(|a, b| (severity_rank(a.severity), a.id.as_str()).cmp(&(severity_rank(b.severity), b.id.as_str())));
 
     let active_total = state.security.findings.values().filter(|f| f.status == FindingStatus::Active).count();
+    let verified_total = state
+        .security
+        .findings
+        .values()
+        .filter(|f| f.status == FindingStatus::Active && f.verification_status == VerificationStatus::Verified)
+        .count();
+    let unverified_total = state
+        .security
+        .findings
+        .values()
+        .filter(|f| f.status == FindingStatus::Active && f.verification_status == VerificationStatus::Unverified)
+        .count();
+    let refuted_total = state
+        .security
+        .findings
+        .values()
+        .filter(|f| f.status == FindingStatus::Active && f.verification_status == VerificationStatus::Refuted)
+        .count();
     let withdrawn_total = state.security.findings.len().saturating_sub(active_total);
     let cov_total = state.security.surface_coverage.len();
 
@@ -1578,6 +1610,7 @@ pub fn findings_table(
                     cvss,
                     f.confidence.as_str().to_string(),
                     f.status.as_str().to_string(),
+                    f.verification_status.as_str().to_string(),
                     cwe,
                     loc,
                     flat(&f.title),
@@ -1586,12 +1619,12 @@ pub fn findings_table(
             .collect();
         out.push_str(&table(
             style,
-            &["ID", "SEVERITY", "CVSS", "CONF", "STATUS", "CWE", "TARGET", "TITLE"],
+            &["ID", "SEVERITY", "CVSS", "CONF", "STATUS", "VERIF", "CWE", "TARGET", "TITLE"],
             &rows,
         ));
     }
     let summary = format!(
-        "findings: {active_total} active, {withdrawn_total} withdrawn · surface coverage rows: {cov_total}"
+        "findings: {active_total} active ({verified_total} verified, {unverified_total} unverified, {refuted_total} refuted), {withdrawn_total} withdrawn · surface coverage rows: {cov_total}"
     );
     out.push_str(&paint(style, DIM, &cut(&summary, width_of(style))));
     out.push('\n');
@@ -1629,8 +1662,12 @@ pub fn finding_detail(state: &LedgerState, id: &str, style: &Style) -> Result<St
 
     let mut meta = vec![
         format!("status: {}", f.status.as_str()),
+        format!("verification: {}", f.verification_status.as_str()),
         format!("confidence: {}", f.confidence.as_str()),
     ];
+    if let Some(by) = f.verified_by.as_deref().filter(|s| !s.trim().is_empty()) {
+        meta.push(format!("verified by: {}", clean(by)));
+    }
     if let Some(cvss) = f.cvss {
         meta.push(format!("cvss: {}", cvss.format_one_decimal()));
     }
@@ -1774,6 +1811,14 @@ pub fn finding_detail(state: &LedgerState, id: &str, style: &Style) -> Result<St
             } else {
                 out.push_str(&format!("  {}\n", clean(eid)));
             }
+        }
+    }
+    if !f.verification_notes.is_empty() {
+        out.push('\n');
+        out.push_str(&paint(style, BOLD, "Verification notes"));
+        out.push('\n');
+        for note in &f.verification_notes {
+            out.push_str(&format!("  - {}\n", flat(note)));
         }
     }
     if !f.revisions.is_empty() {
@@ -2005,6 +2050,21 @@ pub fn score_table(view: &ScoreView, style: &Style) -> String {
         text.push('\n');
     }
     text
+}
+
+/// Human-readable compute-efficiency summary line for `ferret score`:
+/// completion tokens, uncached prompt tokens, and verified findings per 1M uncached tokens.
+pub fn score_efficiency_summary(card: &Scorecard) -> String {
+    let uncached = card.uncached_prompt_tokens();
+    let rate = card
+        .verified_findings_per_1m_uncached()
+        .map_or_else(|| "-".to_string(), |v| format!("{v:.2}/1M uncached"));
+    format!(
+        "{} completion · {} uncached prompt · {} verified ({rate})",
+        tokens(card.completion_tokens_total),
+        tokens(uncached),
+        card.verified_findings,
+    )
 }
 
 #[cfg(test)]
@@ -3621,6 +3681,10 @@ total                    14     10         16     3 (19%)    1 of 2          2  
             created_n: 1,
             updated_n: 1,
             revisions: vec![],
+            verification_status: VerificationStatus::Verified,
+            verified_by: Some("s-judge".into()),
+            verification_notes: vec!["Reproduced SQLi via unit harness.".into()],
+            verified_at_ms: Some(1_700_000_000_000),
         };
         state.security.findings.insert("fn-sql1".into(), finding);
         state.security.surface_coverage.insert(
@@ -3640,11 +3704,16 @@ total                    14     10         16     3 (19%)    1 of 2          2  
                 created_n: 1,
                 updated_n: 1,
                 history: vec![],
+                control_sha256: None,
+                control_commit: None,
             },
         );
 
         let detail = finding_detail(&state, "fn-sql1", &MONO).unwrap();
         assert!(detail.contains("fn-sql1  [CRITICAL]  SQL injection in user lookup"), "{detail}");
+        assert!(detail.contains("verification: verified"), "{detail}");
+        assert!(detail.contains("verified by: s-judge"), "{detail}");
+        assert!(detail.contains("Reproduced SQLi via unit harness."), "{detail}");
         assert!(detail.contains("src/users.rs:42-43 (sink)"), "{detail}");
         assert!(detail.contains("+ sqlx::query"), "{detail}");
         assert!(finding_detail(&state, "fn-missing", &MONO).is_err());
@@ -3679,5 +3748,44 @@ total                    14     10         16     3 (19%)    1 of 2          2  
         .unwrap();
         assert!(asf.contains("AI DISCLOSURE") && asf.contains("Ferret security analysis harness"), "{asf}");
         assert!(!asf.contains("```") && !asf.contains("~~~~"), "ASF plain format must omit fences: {asf}");
+
+        // Verification status column, --verified-only filtering, and efficiency summary.
+        let mut f_unv = state.security.findings.get("fn-sql1").unwrap().clone();
+        f_unv.id = "fn-unv".into();
+        f_unv.title = "Unverified lead".into();
+        f_unv.verification_status = VerificationStatus::Unverified;
+        f_unv.verified_by = None;
+        f_unv.verification_notes.clear();
+        state.security.findings.insert("fn-unv".into(), f_unv);
+
+        let mut f_ref = state.security.findings.get("fn-sql1").unwrap().clone();
+        f_ref.id = "fn-ref".into();
+        f_ref.title = "Refuted lead".into();
+        f_ref.verification_status = VerificationStatus::Refuted;
+        state.security.findings.insert("fn-ref".into(), f_ref);
+
+        let tbl_both = findings_table_opts(&state, false, None, false, &MONO);
+        assert!(tbl_both.contains("VERIF"), "{tbl_both}");
+        assert!(tbl_both.contains("fn-sql1") && tbl_both.contains("fn-unv") && tbl_both.contains("fn-ref"), "{tbl_both}");
+        assert!(tbl_both.contains("verified") && tbl_both.contains("unverified") && tbl_both.contains("refuted"), "{tbl_both}");
+        assert!(tbl_both.contains("1 verified, 1 unverified, 1 refuted"), "{tbl_both}");
+
+        let tbl_ver = findings_table_opts(&state, false, None, true, &MONO);
+        assert!(tbl_ver.contains("fn-sql1"), "{tbl_ver}");
+        assert!(!tbl_ver.contains("fn-unv") && !tbl_ver.contains("fn-ref"), "{tbl_ver}");
+
+        let card_zero = Scorecard::default();
+        assert_eq!(score_efficiency_summary(&card_zero), "0 completion · 0 uncached prompt · 0 verified (-)");
+        let card_eff = Scorecard {
+            prompt_tokens_total: 1_500_000,
+            cached_tokens_total: 1_000_000,
+            completion_tokens_total: 25_000,
+            verified_findings: 2,
+            ..Scorecard::default()
+        };
+        assert_eq!(
+            score_efficiency_summary(&card_eff),
+            "25.0k completion · 500.0k uncached prompt · 2 verified (4.00/1M uncached)"
+        );
     }
 }

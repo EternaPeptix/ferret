@@ -39,7 +39,7 @@ use crate::event::EvidenceGrade;
 use crate::ledger::{Evidence, EvidenceKind, LedgerState};
 use crate::security_state::{
     canonical_vuln_class, validate_cve, validate_cwe, validate_relative_posix_path, Finding, FindingStatus,
-    SurfaceCoverage, SurfaceOutcome,
+    SurfaceCoverage, SurfaceOutcome, VerificationStatus,
 };
 use serde_json::{json, Map, Value};
 use std::collections::{BTreeMap, HashMap};
@@ -175,11 +175,15 @@ pub fn build_sarif_report(ledger: &LedgerState, opts: &SarifOptions) -> Value {
     let mut dropped_unsafe_location_findings: Vec<Value> = Vec::new();
     let mut dropped_unsafe_location_total = 0usize;
     let mut withdrawn_count = 0usize;
+    let mut refuted_count = 0usize;
 
     for finding in ledger.security.findings.values() {
         if finding.status != FindingStatus::Active {
             withdrawn_count += 1;
             continue;
+        }
+        if finding.verification_status == VerificationStatus::Refuted {
+            refuted_count += 1;
         }
         let (locations, is_synthetic, dropped_count) = build_finding_locations(finding, &scrub);
         if is_synthetic {
@@ -253,6 +257,9 @@ pub fn build_sarif_report(ledger: &LedgerState, opts: &SarifOptions) -> Value {
     }
     if withdrawn_count > 0 {
         run_properties.insert("withdrawnFindingCount".into(), json!(withdrawn_count));
+    }
+    if refuted_count > 0 {
+        run_properties.insert("refutedFindingCount".into(), json!(refuted_count));
     }
     if !ledger.security.surface_coverage.is_empty() || !ledger.security.assets.is_empty() {
         run_properties.insert("coverageProvenance".into(), build_coverage_provenance_summary(ledger, &ev_by_id));
@@ -557,6 +564,22 @@ fn build_finding_result(
     if let Some(fp) = primary_fingerprint(rule_id, finding, &locations, is_synthetic) {
         result.insert("partialFingerprints".into(), json!({ "primaryLocationLineHash": fp }));
     }
+    if finding.verification_status == VerificationStatus::Refuted {
+        let justification = finding
+            .verification_notes
+            .last()
+            .map(|n| scrub.text(n).into_owned())
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| "Refuted by independent verifier.".to_string());
+        result.insert(
+            "suppressions".into(),
+            json!([{
+                "kind": "external",
+                "status": "accepted",
+                "justification": justification,
+            }]),
+        );
+    }
 
     let class_fp = class_fingerprint(rule_id, &finding.title);
     let mut props = Map::new();
@@ -566,6 +589,10 @@ fn build_finding_result(
     }
     if is_synthetic {
         props.insert("synthetic_location".into(), json!(true));
+    }
+    props.insert("verificationStatus".into(), json!(finding.verification_status.as_str()));
+    if let Some(verifier) = finding.verified_by.as_deref().filter(|s| !s.trim().is_empty()) {
+        props.insert("verifiedBy".into(), json!(scrub.text(verifier)));
     }
 
     let mut ferret = Map::new();
@@ -637,6 +664,17 @@ fn build_finding_result(
     }
     if let Some(fp) = &finding.fingerprint {
         ferret.insert("fingerprint".into(), json!(fp));
+    }
+    ferret.insert("verification_status".into(), json!(finding.verification_status.as_str()));
+    if let Some(verifier) = finding.verified_by.as_deref().filter(|s| !s.trim().is_empty()) {
+        ferret.insert("verified_by".into(), json!(scrub.text(verifier)));
+    }
+    if let Some(ts) = finding.verified_at_ms {
+        ferret.insert("verified_at_ms".into(), json!(ts));
+    }
+    if !finding.verification_notes.is_empty() {
+        let notes: Vec<Value> = finding.verification_notes.iter().map(|n| json!(scrub.text(n))).collect();
+        ferret.insert("verification_notes".into(), Value::Array(notes));
     }
     ferret.insert("recorded_by".into(), json!(finding.recorded_by));
     ferret.insert("updated_by".into(), json!(finding.updated_by));
@@ -715,11 +753,28 @@ fn build_coverage_result(
     if let Some(r) = reason.as_deref() {
         ferret.insert("reason".into(), json!(r));
     }
+    if let Some(sha) = entry.control_sha256.as_deref().filter(|s| !s.trim().is_empty()) {
+        ferret.insert("control_sha256".into(), json!(sha));
+    }
+    if let Some(commit) = entry.control_commit.as_deref().filter(|s| !s.trim().is_empty()) {
+        ferret.insert("control_commit".into(), json!(commit));
+    }
     ferret.insert("recorded_by".into(), json!(entry.recorded_by));
     ferret.insert("updated_by".into(), json!(entry.updated_by));
     ferret.insert("source".into(), json!("agent_reported"));
     ferret.insert("history_count".into(), json!(entry.history.len()));
     ferret.insert("evidence_provenance".into(), Value::Array(resolve_evidence_provenance(&entry.evidence, ev_by_id)));
+
+    let mut props = Map::new();
+    if entry.outcome == SurfaceOutcome::RuledOut {
+        if let Some(sha) = entry.control_sha256.as_deref().filter(|s| !s.trim().is_empty()) {
+            props.insert("controlSha256".into(), json!(sha));
+        }
+        if let Some(commit) = entry.control_commit.as_deref().filter(|s| !s.trim().is_empty()) {
+            props.insert("controlCommit".into(), json!(commit));
+        }
+    }
+    props.insert("ferret".into(), Value::Object(ferret));
 
     json!({
         "ruleId": rule_id,
@@ -728,7 +783,7 @@ fn build_coverage_result(
         "level": "none",
         "message": { "text": message },
         "locations": [{ "logicalLocations": [{ "fullyQualifiedName": surface, "kind": "surface" }] }],
-        "properties": { "ferret": Value::Object(ferret) },
+        "properties": Value::Object(props),
     })
 }
 
@@ -1082,6 +1137,8 @@ mod tests {
                 reason: Some("Verified all login paths use compile-time checked bound queries.".into()),
                 evidence: vec!["e2".into()],
                 asset: None,
+                control_sha256: None,
+                control_commit: None,
             },
         );
         apply_sec(
@@ -1096,6 +1153,8 @@ mod tests {
                 reason: Some("Endpoint accepts JSON only; no XML parser is linked.".into()),
                 evidence: vec![],
                 asset: None,
+                control_sha256: None,
+                control_commit: None,
             },
         );
         apply_sec(
@@ -1110,6 +1169,8 @@ mod tests {
                 reason: Some("Need second tenant account credentials to test cross-tenant refund.".into()),
                 evidence: vec![],
                 asset: None,
+                control_sha256: None,
+                control_commit: None,
             },
         );
 
@@ -1361,6 +1422,8 @@ mod tests {
                 reason: Some("Inspected code only.".into()),
                 evidence: vec!["e2".into()],
                 asset: None,
+                control_sha256: None,
+                control_commit: None,
             },
         );
 
@@ -1400,6 +1463,8 @@ mod tests {
                 location: Some("src/login.py:20".into()),
                 reason: Some("Verified with live probe.".into()),
                 evidence: vec!["e1".into()],
+                control_sha256: None,
+                control_commit: None,
             },
         );
         let doc_backed = build_sarif_report(&l, &opts);
@@ -1410,5 +1475,135 @@ mod tests {
         let raw_doc = build_sarif_report(&l, &raw_opts);
         let raw_serialized = serde_json::to_string(&raw_doc).unwrap();
         assert!(raw_serialized.contains(jwt) && raw_serialized.contains(extra));
+    }
+
+    #[test]
+    fn sarif_emits_verification_status_suppressions_and_control_sha256() {
+        let mut l = seeded_ledger();
+        let make_finding = |title: &str, ep: &str| FindingInput {
+            title: title.into(),
+            description: "Endpoint lacks authorization check.".into(),
+            impact: "Cross-tenant read.".into(),
+            target: "https://api.example.test".into(),
+            evidence: vec!["e1".into()],
+            counterevidence: "Checked middleware chain.".into(),
+            confidence: FindingConfidence::High,
+            confidence_rationale: None,
+            severity_change_conditions: "Adding role check closes issue.".into(),
+            cvss_breakdown: None,
+            severity: Some(FindingSeverity::High),
+            technical_analysis: None,
+            remediation_steps: None,
+            assumptions: None,
+            poc_description: None,
+            poc_handle: None,
+            fix_effort: None,
+            endpoint: Some(ep.into()),
+            method: Some("GET".into()),
+            cve: None,
+            cwe: Some("CWE-862".into()),
+            code_locations: vec![],
+            fix_verification: None,
+            http_exchanges: vec![],
+            asset: None,
+            claim: None,
+        };
+
+        let f_unverified = make_finding("Missing auth on /reports", "/reports");
+        let f_unverified_id = f_unverified.id();
+        let f_verified = make_finding("Missing auth on /invoices", "/invoices");
+        let f_verified_id = f_verified.id();
+        let f_refuted = make_finding("Missing auth on /metrics", "/metrics");
+        let f_refuted_id = f_refuted.id();
+
+        apply_sec(&mut l, "s-lead", SecurityOp::FindingRecord { finding: Box::new(f_unverified) });
+        apply_sec(&mut l, "s-lead", SecurityOp::FindingRecord { finding: Box::new(f_verified) });
+        apply_sec(&mut l, "s-lead", SecurityOp::FindingRecord { finding: Box::new(f_refuted) });
+
+        apply_sec(
+            &mut l,
+            "s-judge-1",
+            SecurityOp::FindingVerify {
+                id: f_verified_id.clone(),
+                status: VerificationStatus::Verified,
+                verifier: Some("s-judge-1".into()),
+                note: "Independently reproduced cross-tenant invoice fetch.".into(),
+                ts_ms: Some(1_700_000_123),
+            },
+        );
+        let secret_tok = "ghp_1234567890abcdefghij1234567890abcd";
+        apply_sec(
+            &mut l,
+            "s-judge-2",
+            SecurityOp::FindingVerify {
+                id: f_refuted_id.clone(),
+                status: VerificationStatus::Refuted,
+                verifier: Some("s-judge-2".into()),
+                note: format!("Blocked by gateway auth; test used leaked token {secret_tok}."),
+                ts_ms: Some(1_700_000_456),
+            },
+        );
+
+        let digest = "a".repeat(64);
+        let commit = "0123456789abcdef0123456789abcdef01234567";
+        apply_sec(
+            &mut l,
+            "s-lead",
+            SecurityOp::CoverageRecord {
+                surface: "POST /api/login".into(),
+                risk_area: "SQL injection".into(),
+                outcome: SurfaceOutcome::RuledOut,
+                control: Some("Parameterized query".into()),
+                location: Some("src/login.rs:42".into()),
+                reason: Some("Bound query confirmed.".into()),
+                evidence: vec!["e1".into()],
+                asset: None,
+                control_sha256: Some(digest.clone()),
+                control_commit: Some(commit.into()),
+            },
+        );
+
+        let doc = build_sarif_report(&l, &SarifOptions::default());
+        let serialized = serde_json::to_string(&doc).unwrap();
+        assert!(!serialized.contains(secret_tok), "secret leaked into SARIF verification notes/suppressions");
+
+        let run = &doc["runs"][0];
+        assert_eq!(run["properties"]["refutedFindingCount"], 1);
+        let results = run["results"].as_array().unwrap();
+
+        let by_fid = |fid: &str| {
+            results
+                .iter()
+                .find(|r| r["properties"]["ferret"]["id"].as_str() == Some(fid))
+                .expect("finding result present")
+        };
+
+        let r_unv = by_fid(&f_unverified_id);
+        assert_eq!(r_unv["properties"]["verificationStatus"], "unverified");
+        assert!(r_unv["properties"].get("verifiedBy").is_none());
+        assert!(r_unv.get("suppressions").is_none());
+
+        let r_ver = by_fid(&f_verified_id);
+        assert_eq!(r_ver["properties"]["verificationStatus"], "verified");
+        assert_eq!(r_ver["properties"]["verifiedBy"], "s-judge-1");
+        assert_eq!(r_ver["properties"]["ferret"]["verification_status"], "verified");
+        assert_eq!(r_ver["properties"]["ferret"]["verified_by"], "s-judge-1");
+        assert_eq!(r_ver["properties"]["ferret"]["verified_at_ms"], 1_700_000_123);
+        assert!(r_ver.get("suppressions").is_none());
+
+        let r_ref = by_fid(&f_refuted_id);
+        assert_eq!(r_ref["properties"]["verificationStatus"], "refuted");
+        assert_eq!(r_ref["properties"]["verifiedBy"], "s-judge-2");
+        let sup = &r_ref["suppressions"][0];
+        assert_eq!(sup["kind"], "external");
+        assert_eq!(sup["status"], "accepted");
+        assert!(sup["justification"].as_str().unwrap().contains("Blocked by gateway auth"));
+        assert!(!sup["justification"].as_str().unwrap().contains(secret_tok));
+
+        let cov = results.iter().find(|r| r["kind"] == "pass").unwrap();
+        assert_eq!(cov["properties"]["controlSha256"], digest);
+        assert_eq!(cov["properties"]["controlCommit"], commit);
+        assert_eq!(cov["properties"]["ferret"]["control_sha256"], digest);
+        assert_eq!(cov["properties"]["ferret"]["control_commit"], commit);
     }
 }

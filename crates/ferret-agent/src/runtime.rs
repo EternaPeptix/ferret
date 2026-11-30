@@ -2232,7 +2232,14 @@ struct Known {
     /// `finish` that waits for it: it is never delivered as an agent report, and the parent's agent
     /// listing leaves it out.
     gate: Option<Brief>,
+    /// When set, this verifier child is auditing structured finding `fn-*` (persisted beside
+    /// `meta.json` in `verifying_finding.json`), so settling with a verdict automatically appends
+    /// `SecurityOp::FindingVerify` to the mission journal.
+    verifying_finding: Option<String>,
 }
+
+/// Persisted beside `meta.json` for verifier children auditing a `fn-*` finding.
+const VERIFYING_FINDING_FILE: &str = "verifying_finding.json";
 
 impl Known {
     fn new(meta: SessionMeta, status: Status) -> Known {
@@ -2248,6 +2255,7 @@ impl Known {
             restored: false,
             held: false,
             gate,
+            verifying_finding: None,
         }
     }
 
@@ -2593,6 +2601,29 @@ impl Orchestrator for Orch {
         self.up()
             .map(|inner| inner.target_duplicate_findings(session, vuln_class, surface, param_or_sink))
             .unwrap_or_default()
+    }
+
+    fn target_dead_ends(
+        &self,
+        session: &SessionId,
+        surface: Option<&str>,
+    ) -> Vec<ferret_core::target::TargetDeadEnd> {
+        self.up().map(|inner| inner.target_dead_ends(session, surface)).unwrap_or_default()
+    }
+
+    fn target_dispositions_for_surface(
+        &self,
+        session: &SessionId,
+        surface: &str,
+    ) -> Vec<ferret_core::target::TargetDisposition> {
+        self.up().map(|inner| inner.target_dispositions_for_surface(session, surface)).unwrap_or_default()
+    }
+
+    fn target_dispositions_with_control_hash(
+        &self,
+        session: &SessionId,
+    ) -> Vec<ferret_core::target::TargetDisposition> {
+        self.up().map(|inner| inner.target_dispositions_with_control_hash(session)).unwrap_or_default()
     }
 
     async fn spawn(&self, parent: &SessionId, req: SpawnReq) -> Result<SessionId, String> {
@@ -4297,11 +4328,62 @@ impl Inner {
         }
     }
 
+    /// When a verifier child spawned to audit a `fn-*` finding settles with a verdict payload,
+    /// append `SecurityOp::FindingVerify` directly to the mission journal (runtime-attested).
+    fn fold_finding_verdict(&self, mission: &MissionId, verifier: &SessionId, finding_id: &str, s: &Settlement) {
+        let Some(accepted) = s.payload.get("accepted").and_then(serde_json::Value::as_bool) else {
+            return;
+        };
+        let objections: Vec<String> = s
+            .payload
+            .get("objections")
+            .and_then(serde_json::Value::as_array)
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|v| v.as_str().map(str::trim).filter(|t| !t.is_empty()).map(str::to_string))
+                    .collect()
+            })
+            .unwrap_or_default();
+        let (status, note) = if accepted {
+            (
+                ferret_core::security_state::VerificationStatus::Verified,
+                "Independent verifier accepted finding.".to_string(),
+            )
+        } else {
+            let joined = objections.join("; ");
+            let note = if joined.is_empty() {
+                "Independent verifier rejected finding.".to_string()
+            } else {
+                joined.chars().take(1_000).collect()
+            };
+            (ferret_core::security_state::VerificationStatus::Refuted, note)
+        };
+        let op = ferret_core::ledger::LedgerOp::Security(ferret_core::security_state::SecurityOp::FindingVerify {
+            id: finding_id.to_string(),
+            status,
+            verifier: Some(verifier.as_str().to_string()),
+            note,
+            ts_ms: Some(now_ms()),
+        });
+        let journal = Journal::new(self.paths.journal(mission), self.key.clone());
+        match journal.append(verifier, false, op.clone(), &|_| Ok(())) {
+            Ok((_, state)) => {
+                self.target_ledger(verifier, &op, &state);
+            }
+            Err(e) => {
+                tracing::warn!(
+                    "could not fold verifier {} verdict onto finding {finding_id}: {e}",
+                    verifier.as_str()
+                );
+            }
+        }
+    }
+
     /// Keep a child's settlement, wake whoever waits for it, and deliver it to the parent when
     /// nobody can be waiting. A verifier of the finish gate is never delivered: its verdict is the
     /// `finish`'s, which takes it with a `join` (after a restart, the `finish` made again).
     fn record_settlement(self: &Arc<Self>, id: &SessionId, s: Settlement) {
-        let (parent, deliver, status) = {
+        let (parent, deliver, status, verifying) = {
             let mut st = self.st();
             let Some(k) = st.known.get_mut(id) else { return };
             if k.settlement.is_some() {
@@ -4313,7 +4395,6 @@ impl Inner {
                 terminal
             });
             k.settlement = Some(s.clone());
-            k.settled_tx.send_replace(Some(s.clone()));
             // During the start-up pass the recovery that ends it delivers what settled before then: it
             // is the one that knows which agents the finish gate started.
             let deliver = (!k.meta.awaited || k.restored)
@@ -4324,8 +4405,19 @@ impl Inner {
             if deliver {
                 k.joined = true;
             }
-            (k.meta.parent.clone(), deliver, status)
+            let verifying = k.verifying_finding.clone().map(|fid| (k.meta.mission.clone(), fid));
+            (k.meta.parent.clone(), deliver, status, verifying)
         };
+        if let Some((mission, finding_id)) = verifying {
+            self.fold_finding_verdict(&mission, id, &finding_id, &s);
+        }
+        // Wake awaited `join` callers only after any finding verdict has been folded into the journal.
+        {
+            let st = self.st();
+            if let Some(k) = st.known.get(id) {
+                k.settled_tx.send_replace(Some(s.clone()));
+            }
+        }
         if let Some(status) = status {
             self.on_status(id, &status);
         }
@@ -4635,7 +4727,9 @@ impl Inner {
                 creds_profiles: p.meta.creds_profiles.clone(),
             };
             let explicit = prole.termination == Termination::Explicit;
-            st.known.insert(child_id.clone(), Known::new(meta.clone(), idle_status()));
+            let mut known = Known::new(meta.clone(), idle_status());
+            known.verifying_finding = req.verifying_finding.clone();
+            st.known.insert(child_id.clone(), known);
             (meta, crole, fork_point, shared, explicit)
         };
         let copy_dir = meta.copy_of.as_ref().map(|_| PathBuf::from(&meta.workspace));
@@ -4717,6 +4811,11 @@ impl Inner {
         if let Err(e) = write_json_atomic(&self.paths.session_dir(&child_id).join("meta.json"), &meta) {
             forget(self);
             return Err(format!("The agent could not be started: cannot write its meta.json: {e}"));
+        }
+        if let Some(fid) = &req.verifying_finding {
+            if let Err(e) = write_json_atomic(&self.paths.session_dir(&child_id).join(VERIFYING_FINDING_FILE), fid) {
+                tracing::warn!("cannot write {VERIFYING_FINDING_FILE} of {}: {e}", child_id.as_str());
+            }
         }
         let info = {
             let mut st = self.st();
@@ -7800,8 +7899,10 @@ impl Runtime {
         sessions
             .sort_by(|a, b| (a.parent.is_some(), a.created_ms, &a.id).cmp(&(b.parent.is_some(), b.created_ms, &b.id)));
         let paths = self.inner.paths.clone();
+        let journal_key = self.inner.key.clone();
         let mission = mission.clone();
-        let scored = tokio::task::spawn_blocking(move || {
+        let mission_for_blocking = mission.clone();
+        let (scored, verified_findings) = tokio::task::spawn_blocking(move || {
             let mut scored = Vec::with_capacity(sessions.len());
             for meta in sessions {
                 let records = read_records(&paths.session_log(&meta.id)).map_err(|e| e.to_string())?.records;
@@ -7812,7 +7913,16 @@ impl Runtime {
                     card: scorecard::score(&records),
                 });
             }
-            Ok::<_, String>(scored)
+            let journal_path = paths.journal(&mission_for_blocking);
+            let verified_findings = if journal_path.is_file() {
+                Journal::new(journal_path, journal_key)
+                    .state()
+                    .map(|s| s.security.verified_findings().len() as u64)
+                    .unwrap_or(0)
+            } else {
+                0
+            };
+            Ok::<_, String>((scored, verified_findings))
         })
         .await
         .map_err(|e| format!("The logs of mission {} could not be read: {e}", mission.as_str()))??;
@@ -7820,6 +7930,7 @@ impl Runtime {
         for other in scored.iter().skip(1) {
             total.add(&other.card);
         }
+        total.verified_findings = verified_findings;
         Ok(ScoreView { mission, sessions: scored, total })
     }
 
@@ -8846,7 +8957,9 @@ impl Inner {
                     }
                 }
             }
-            st.known.insert(meta.id.clone(), Known::new(meta, status));
+            let mut known = Known::new(meta.clone(), status);
+            known.verifying_finding = read_json::<String>(&path.join(VERIFYING_FINDING_FILE));
+            st.known.insert(meta.id, known);
         }
     }
 }
@@ -10086,6 +10199,7 @@ mod tests {
                         harness: false,
                         prerequisite: None,
                         workspace: Workspace::Shared,
+                verifying_finding: None,
                     },
                 )
                 .await
@@ -10128,6 +10242,7 @@ mod tests {
             harness: false,
             prerequisite: None,
             workspace: Workspace::Shared,
+                verifying_finding: None,
         };
         let err = orch.spawn(&id, req("nobody")).await.unwrap_err();
         assert!(err.contains("is not a role this session can start"), "{err}");
@@ -10171,12 +10286,13 @@ mod tests {
             harness: false,
             prerequisite,
             workspace: Workspace::Shared,
+                verifying_finding: None,
         };
         assert!(e.rt.inner.orch.spawn(&parent, request(None)).await.unwrap_err().contains("requires explicit"));
         assert!(e.children(&parent).is_empty());
         let shared = e.rt.inner.st().known.get(&parent).unwrap().active.as_ref().unwrap().shared.clone();
         shared
-            .ledger_append(false, LedgerOp::ClaimAdd { text: "credential observed".into(), assets: Vec::new() })
+            .ledger_append(false, LedgerOp::ClaimAdd { text: "credential observed".into(), assets: Vec::new(), branches_from: Vec::new(), challenges: Vec::new() })
             .unwrap();
         shared
             .ledger_append(
@@ -10283,6 +10399,7 @@ mod tests {
             harness,
             prerequisite: None,
             workspace: Workspace::Shared,
+                verifying_finding: None,
         };
         orch.spawn(&id, req("verifier", true)).await.unwrap();
         orch.spawn(&id, req("worker", false)).await.expect("a gate verifier is not counted against max_children");
@@ -10309,6 +10426,7 @@ mod tests {
             harness,
             prerequisite: None,
             workspace: Workspace::Shared,
+                verifying_finding: None,
         };
         orch.spawn(&id, req("worker", false)).await.unwrap();
         let err = orch.spawn(&id, req("verifier", false)).await.unwrap_err();
@@ -10772,6 +10890,7 @@ mod tests {
             harness: false,
             prerequisite: None,
             workspace: Workspace::Shared,
+                verifying_finding: None,
         };
         orch.spawn(&id, again).await.expect("a stopped agent does not count toward max_children");
         let settled = |c: &ChildSettled| c.child == child && c.outcome == ChildOutcome::Stopped && !c.inline;
@@ -10853,6 +10972,7 @@ mod tests {
             harness: false,
             prerequisite: None,
             workspace: Workspace::Shared,
+                verifying_finding: None,
         };
         let child = orch.spawn(&id, req).await.unwrap();
         let settlement = tokio::time::timeout(WAIT, orch.join(&id, &child, &CancellationToken::new()))
@@ -13186,6 +13306,7 @@ done
             harness: false,
             prerequisite: None,
             workspace: Workspace::Shared,
+                verifying_finding: None,
         };
         let a = e.rt.inner.orch.spawn(&id, req).await.unwrap();
         let kept = e.rt.inner.paths.session_dir(&a).join("settlement.json");
@@ -13393,6 +13514,7 @@ done
             harness: false,
             prerequisite: None,
             workspace: Workspace::Shared,
+                verifying_finding: None,
         };
         let child = e.rt.inner.orch.spawn(&id, req).await.unwrap();
         let kept = e.rt.inner.paths.session_dir(&child).join("settlement.json");
@@ -13480,6 +13602,7 @@ done
                         harness: false,
                         prerequisite: None,
                         workspace: Workspace::Shared,
+                verifying_finding: None,
                     },
                 )
                 .await
@@ -13635,6 +13758,7 @@ done
                         harness: false,
                         prerequisite: None,
                         workspace: Workspace::Shared,
+                verifying_finding: None,
                     },
                 )
                 .await
@@ -14916,6 +15040,7 @@ done
             harness: false,
             prerequisite: None,
             workspace: Workspace::Shared,
+                verifying_finding: None,
         };
         let first = e.rt.inner.orch.spawn(&parent, req.clone()).await.unwrap();
         let second = e.rt.inner.orch.spawn(&parent, req.clone()).await.unwrap();
@@ -14958,6 +15083,7 @@ done
             harness: true,
             prerequisite: None,
             workspace: Workspace::Shared,
+                verifying_finding: None,
         };
         assert!(e.rt.inner.orch.spawn(&parent, req).await.unwrap_err().contains("distinct named profile"));
         assert!(e.server.requests().is_empty());
@@ -14997,6 +15123,7 @@ done
             harness: false,
             prerequisite: None,
             workspace: Workspace::Shared,
+                verifying_finding: None,
         };
         let first = e.rt.inner.orch.spawn(&parent, req.clone()).await.unwrap();
         let result = e.rt.inner.orch.join(&parent, &first, &CancellationToken::new()).await.unwrap();
@@ -15043,6 +15170,7 @@ done
             harness: false,
             prerequisite: None,
             workspace: Workspace::Shared,
+                verifying_finding: None,
         };
         let first = e.rt.inner.orch.spawn(&parent, req.clone()).await.unwrap();
         let result = e.rt.inner.orch.join(&parent, &first, &CancellationToken::new()).await.unwrap();
@@ -15597,6 +15725,7 @@ done
                     harness: false,
                     prerequisite: None,
                     workspace: Workspace::Shared,
+                verifying_finding: None,
                 },
             )
             .await
@@ -15689,6 +15818,7 @@ done
                             harness,
                             prerequisite: None,
                             workspace: Workspace::Shared,
+                verifying_finding: None,
                         },
                     )
                     .await
@@ -15932,6 +16062,8 @@ done
             note: String::new(),
             evidence: vec![],
             assets: vec![],
+            branches_from: vec![],
+            challenges: vec![],
         });
         let upd = |status| LedgerOp::ClaimUpdate { id: "c1".into(), status, note: String::new() };
         inner.target_ledger(&one, &upd(ClaimStatus::Supported), &state);
@@ -16079,6 +16211,7 @@ done
                         harness: false,
                         prerequisite: None,
                         workspace: Workspace::Shared,
+                verifying_finding: None,
                     },
                 )
                 .await
@@ -16978,7 +17111,7 @@ done
         // Record a structured finding whose description mentions the sensitive rewrite value.
         let key = journal::load_or_create_key(&e.rt.paths().journal_key()).unwrap();
         let j = Journal::new(e.rt.paths().journal(&mission), key);
-        j.append(&id, false, ferret_core::ledger::LedgerOp::ClaimAdd { text: "auth leak".into(), assets: vec![] }, &|_| Ok(()))
+        j.append(&id, false, ferret_core::ledger::LedgerOp::ClaimAdd { text: "auth leak".into(), assets: vec![], branches_from: vec![], challenges: vec![] }, &|_| Ok(()))
             .unwrap();
         j.append(
             &id,
@@ -17457,6 +17590,7 @@ done
                     harness: false,
                     prerequisite: None,
                     workspace: Workspace::Shared,
+                verifying_finding: None,
                 },
             )
             .await
@@ -17616,6 +17750,10 @@ done
         apply_sync(ferret_core::ledger::LedgerOp::DeadEnd {
             what: "https://api.acme.test/admin/debug".into(),
             why: "Returns 404 across all methods".into(),
+            surface: None,
+            parent_claim: None,
+            failed_assumption: None,
+            remaining_gap: None,
         });
         apply_sync(ferret_core::ledger::LedgerOp::Security(
             ferret_core::security_state::SecurityOp::CoverageRecord {
@@ -17624,6 +17762,8 @@ done
                 outcome: ferret_core::security_state::SurfaceOutcome::RuledOut,
                 control: Some("parameterized query".into()),
                 location: None,
+                control_sha256: None,
+                control_commit: None,
                 reason: Some("tested payloads".into()),
                 evidence: vec![],
                 asset: None,
@@ -17930,6 +18070,197 @@ done
 
         let _ = home;
         rt.shutdown().await;
+        e.rt.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn verifier_settlement_folds_finding_verify_into_journal_and_updates_score() {
+        use ferret_core::security_state::{
+            FindingConfidence, FindingInput, FindingSeverity, SecurityOp, VerificationStatus,
+        };
+        let e = env(Script::sequence(vec![Reply::text("ok").into()])).await;
+        let info = e.rt.create_session(e.new_session(None)).await.unwrap();
+        let lead = info.meta.id.clone();
+        let mission = info.meta.mission.clone();
+
+        // Seed two active findings in the mission journal.
+        let journal = Journal::new(e.rt.paths().journal(&mission), e.rt.inner.key.clone());
+        journal
+            .append(
+                &lead,
+                false,
+                ferret_core::ledger::LedgerOp::ClaimAdd {
+                    text: "seed".into(),
+                    assets: vec![],
+                    branches_from: vec![],
+                    challenges: vec![],
+                },
+                &|_| Ok(()),
+            )
+            .unwrap();
+        journal
+            .append(
+                &lead,
+                false,
+                ferret_core::ledger::LedgerOp::EvidenceAdd(ferret_core::ledger::EvidenceInput {
+                    claim: "c1".into(),
+                    kind: ferret_core::ledger::EvidenceKind::Execution,
+                    supports: true,
+                    session: lead.clone(),
+                    call_id: CallId::from("call-1"),
+                    blob: None,
+                    lines: None,
+                    quote: None,
+                    note: "observed".into(),
+                    attested: true,
+                    tool: Some("bash".into()),
+                    grade: Some(EvidenceGrade::Run),
+                }),
+                &|_| Ok(()),
+            )
+            .unwrap();
+        let make_finding = |title: &str, endpoint: &str| FindingInput {
+            title: title.into(),
+            description: "desc".into(),
+            impact: "impact".into(),
+            target: "https://api.acme.test".into(),
+            severity: Some(FindingSeverity::High),
+            cvss_breakdown: None,
+            evidence: vec!["e1".into()],
+            counterevidence: "checked".into(),
+            confidence: FindingConfidence::High,
+            confidence_rationale: None,
+            severity_change_conditions: "none".into(),
+            technical_analysis: None,
+            remediation_steps: None,
+            assumptions: None,
+            poc_description: None,
+            poc_handle: None,
+            fix_effort: None,
+            endpoint: Some(endpoint.into()),
+            method: Some("GET".into()),
+            cve: None,
+            cwe: Some("CWE-863".into()),
+            code_locations: vec![],
+            fix_verification: None,
+            http_exchanges: vec![],
+            asset: None,
+            claim: None,
+        };
+        let f1 = make_finding("Verified auth bypass", "/v1/admin");
+        let f1_id = f1.id();
+        let f2 = make_finding("Weak candidate", "/v1/weak");
+        let f2_id = f2.id();
+        journal
+            .append(&lead, false, ferret_core::ledger::LedgerOp::Security(SecurityOp::FindingRecord { finding: Box::new(f1) }), &|_| Ok(()))
+            .unwrap();
+        journal
+            .append(&lead, false, ferret_core::ledger::LedgerOp::Security(SecurityOp::FindingRecord { finding: Box::new(f2) }), &|_| Ok(()))
+            .unwrap();
+
+        // Register two synthetic verifier children tagged with `verifying_finding` and settle them.
+        let make_verifier = |fid: &str| {
+            let cid = SessionId::generate();
+            let mut meta = info.meta.clone();
+            meta.id = cid.clone();
+            meta.parent = Some(lead.clone());
+            meta.role = "verifier".into();
+            meta.awaited = true;
+            let mut known = Known::new(meta, idle_status());
+            known.verifying_finding = Some(fid.to_string());
+            let log_path = e.rt.paths().session_log(&cid);
+            std::fs::create_dir_all(log_path.parent().unwrap()).unwrap();
+            std::fs::write(&log_path, "").unwrap();
+            e.rt.inner.st().known.insert(cid.clone(), known);
+            cid
+        };
+        let v1 = make_verifier(&f1_id);
+        let v2 = make_verifier(&f2_id);
+
+        e.rt.inner.record_settlement(
+            &v1,
+            Settlement {
+                child: v1.clone(),
+                role: "verifier".into(),
+                outcome: ChildOutcome::Returned,
+                report: "Confirmed bypass.".into(),
+                full: None,
+                payload: json!({"accepted": true, "objections": []}),
+                steps: 2,
+                usage: Default::default(),
+            },
+        );
+        e.rt.inner.record_settlement(
+            &v2,
+            Settlement {
+                child: v2.clone(),
+                role: "verifier".into(),
+                outcome: ChildOutcome::Returned,
+                report: "Not reproducible.".into(),
+                full: None,
+                payload: json!({"accepted": false, "objections": ["Missing repro under auth"]}),
+                steps: 2,
+                usage: Default::default(),
+            },
+        );
+
+        let st = journal.state().unwrap();
+        let rec1 = &st.security.findings[&f1_id];
+        assert_eq!(rec1.verification_status, VerificationStatus::Verified);
+        assert_eq!(rec1.verified_by.as_deref(), Some(v1.as_str()));
+        let rec2 = &st.security.findings[&f2_id];
+        assert_eq!(rec2.verification_status, VerificationStatus::Refuted);
+        assert_eq!(rec2.verified_by.as_deref(), Some(v2.as_str()));
+        assert!(rec2.verification_notes.iter().any(|n| n.contains("Missing repro under auth")), "{:?}", rec2.verification_notes);
+
+        // Runtime::score populates `total.verified_findings` from the mission's verified findings.
+        let score = e.rt.score(&mission).await.unwrap();
+        assert_eq!(score.total.verified_findings, 1);
+
+        e.rt.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn target_ledger_scrubs_secrets_before_persisting_dead_end_to_graph() {
+        let e = env(Script::sequence(vec![Reply::text("ok").into()])).await;
+        e.rt.target_create(&target_body(&["api.acme.test"], &[])).unwrap();
+        let mut req = e.new_session(None);
+        req.target = Some("acme".into());
+        let info = e.rt.create_session(req).await.unwrap();
+        let sid = info.meta.id.clone();
+
+        // Mount a runtime secret on the active session's traffic state.
+        let mounted = "MOUNTED_SESSION_SECRET_987654321";
+        {
+            let st = e.rt.inner.st();
+            let active = st.known.get(&sid).and_then(|k| k.active.as_ref()).expect("active lead");
+            let _ = active
+                .shared
+                .traffic
+                .secrets
+                .set(Arc::new(ferret_core::creds::Secrets::new(vec![mounted.to_string()])));
+        }
+
+        let op = ferret_core::ledger::LedgerOp::DeadEnd {
+            what: format!("Tried {mounted} on (https://api.acme.test/v1/auth?api_key=query_secret_abc)"),
+            why: "Rejected with \"/v1/auth?token=rel_secret_def\"".into(),
+            surface: Some("https://api.acme.test/v1/auth?api_key=surf_secret_ghi".into()),
+            parent_claim: Some("c1".into()),
+            failed_assumption: Some(format!("Assumed {mounted} worked")),
+            remaining_gap: Some("Check `/v1/refresh?access_token=gap_secret_jkl`".into()),
+        };
+        let state = ferret_core::ledger::LedgerState::default();
+        e.rt.inner.target_ledger(&sid, &op, &state);
+
+        let dead_ends = e.rt.inner.target_store().dead_ends("acme").unwrap();
+        assert_eq!(dead_ends.len(), 1);
+        let raw_graph = std::fs::read_to_string(e.rt.paths().targets_dir().join("acme/graph.jsonl")).unwrap();
+        for leaked in [mounted, "query_secret_abc", "rel_secret_def", "surf_secret_ghi", "gap_secret_jkl"] {
+            assert!(!raw_graph.contains(leaked), "secret `{leaked}` leaked into graph.jsonl:\n{raw_graph}");
+        }
+        assert_eq!(dead_ends[0].parent_claim.as_deref(), Some("c1"));
+        assert!(dead_ends[0].surface.contains("https://api.acme.test/v1/auth"), "{:?}", dead_ends[0]);
+
         e.rt.shutdown().await;
     }
 }

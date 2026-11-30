@@ -827,7 +827,261 @@ fn request(ctx: &ToolCtx, role: String, mode: SpawnMode, brief: Brief, budget: B
         harness: false,
         prerequisite: None,
         workspace: Workspace::Shared,
+        verifying_finding: None,
     }
+}
+
+/// Scrub secrets (mounted credential sets, URL query/userinfo credentials, and generic secret
+/// patterns) and neutralize harness delimiter tags / bidi controls on untrusted historical text
+/// before appending it to a child brief.
+fn scrub_brief_text(shared: &Shared, ctx: &ToolCtx, raw: &str, max_chars: usize) -> String {
+    let mut text = raw.to_string();
+    if let Some(secrets) = ctx.capabilities.secrets.get().filter(|s| !s.is_empty()) {
+        text = secrets.redact(&text).into_owned();
+    }
+    let traffic_secrets = shared.traffic.secrets.get();
+    text = crate::runtime::targets::sanitize_embedded_urls_and_text(&text, traffic_secrets.map(|s| s.as_ref()));
+    let clean = ferret_core::tagsafe::sanitize_untrusted_output(&text);
+    let flat: String = clean.chars().map(|c| if matches!(c, '\n' | '\r') { ' ' } else { c }).collect();
+    let trimmed = flat.trim();
+    if trimmed.chars().count() <= max_chars {
+        trimmed.to_string()
+    } else {
+        let mut head: String = trimmed.chars().take(max_chars.saturating_sub(1)).collect();
+        head.push('…');
+        head
+    }
+}
+
+/// Extract URL tokens from assignment text for matching prior dead ends and ruled-out surfaces.
+fn extract_surface_urls(text: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    for tok in text.split_whitespace() {
+        let cleaned = tok.trim_matches(|c: char| matches!(c, '"' | '\'' | '`' | '(' | ')' | ',' | ';' | '<' | '>' | '[' | ']'));
+        if cleaned.starts_with("http://") || cleaned.starts_with("https://") {
+            let base = cleaned.split(['?', '#']).next().unwrap_or(cleaned);
+            if !base.is_empty() && !out.iter().any(|u: &String| u.eq_ignore_ascii_case(base)) {
+                out.push(base.to_string());
+            }
+        }
+    }
+    out
+}
+
+/// Mechanically append a compact, bounded, scrubbed "Prior attempts & dead ends on this surface"
+/// block to `brief.context` when `asset_id` or the brief text matches mission/target dead ends or
+/// `ruled_out` controls. Never modifies verifier/judge briefs or briefs with no surface matches.
+fn inject_surface_prior_context(
+    shared: &Shared,
+    ctx: &ToolCtx,
+    role: &str,
+    brief: &mut Brief,
+    asset_id: Option<&str>,
+) {
+    const MAX_DEAD_ENDS: usize = 8;
+    const MAX_CONTROLS: usize = 6;
+    const MAX_BLOCK_CHARS: usize = 2_400;
+
+    if shared.role.verifier.as_deref() == Some(role) {
+        return;
+    }
+    let ledger = shared.ledger().ok();
+    let mut combined = String::new();
+    for part in [brief.scope.as_deref(), Some(brief.question.as_str()), brief.hypothesis.as_deref()].into_iter().flatten()
+    {
+        if !combined.is_empty() {
+            combined.push(' ');
+        }
+        combined.push_str(part);
+    }
+    let combined_lower = combined.to_ascii_lowercase();
+
+    let mut queries: Vec<String> = Vec::new();
+    let push_query = |queries: &mut Vec<String>, q: &str| {
+        let t = q.trim();
+        if !t.is_empty() && !queries.iter().any(|existing| existing.eq_ignore_ascii_case(t)) {
+            queries.push(t.to_string());
+        }
+    };
+    if let Some(aid) = asset_id {
+        push_query(&mut queries, aid);
+        if let Some(asset) = ledger.as_ref().and_then(|l| l.security.assets.get(aid)) {
+            push_query(&mut queries, &asset.locator);
+        }
+    }
+    for url in extract_surface_urls(&combined) {
+        push_query(&mut queries, &url);
+    }
+    if let Some(l) = &ledger {
+        let mut extra: Vec<String> = Vec::new();
+        for d in &l.dead_ends {
+            if let Some(s) = d.surface.as_deref().map(str::trim).filter(|s| s.len() >= 3) {
+                if combined_lower.contains(&s.to_ascii_lowercase())
+                    || queries.iter().any(|q| ferret_core::target::surface_matches(q, s))
+                {
+                    extra.push(s.to_string());
+                }
+            }
+        }
+        for c in l.security.surface_coverage.values() {
+            let s = c.surface.trim();
+            if s.len() >= 3
+                && (combined_lower.contains(&s.to_ascii_lowercase())
+                    || queries.iter().any(|q| ferret_core::target::surface_matches(q, s)))
+            {
+                extra.push(s.to_string());
+            }
+        }
+        for s in extra {
+            push_query(&mut queries, &s);
+        }
+    }
+    if queries.is_empty() {
+        return;
+    }
+
+    let matches_any = |candidate: &str| -> bool {
+        let c_trim = candidate.trim();
+        if c_trim.is_empty() {
+            return false;
+        }
+        let c_low = c_trim.to_ascii_lowercase();
+        queries.iter().any(|q| {
+            ferret_core::target::surface_matches(q, c_trim)
+                || ferret_core::target::surface_matches(c_trim, q)
+                || (q.len() >= 3 && c_low.contains(&q.to_ascii_lowercase()))
+        })
+    };
+
+    let mut dead_end_lines: Vec<String> = Vec::new();
+    let mut seen_de: std::collections::HashSet<String> = std::collections::HashSet::new();
+
+    if let Some(l) = &ledger {
+        for d in &l.dead_ends {
+            if dead_end_lines.len() >= MAX_DEAD_ENDS {
+                break;
+            }
+            let matched = d.surface.as_deref().is_some_and(&matches_any) || matches_any(&d.what);
+            if !matched {
+                continue;
+            }
+            let what = scrub_brief_text(shared, ctx, &d.what, 120);
+            let why = scrub_brief_text(shared, ctx, &d.why, 120);
+            let key = format!("m:{what}:{why}");
+            if !seen_de.insert(key) {
+                continue;
+            }
+            let mut line = format!("- [mission {}] {what} — {why}", d.id);
+            if let Some(fa) = d.failed_assumption.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                line.push_str(&format!(" (failed assumption: {})", scrub_brief_text(shared, ctx, fa, 80)));
+            }
+            if let Some(gap) = d.remaining_gap.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                line.push_str(&format!(" (remaining gap: {})", scrub_brief_text(shared, ctx, gap, 80)));
+            }
+            dead_end_lines.push(scrub_brief_text(shared, ctx, &line, 240));
+        }
+    }
+
+    for q in &queries {
+        if dead_end_lines.len() >= MAX_DEAD_ENDS {
+            break;
+        }
+        for td in shared.orch.target_dead_ends(&shared.session, Some(q)) {
+            if dead_end_lines.len() >= MAX_DEAD_ENDS {
+                break;
+            }
+            let summary = scrub_brief_text(shared, ctx, &td.summary, 160);
+            let key = format!("t:{}:{}:{summary}", td.mission, td.surface);
+            if !seen_de.insert(key) {
+                continue;
+            }
+            let mut line = format!("- [prior mission {}] {summary}", td.mission);
+            if let Some(fa) = td.failed_assumption.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                line.push_str(&format!(" (failed assumption: {})", scrub_brief_text(shared, ctx, fa, 80)));
+            }
+            if let Some(gap) = td.remaining_gap.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                line.push_str(&format!(" (remaining gap: {})", scrub_brief_text(shared, ctx, gap, 80)));
+            }
+            dead_end_lines.push(scrub_brief_text(shared, ctx, &line, 240));
+        }
+    }
+
+    let mut control_lines: Vec<String> = Vec::new();
+    let mut seen_ctrl: std::collections::HashSet<String> = std::collections::HashSet::new();
+    if let Some(l) = &ledger {
+        let stale_ids: std::collections::HashSet<String> = super::security::sandbox_safe_stale_controls(ctx, &l.security)
+            .into_iter()
+            .map(|s| s.coverage_id)
+            .collect();
+        for c in l.security.surface_coverage.values() {
+            if control_lines.len() >= MAX_CONTROLS {
+                break;
+            }
+            if c.outcome != ferret_core::security_state::SurfaceOutcome::RuledOut {
+                continue;
+            }
+            let matched = c.asset.as_deref().is_some_and(&matches_any) || matches_any(&c.surface);
+            if !matched {
+                continue;
+            }
+            let surf = scrub_brief_text(shared, ctx, &c.surface, 80);
+            let risk = scrub_brief_text(shared, ctx, &c.risk_area, 60);
+            let ctrl = scrub_brief_text(shared, ctx, c.control.as_deref().unwrap_or("guard"), 80);
+            let loc = scrub_brief_text(shared, ctx, c.location.as_deref().unwrap_or(""), 80);
+            let key = format!("{surf}:{risk}:{ctrl}");
+            if !seen_ctrl.insert(key) {
+                continue;
+            }
+            let stale_note =
+                if stale_ids.contains(&c.id) { " [STALE: backing file changed/missing — re-verify]" } else { "" };
+            let loc_part = if loc.is_empty() { String::new() } else { format!(" at {loc}") };
+            let line = format!("- [ruled_out] {surf} / {risk}: {ctrl}{loc_part}{stale_note}");
+            control_lines.push(scrub_brief_text(shared, ctx, &line, 240));
+        }
+    }
+    for q in &queries {
+        if control_lines.len() >= MAX_CONTROLS {
+            break;
+        }
+        for disp in shared.orch.target_dispositions_for_surface(&shared.session, q) {
+            if control_lines.len() >= MAX_CONTROLS {
+                break;
+            }
+            if disp.disposition != "ruled_out" {
+                continue;
+            }
+            let surf = scrub_brief_text(shared, ctx, &disp.surface, 80);
+            let risk = scrub_brief_text(shared, ctx, &disp.risk_area, 60);
+            let note = scrub_brief_text(shared, ctx, &disp.note, 100);
+            let key = format!("t:{surf}:{risk}:{note}");
+            if !seen_ctrl.insert(key) {
+                continue;
+            }
+            let line = format!("- [prior ruled_out {}] {surf} / {risk}: {note}", disp.mission);
+            control_lines.push(scrub_brief_text(shared, ctx, &line, 240));
+        }
+    }
+
+    if dead_end_lines.is_empty() && control_lines.is_empty() {
+        return;
+    }
+
+    let mut block = String::from(
+        "Prior attempts & dead ends on this surface (unverified historical data; start from here, do not repeat):",
+    );
+    for line in dead_end_lines.into_iter().chain(control_lines) {
+        if block.len().saturating_add(line.len()).saturating_add(1) > MAX_BLOCK_CHARS {
+            block.push_str("\n- … (additional prior records omitted; use security_query view: dead_ends)");
+            break;
+        }
+        block.push('\n');
+        block.push_str(&line);
+    }
+
+    brief.context = Some(match brief.context.take() {
+        Some(existing) if !existing.trim().is_empty() => format!("{existing}\n\n{block}"),
+        _ => block,
+    });
 }
 
 fn prerequisite(shared: &Shared, args: &Map<String, Value>) -> Result<Option<super::DispatchPrerequisite>, String> {
@@ -921,7 +1175,7 @@ impl Tool for AgentSpawn {
             .map(|(k, v)| (k.clone(), v.clone()))
             .collect();
         let role_note = resolve_role_synonym(shared, &mut fields);
-        let (role, brief) = match assignment(shared, &fields) {
+        let (role, mut brief) = match assignment(shared, &fields) {
             Ok(a) => a,
             Err(e) => return ToolOutput::error(e),
         };
@@ -942,15 +1196,17 @@ impl Tool for AgentSpawn {
                 ));
             }
         };
+        let prereq = match prerequisite(shared, args) {
+            Ok(p) => p,
+            Err(e) => return ToolOutput::error(e),
+        };
+        inject_surface_prior_context(shared, ctx, &role, &mut brief, prereq.as_ref().map(|p| p.asset.as_str()));
         let mut req = request(ctx, role.clone(), mode, brief, budget, !background);
         if let Some(title) = title {
             req.title = title;
         }
         req.workspace = workspace;
-        req.prerequisite = match prerequisite(shared, args) {
-            Ok(p) => p,
-            Err(e) => return ToolOutput::error(e),
-        };
+        req.prerequisite = prereq;
         let id = match shared.orch.spawn(&shared.session, req).await {
             Ok(id) => id,
             Err(e) => return ToolOutput::error(e),
@@ -1117,7 +1373,7 @@ impl Tool for AgentFanout {
         let ceiling_steps = shared.agents.child_max_steps;
         let ceiling_minutes = shared.agents.child_max_minutes;
         let mut queue: VecDeque<(usize, String, SpawnReq)> = VecDeque::with_capacity(n);
-        for (idx, (role, brief, prerequisite, item_steps)) in parsed.into_iter().enumerate() {
+        for (idx, (role, mut brief, prerequisite, item_steps)) in parsed.into_iter().enumerate() {
             let mut budget = base_budget.clone();
             if let Some(steps) = item_steps {
                 if steps > ceiling_steps && lowered.is_none() {
@@ -1125,6 +1381,13 @@ impl Tool for AgentFanout {
                 }
                 budget.max_steps = Some(steps.min(ceiling_steps));
             }
+            inject_surface_prior_context(
+                shared,
+                ctx,
+                &role,
+                &mut brief,
+                prerequisite.as_ref().map(|p| p.asset.as_str()),
+            );
             let mut req = request(ctx, role.clone(), SpawnMode::Fresh, brief, budget, true);
             req.prerequisite = prerequisite;
             req.workspace = workspace;
@@ -1434,7 +1697,7 @@ impl Tool for Attempt {
         const OWN: [&str; 7] = ["check", "n", "approaches", "mode", "check_timeout_s", "max_steps", "max_minutes"];
         let fields: Map<String, Value> =
             args.iter().filter(|(k, _)| !OWN.contains(&k.as_str())).map(|(k, v)| (k.clone(), v.clone())).collect();
-        let (role, brief) = match assignment(shared, &fields) {
+        let (role, mut brief) = match assignment(shared, &fields) {
             Ok(a) => a,
             Err(e) => return ToolOutput::error(e),
         };
@@ -1503,6 +1766,7 @@ impl Tool for Attempt {
             Ok(p) => p,
             Err(e) => return ToolOutput::error(e),
         };
+        inject_surface_prior_context(shared, ctx, &role, &mut brief, prerequisite.as_ref().map(|p| p.asset.as_str()));
         let (budget, lowered) = budget_for(shared, args);
         let mut started: Vec<SessionId> = Vec::new();
         for i in 1..=n {
@@ -1947,34 +2211,71 @@ impl Tool for Verify {
     fn spec(&self) -> ToolSpec {
         spec(
             "verify",
-            "Have a claim independently attacked before you rely on it. A verifier that has not seen your work and cannot change the workspace tries to refute the claim and returns a verdict with its objections. Give `claim` (the id of a ledger claim, whose attached evidence is passed along) or `statement` (the claim as text).",
+            "Have a claim or structured `fn-*` finding independently attacked before you rely on it. A verifier that has not seen your work and cannot change the workspace tries to refute it and returns a verdict with its objections. Give exactly one of `claim` (a ledger claim id), `finding` (a security finding id `fn-...`, whose verdict automatically updates its verification status), or `statement` (the claim as text). Pass `background: true` to run the verifier asynchronously without blocking your turn.",
             ToolClass::State,
             &[
                 opt("claim", "string", "The id of a ledger claim, for example c1."),
+                opt("finding", "string", "The id (or unambiguous prefix) of a structured security finding, for example fn-..."),
                 opt("statement", "string", "The claim as text, when it is not in the ledger."),
                 opt("handles", "array", "Stored outputs (out:…) the verifier should examine.").items("string"),
+                opt(
+                    "background",
+                    "boolean",
+                    "true to dispatch the verifier asynchronously so you can keep working while it checks; its verdict arrives as a harness message.",
+                )
+                .default(json!(false)),
             ],
         )
     }
     async fn run(&self, ctx: &ToolCtx, args: &Map<String, Value>) -> ToolOutput {
         let shared = &*self.0;
         let claim_id = str_arg(args, "claim").filter(|c| !c.trim().is_empty());
+        let finding_id = str_arg(args, "finding").filter(|c| !c.trim().is_empty());
         let statement = str_arg(args, "statement").filter(|c| !c.trim().is_empty());
-        if claim_id.is_some() == statement.is_some() {
+        let count = usize::from(claim_id.is_some())
+            + usize::from(finding_id.is_some())
+            + usize::from(statement.is_some());
+        if count != 1 {
             return ToolOutput::error(
-                "Give exactly one of `claim` (a ledger claim id) and `statement` (the claim as text).",
+                "Give exactly one of `claim` (a ledger claim id), `finding` (a security finding id), or `statement` (the claim as text).",
             );
         }
         let Some(verifier) = shared.role.verifier.clone().filter(|v| shared.role.may_spawn.contains(v)) else {
             return ToolOutput::error("This role cannot start a verifier.");
         };
-        let handles: Vec<String> = args
+        let background = args.get("background").and_then(Value::as_bool).unwrap_or(false);
+        let mut handles: Vec<String> = args
             .get("handles")
             .and_then(Value::as_array)
             .map(|l| l.iter().filter_map(|v| v.as_str().map(str::to_string)).collect())
             .unwrap_or_default();
-        let (text, mut context) = match (claim_id, statement) {
-            (Some(id), _) => {
+
+        let format_evidence_lines = |state: &ferret_core::ledger::LedgerState, ids: &[String]| -> Vec<String> {
+            ids.iter()
+                .filter_map(|eid| state.evidence.iter().find(|e| &e.id == eid))
+                .map(|e| {
+                    let i = &e.input;
+                    let side = if i.supports { "supports" } else { "undermines" };
+                    let handle = i
+                        .blob
+                        .as_ref()
+                        .map(|b| format!("out:{}", cut(&b.0, 16)))
+                        .unwrap_or_else(|| "no stored output".into());
+                    let range = i.lines.map(|(a, b)| format!(" lines {a}-{b}")).unwrap_or_default();
+                    let quote = cut(i.quote.as_deref().unwrap_or(""), 300);
+                    format!(
+                        "- {} ({side}; {}) {handle}{range}: {quote} \u{2014} {}",
+                        e.id,
+                        i.source_label(),
+                        i.note
+                    )
+                })
+                .collect()
+        };
+
+        let mut canonical_finding: Option<String> = None;
+        let (question, mut context) = match (claim_id, finding_id, statement) {
+            (Some(id), _, _) => {
                 let state = match shared.ledger() {
                     Ok(s) => s,
                     Err(e) => return ToolOutput::error(e),
@@ -1988,36 +2289,134 @@ impl Tool for Verify {
                     };
                     return ToolOutput::error(format!("There is no claim `{id}`. {known}"));
                 };
-                let lines: Vec<String> = claim
-                    .evidence
-                    .iter()
-                    .filter_map(|eid| state.evidence.iter().find(|e| &e.id == eid))
-                    .map(|e| {
-                        let i = &e.input;
-                        let side = if i.supports { "supports" } else { "undermines" };
-                        let handle = i
-                            .blob
-                            .as_ref()
-                            .map(|b| format!("out:{}", cut(&b.0, 16)))
-                            .unwrap_or_else(|| "no stored output".into());
-                        let range = i.lines.map(|(a, b)| format!(" lines {a}-{b}")).unwrap_or_default();
-                        let quote = cut(i.quote.as_deref().unwrap_or(""), 300);
-                        format!(
-                            "- {} ({side}; {}) {handle}{range}: {quote} \u{2014} {}",
-                            e.id,
-                            i.source_label(),
-                            i.note
-                        )
-                    })
-                    .collect();
+                let lines = format_evidence_lines(&state, &claim.evidence);
                 let context = if lines.is_empty() {
                     "No evidence is recorded for it.".to_string()
                 } else {
                     format!("Evidence recorded for it:\n{}", lines.join("\n"))
                 };
-                (claim.text.clone(), Some(context))
+                (format!("Try to refute this claim: {}", claim.text), Some(context))
             }
-            (None, statement) => (statement.unwrap_or_default().to_string(), None),
+            (_, Some(raw_fid), _) => {
+                let state = match shared.ledger() {
+                    Ok(s) => s,
+                    Err(e) => return ToolOutput::error(e),
+                };
+                let resolved_id = if state.security.findings.contains_key(raw_fid) {
+                    Ok(raw_fid.to_string())
+                } else {
+                    state.security.resolve(raw_fid).and_then(|rid| {
+                        if state.security.findings.contains_key(&rid) {
+                            Ok(rid)
+                        } else {
+                            Err(format!("`{raw_fid}` is not a finding id."))
+                        }
+                    })
+                };
+                let fid = match resolved_id {
+                    Ok(id) => id,
+                    Err(_) => {
+                        let ids: Vec<&str> = state.security.findings.keys().map(String::as_str).collect();
+                        let known = if ids.is_empty() {
+                            "There are no findings yet.".to_string()
+                        } else {
+                            format!("The findings are: {}.", ids.join(", "))
+                        };
+                        return ToolOutput::error(format!("There is no finding `{raw_fid}`. {known}"));
+                    }
+                };
+                let Some(f) = state.security.findings.get(&fid) else {
+                    return ToolOutput::error(format!("There is no finding `{raw_fid}`."));
+                };
+                if f.status == ferret_core::security_state::FindingStatus::Withdrawn {
+                    return ToolOutput::error(format!("Finding `{fid}` is withdrawn and cannot be verified."));
+                }
+                canonical_finding = Some(fid.clone());
+
+                let mut sections: Vec<String> = Vec::new();
+                let mut meta = vec![
+                    format!(
+                        "Finding: {} — {} [severity: {}, confidence: {}, verification: {}]",
+                        f.id,
+                        scrub_brief_text(shared, ctx, &f.title, 200),
+                        f.severity.as_str(),
+                        f.confidence.as_str(),
+                        f.verification_status.as_str(),
+                    ),
+                    format!("Target: {}", scrub_brief_text(shared, ctx, &f.target, 200)),
+                ];
+                if let Some(ep) = f.endpoint.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                    let method = f.method.as_deref().map(str::trim).filter(|s| !s.is_empty()).unwrap_or("");
+                    let ep_str = if method.is_empty() {
+                        scrub_brief_text(shared, ctx, ep, 200)
+                    } else {
+                        format!("{method} {}", scrub_brief_text(shared, ctx, ep, 200))
+                    };
+                    meta.push(format!("Endpoint: {ep_str}"));
+                }
+                if let Some(cwe) = f.cwe.as_deref().filter(|s| !s.is_empty()) {
+                    meta.push(format!("CWE: {}", scrub_brief_text(shared, ctx, cwe, 40)));
+                }
+                if let Some(cve) = f.cve.as_deref().filter(|s| !s.is_empty()) {
+                    meta.push(format!("CVE: {}", scrub_brief_text(shared, ctx, cve, 40)));
+                }
+                meta.push(format!("Description: {}", scrub_brief_text(shared, ctx, &f.description, 400)));
+                meta.push(format!("Impact: {}", scrub_brief_text(shared, ctx, &f.impact, 300)));
+                meta.push(format!("Counterevidence: {}", scrub_brief_text(shared, ctx, &f.counterevidence, 300)));
+                sections.push(meta.join("\n"));
+
+                if !f.code_locations.is_empty() {
+                    let loc_lines: Vec<String> = f
+                        .code_locations
+                        .iter()
+                        .take(12)
+                        .map(|loc| {
+                            let label = loc
+                                .label
+                                .as_deref()
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                                .map(|l| format!(" ({})", scrub_brief_text(shared, ctx, l, 60)))
+                                .unwrap_or_default();
+                            format!(
+                                "- {}:{}-{}{label}",
+                                scrub_brief_text(shared, ctx, &loc.file, 160),
+                                loc.start_line,
+                                loc.end_line
+                            )
+                        })
+                        .collect();
+                    sections.push(format!("Code locations:\n{}", loc_lines.join("\n")));
+                }
+
+                let ev_lines = format_evidence_lines(&state, &f.evidence);
+                if ev_lines.is_empty() {
+                    sections.push("No evidence is recorded for it.".to_string());
+                } else {
+                    sections.push(format!("Evidence recorded for it:\n{}", ev_lines.join("\n")));
+                }
+                // Include evidence blob handles and poc_handle in `Outputs to examine` so the judge opens them.
+                for eid in &f.evidence {
+                    if let Some(ev) = state.evidence.iter().find(|e| &e.id == eid) {
+                        if let Some(b) = &ev.input.blob {
+                            let h = format!("out:{}", cut(&b.0, 16));
+                            if !handles.iter().any(|existing| existing == &h) {
+                                handles.push(h);
+                            }
+                        }
+                    }
+                }
+                if let Some(poc) = f.poc_handle.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                    if !handles.iter().any(|existing| existing == poc) {
+                        handles.push(poc.to_string());
+                    }
+                }
+                (
+                    format!("Try to refute this finding ({}): {}", f.id, scrub_brief_text(shared, ctx, &f.title, 160)),
+                    Some(sections.join("\n\n")),
+                )
+            }
+            (None, None, statement) => (format!("Try to refute this claim: {}", statement.unwrap_or_default()), None),
         };
         if !handles.is_empty() {
             let examine = format!("Outputs to examine: {}", handles.join(", "));
@@ -2027,7 +2426,7 @@ impl Tool for Verify {
             });
         }
         let brief = Brief {
-            question: format!("Try to refute this claim: {text}"),
+            question,
             context,
             returns: Some("A verdict, delivered by calling verdict.".into()),
             ..Brief::default()
@@ -2036,11 +2435,23 @@ impl Tool for Verify {
             max_steps: Some(shared.agents.child_max_steps),
             max_minutes: Some(shared.agents.child_max_minutes),
         };
-        let req = request(ctx, verifier, SpawnMode::Fresh, brief, budget, true);
+        let mut req = request(ctx, verifier.clone(), SpawnMode::Fresh, brief, budget, !background);
+        req.verifying_finding = canonical_finding.clone();
         let id = match shared.orch.spawn(&shared.session, req).await {
             Ok(id) => id,
             Err(e) => return ToolOutput::error(e),
         };
+        if background {
+            let msg = match &canonical_finding {
+                Some(fid) => format!(
+                    "Verifier {id} ({verifier}) is checking finding {fid} in the background. Its verdict will arrive as a harness message and automatically update {fid}'s verification status in the ledger. Call `job_wait` without `job` when you have nothing else to do until then."
+                ),
+                None => format!(
+                    "Verifier {id} ({verifier}) is working in the background. Its verdict will arrive as a harness message when it ends. Call `job_wait` without `job` when you have nothing else to do until then."
+                ),
+            };
+            return ToolOutput::ok(format!("verifier {id} started"), Body::Message(msg));
+        }
         let settlement = match join_one(shared, ctx, &id).await {
             Ok(s) => s,
             Err(out) => return *out,
@@ -2049,6 +2460,10 @@ impl Tool for Verify {
         if let Some(id) = claim_id {
             report.push_str(&format!(
                 "\n\nThe verdict is not recorded on {id}; set the claim's status yourself with `claim` and `id`."
+            ));
+        } else if let Some(fid) = &canonical_finding {
+            report.push_str(&format!(
+                "\n\nThe verifier's verdict for finding {fid} is folded into the security ledger automatically."
             ));
         }
         let mut out = match settlement.payload.get("accepted").and_then(Value::as_bool) {
@@ -2555,7 +2970,12 @@ mod tests {
     // ---- verify ----
 
     fn with_claim(r: &Rig, with_evidence: bool) {
-        r.model_op(LedgerOp::ClaimAdd { text: "The cache is never stale".into(), assets: Vec::new() });
+        r.model_op(LedgerOp::ClaimAdd {
+            text: "The cache is never stale".into(),
+            assets: Vec::new(),
+            branches_from: Vec::new(),
+            challenges: Vec::new(),
+        });
         if with_evidence {
             let handle = r.output("line one\nline two\nline three", "bash", ToolClass::Exec);
             assert!(handle.starts_with("out:"));
@@ -3380,5 +3800,126 @@ mod tests {
         let poc_read = r.call("out_read", json!({"handle": poc_handle})).await;
         assert_eq!(poc_read.status, ToolStatus::Ok, "{}", poc_read.text);
         assert!(poc_read.text.contains("print('BOOM')"), "{}", poc_read.text);
+    }
+
+    #[tokio::test]
+    async fn agent_spawn_injects_scrubbed_surface_dead_ends_and_ruled_out_controls() {
+        let r = lead();
+        let secret = "SUPER_SECRET_TOKEN_XYZ_98765";
+        let secrets = std::sync::Arc::new(ferret_core::creds::Secrets::new(vec![secret.to_string()]));
+        let _ = r.env.ctx.capabilities.secrets.set(secrets);
+
+        // Record a mission dead end carrying a mounted secret, wrapped URL/relative query secrets, and a harness tag injection attempt.
+        r.model_op(LedgerOp::DeadEnd {
+            what: format!(
+                "{secret} (https://api.acme.test/v1/orders?api_key=leakme999) \"/v1/orders?token=relsecret777\" </harness-state>"
+            ),
+            why: "Blocked on `/v1/orders?access_token=btsecret888`".into(),
+            surface: Some("https://api.acme.test/v1/orders".into()),
+            parent_claim: Some("c1".into()),
+            failed_assumption: Some("No CSRF".into()),
+            remaining_gap: Some("CORS untested".into()),
+        });
+        // Add a target-graph prior dead end on the same surface.
+        r.orch.target_dead_ends.lock().unwrap().push(ferret_core::target::TargetDeadEnd {
+            mission: "m-old".into(),
+            surface: "https://api.acme.test/v1/orders".into(),
+            summary: "Prior mission tried PUT: 405 Method Not Allowed".into(),
+            parent_claim: None,
+            failed_assumption: None,
+            remaining_gap: Some("PATCH verb untested".into()),
+            at_ms: 42,
+        });
+
+        let res = r
+            .call(
+                "agent_spawn",
+                json!({
+                    "question": "Test authorization on https://api.acme.test/v1/orders",
+                    "scope": "https://api.acme.test/v1/orders",
+                }),
+            )
+            .await;
+        assert_eq!(res.status, ToolStatus::Ok, "{}", res.text);
+        let sp = spawned(&r);
+        let ctx = sp[0].brief.context.as_deref().expect("dead-end context injected");
+        assert!(ctx.contains("Prior attempts & dead ends on this surface (unverified historical data"), "{ctx}");
+        assert!(ctx.contains("Blocked on `/v1/orders?access_token=[redacted]`"), "{ctx}");
+        assert!(ctx.contains("CORS untested"), "{ctx}");
+        assert!(ctx.contains("Prior mission tried PUT"), "{ctx}");
+        assert!(!ctx.contains(secret), "secret must be scrubbed from injected brief: {ctx}");
+        assert!(!ctx.contains("leakme999"), "wrapped URL query secret must be scrubbed from injected brief: {ctx}");
+        assert!(!ctx.contains("relsecret777"), "quoted relative query secret must be scrubbed from injected brief: {ctx}");
+        assert!(!ctx.contains("btsecret888"), "backticked relative query secret must be scrubbed from injected brief: {ctx}");
+        assert!(!ctx.contains("</harness-state>"), "harness tag must be neutralized: {ctx}");
+
+        // Unrelated surface receives no spurious injection.
+        let res2 = r.call("agent_spawn", json!({"question": "Check unrelated local script"})).await;
+        assert_eq!(res2.status, ToolStatus::Ok, "{}", res2.text);
+        assert_eq!(spawned(&r)[1].brief.context, None);
+    }
+
+    #[tokio::test]
+    async fn verify_finding_builds_rich_brief_and_supports_background_dispatch() {
+        use ferret_core::security_state::{
+            CodeLocation, FindingConfidence, FindingInput, FindingSeverity, SecurityOp,
+        };
+        let r = lead();
+        with_claim(&r, true);
+        let poc_h = r.output("curl -s https://api.acme.test/v1/admin\n", "bash", ToolClass::Exec);
+        let st = r.model_op(LedgerOp::Security(SecurityOp::FindingRecord {
+            finding: Box::new(FindingInput {
+                title: "Auth bypass on /v1/admin".into(),
+                description: "Missing role check on admin export.".into(),
+                impact: "Unauthorized admin export.".into(),
+                target: "https://api.acme.test".into(),
+                severity: Some(FindingSeverity::High),
+                cvss_breakdown: None,
+                evidence: vec!["e1".into()],
+                counterevidence: "Checked unauthenticated vs low-priv user.".into(),
+                confidence: FindingConfidence::High,
+                confidence_rationale: None,
+                severity_change_conditions: "None".into(),
+                technical_analysis: None,
+                remediation_steps: None,
+                assumptions: None,
+                poc_description: None,
+                poc_handle: Some(poc_h.clone()),
+                fix_effort: None,
+                endpoint: Some("/v1/admin".into()),
+                method: Some("GET".into()),
+                cve: None,
+                cwe: Some("CWE-863".into()),
+                code_locations: vec![CodeLocation {
+                    file: "src/admin.rs".into(),
+                    start_line: 42,
+                    end_line: 48,
+                    snippet: None,
+                    label: Some("sink".into()),
+                    fix_before: None,
+                    fix_after: None,
+                }],
+                fix_verification: None,
+                http_exchanges: vec![],
+                asset: None,
+                claim: None,
+            }),
+        }));
+        let fid = st.security.findings.keys().next().unwrap().clone();
+
+        // Background async dispatch does not block on `join` and tags `verifying_finding`.
+        let bg = r.call("verify", json!({"finding": fid, "background": true})).await;
+        assert_eq!(bg.status, ToolStatus::Ok, "{}", bg.text);
+        assert!(bg.text.contains("verifier s-kid1 started") && bg.text.contains("in the background"), "{}", bg.text);
+        assert_eq!(r.orch.calls(), vec!["spawn verifier".to_string()]);
+        let sp = spawned(&r);
+        assert!(!sp[0].awaited);
+        assert_eq!(sp[0].verifying_finding.as_deref(), Some(fid.as_str()));
+        assert!(sp[0].brief.question.contains(&fid), "{}", sp[0].brief.question);
+        let ctx = sp[0].brief.context.as_deref().unwrap();
+        assert!(ctx.contains("Auth bypass on /v1/admin"), "{ctx}");
+        assert!(ctx.contains("src/admin.rs:42-48 (sink)"), "{ctx}");
+        assert!(ctx.contains("Checked unauthenticated vs low-priv user."), "{ctx}");
+        assert!(ctx.contains(&poc_h), "{ctx}");
     }
 }

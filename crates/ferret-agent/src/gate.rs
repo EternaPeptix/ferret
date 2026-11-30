@@ -871,6 +871,8 @@ mod tests {
             claims: vec![
                 Claim {
                     assets: Vec::new(),
+                    branches_from: Vec::new(),
+                    challenges: Vec::new(),
                     id: "c1".into(),
                     text: "settled".into(),
                     status: ClaimStatus::Supported,
@@ -879,6 +881,8 @@ mod tests {
                 },
                 Claim {
                     assets: Vec::new(),
+                    branches_from: Vec::new(),
+                    challenges: Vec::new(),
                     id: "c3".into(),
                     text: "Parser handles nesting".into(),
                     status: ClaimStatus::Open,
