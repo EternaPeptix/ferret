@@ -504,15 +504,16 @@ async fn plain_http_gets_the_profile_items_and_the_request_wins() {
     assert!(sent.contains("Authorization: Bearer ours\r\n"), "{sent}");
     assert!(!sent.contains("elsewhere"), "{sent}");
     let c = next(&mut e.rx).await;
-    assert!(text(&c.request).contains("Cookie: a=1; session=ours\r\n"), "{}", text(&c.request));
-    assert!(text(&c.request).contains("Authorization: Bearer ours\r\n"));
-    // The request's own cookie of that name and its own header win.
+    assert!(text(&c.request).contains("Cookie: a=1; session=[redacted]\r\n"), "{}", text(&c.request));
+    assert!(text(&c.request).contains("Authorization: [redacted]\r\n"), "{}", text(&c.request));
+    assert!(!text(&c.request).contains("ours"), "{}", text(&c.request));
+    // The request's own cookie of that name and its own header win (and stay unredacted as client-sent).
     plain_via_proxy(&e, plain_get(&e, port, "cookie: session=mine\r\nauthorization: Basic x\r\n")).await;
     let sent = lock(&heads).last().cloned().unwrap();
     assert!(sent.contains("session=mine") && !sent.contains("session=ours"), "{sent}");
     assert!(sent.contains("Basic x") && !sent.contains("Bearer ours"), "{sent}");
     let c = next(&mut e.rx).await;
-    assert!(!text(&c.request).contains("ours"));
+    assert!(text(&c.request).contains("session=mine") && !text(&c.request).contains("ours"));
 }
 
 #[tokio::test]
@@ -547,9 +548,13 @@ async fn intercepted_https_injects_each_request_of_a_keep_alive_connection_and_c
     assert!(sent[0].contains("Cookie: a=1; session=ours\r\n") && sent[0].contains("Authorization: Bearer ours\r\n"));
     assert!(sent[1].contains("Cookie: session=ours\r\n") && sent[1].contains("Content-Length: 3\r\n"), "{}", sent[1]);
     let (c1, c2) = (next(&mut e.rx).await, next(&mut e.rx).await);
-    assert!(text(&c1.request).contains("Cookie: a=1; session=ours\r\n"), "{}", text(&c1.request));
+    assert!(text(&c1.request).contains("Cookie: a=1; session=[redacted]\r\n"), "{}", text(&c1.request));
+    assert!(text(&c1.request).contains("Authorization: [redacted]\r\n"), "{}", text(&c1.request));
+    assert!(!text(&c1.request).contains("ours"), "{}", text(&c1.request));
     assert!(text(&c2.request).starts_with("POST /two HTTP/1.1\r\n"));
-    assert!(text(&c2.request).contains("Authorization: Bearer ours\r\n"));
+    assert!(text(&c2.request).contains("Cookie: session=[redacted]\r\n"), "{}", text(&c2.request));
+    assert!(text(&c2.request).contains("Authorization: [redacted]\r\n"), "{}", text(&c2.request));
+    assert!(!text(&c2.request).contains("ours"), "{}", text(&c2.request));
     assert!(text(&c2.request).ends_with("\r\n\r\nabc"));
     assert_eq!(c2.request_bytes, c2.request.len() as u64);
 }
@@ -1101,4 +1106,222 @@ async fn intercepted_https_head_only_rewrite_on_204_to_200_adds_content_length_z
     let c1 = next(&mut e.rx).await;
     assert_eq!(c1.status, Some(200));
     let _c2 = next(&mut e.rx).await;
+}
+
+#[tokio::test]
+async fn short_injected_cookies_and_headers_under_min_len_are_redacted_in_http_and_https_captures() {
+    let items = vec![
+        item(ItemKind::Cookie, "uid", "1042", "127.0.0.1"),
+        item(ItemKind::Header, "X-Pin", "0429", "127.0.0.1"),
+    ];
+    let secrets = ferret_core::creds::Secrets::for_items(&items);
+    assert!(secrets.is_empty(), "<8-byte items are excluded from Secrets::MIN_LEN");
+    let inj = Arc::new(Inject::new(items));
+
+    // 1. Plain HTTP (including composition with a non-sensitive request rewrite rule).
+    let mut e_http = env(cg(1024)).await;
+    let sid = SessionId::from("s-capture");
+    assert!(e_http.proxy.set_inject_with_secrets(&sid, Some(inj.clone()), secrets.clone()));
+    e_http.proxy.set_rewrites(RewriteSet::compile(&[RewriteRule {
+        id: 10,
+        name: "tag".into(),
+        enabled: true,
+        phase: RewritePhase::Request,
+        priority: 1,
+        matchers: RewriteMatcher { host: Some("127.0.0.1".into()), ..Default::default() },
+        actions: vec![RewriteAction::SetHeader {
+            name: "X-Tag".into(),
+            value: Some("v1".into()),
+            sensitive: false,
+        }],
+        note: String::new(),
+    }]));
+    let (http_port, http_heads) = recording_plain_server().await;
+    let r = plain_via_proxy(&e_http, plain_get(&e_http, http_port, "Cookie: theme=dark\r\n")).await;
+    assert!(r.starts_with("HTTP/1.1 200"), "{r}");
+    let wire_http = lock(&http_heads).last().cloned().unwrap();
+    assert!(wire_http.contains("Cookie: theme=dark; uid=1042\r\n"), "{wire_http}");
+    assert!(wire_http.contains("X-Pin: 0429\r\n"), "{wire_http}");
+    assert!(wire_http.contains("X-Tag: v1\r\n"), "{wire_http}");
+
+    let c_http = next(&mut e_http.rx).await;
+    let blobs = ferret_core::blob::BlobStore::open(e_http._dir.path().join("blobs")).unwrap();
+    let req_blob = blobs.put_bytes(&c_http.request).unwrap();
+    let cap_http = text(&blobs.read_all(&req_blob.id).unwrap());
+    assert!(cap_http.contains("Cookie: theme=dark; uid=[redacted]\r\n"), "{cap_http}");
+    assert!(cap_http.contains("X-Pin: [redacted]\r\n"), "{cap_http}");
+    assert!(cap_http.contains("X-Tag: v1\r\n"), "{cap_http}");
+    assert!(!cap_http.contains("1042") && !cap_http.contains("0429"), "{cap_http}");
+
+    // 2. Intercepted HTTPS MITM (also with non-sensitive request rewrite rule).
+    let mut e_tls = env(intercepting()).await;
+    assert!(e_tls.proxy.set_inject_with_secrets(&sid, Some(inj), secrets));
+    e_tls.proxy.set_rewrites(RewriteSet::compile(&[RewriteRule {
+        id: 11,
+        name: "tls tag".into(),
+        enabled: true,
+        phase: RewritePhase::Request,
+        priority: 1,
+        matchers: RewriteMatcher { host: Some("127.0.0.1".into()), ..Default::default() },
+        actions: vec![RewriteAction::SetHeader {
+            name: "X-Tag".into(),
+            value: Some("v2".into()),
+            sensitive: false,
+        }],
+        note: String::new(),
+    }]));
+    let (tls_port, tls_heads) = recording_https_server().await;
+    let mut s = tunnel_tls(&e_tls, tls_port, true).await.expect("client trusts ferret CA");
+    let r_tls = roundtrip(&mut s, "GET /me HTTP/1.1\r\nHost: 127.0.0.1\r\nCookie: theme=light\r\n\r\n").await;
+    assert!(r_tls.starts_with("HTTP/1.1 200"), "{r_tls}");
+    let wire_tls = lock(&tls_heads).last().cloned().unwrap();
+    assert!(wire_tls.contains("Cookie: theme=light; uid=1042\r\n"), "{wire_tls}");
+    assert!(wire_tls.contains("X-Pin: 0429\r\n"), "{wire_tls}");
+    assert!(wire_tls.contains("X-Tag: v2\r\n"), "{wire_tls}");
+
+    let c_tls = next(&mut e_tls.rx).await;
+    let cap_tls = text(&c_tls.request);
+    assert!(cap_tls.contains("Cookie: theme=light; uid=[redacted]\r\n"), "{cap_tls}");
+    assert!(cap_tls.contains("X-Pin: [redacted]\r\n"), "{cap_tls}");
+    assert!(cap_tls.contains("X-Tag: v2\r\n"), "{cap_tls}");
+    assert!(!cap_tls.contains("1042") && !cap_tls.contains("0429"), "{cap_tls}");
+}
+
+#[tokio::test]
+async fn mounted_secret_straddling_capture_max_bytes_is_redacted_without_rewrite_rules() {
+    let token = "s3cr3t-session-token-987654";
+    let items = vec![item(ItemKind::Header, "Authorization", &format!("Bearer {token}"), "127.0.0.1")];
+    let secrets = Arc::new(ferret_core::creds::Secrets::for_items(&items));
+    let inj = Arc::new(Inject::new(items));
+    let sid = SessionId::from("s-capture");
+
+    // Secret starts at byte 10 ("prefix0123") and ends at byte 37, straddling max_bytes = 16!
+    let straddling = format!("prefix0123{token}suffix");
+    let reply = format!(
+        "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: {}\r\n\r\n{straddling}",
+        straddling.len()
+    );
+
+    // 1. Plain HTTP with empty RewriteSet (no rewrite rules).
+    let mut e_http = env(cg(16)).await;
+    assert!(e_http.proxy.set_inject_with_secrets(&sid, Some(inj.clone()), secrets.clone()));
+    let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let http_port = l.local_addr().unwrap().port();
+    let reply_http = reply.clone();
+    tokio::spawn(async move {
+        while let Ok((mut s, _)) = l.accept().await {
+            let reply_http = reply_http.clone();
+            tokio::spawn(async move {
+                let _ = http_requests(&mut s, move |_| reply_http.clone()).await;
+            });
+        }
+    });
+    let req = format!(
+        "POST http://127.0.0.1:{http_port}/echo?tok={token} HTTP/1.1\r\nHost: 127.0.0.1:{http_port}\r\n{}Content-Length: {}\r\n\r\n{straddling}",
+        auth(&e_http.grant),
+        straddling.len()
+    );
+    let wire_resp = plain_via_proxy(&e_http, req).await;
+    assert!(wire_resp.ends_with(&straddling), "{wire_resp}");
+
+    let c_http = next(&mut e_http.rx).await;
+    assert!(c_http.truncated);
+    assert_eq!(c_http.target, "/echo?tok=[redacted]");
+    let cap_req = text(&c_http.request);
+    let cap_resp = text(c_http.response.as_ref().unwrap());
+    assert!(cap_req.ends_with("\r\n\r\nprefix0123[redac"), "{cap_req}");
+    assert!(cap_resp.ends_with("\r\n\r\nprefix0123[redac"), "{cap_resp}");
+    assert!(!cap_req.contains("s3cr3t") && !cap_resp.contains("s3cr3t"), "{cap_req}\n---\n{cap_resp}");
+
+    // 2. Intercepted HTTPS MITM with empty RewriteSet.
+    let mut e_tls = env(CaptureGrant { max_bytes: 16, ..intercepting() }).await;
+    assert!(e_tls.proxy.set_inject_with_secrets(&sid, Some(inj), secrets));
+    let reply_tls = reply.clone();
+    let tls_port = tls_server(move |mut s| {
+        let reply_tls = reply_tls.clone();
+        async move {
+            let _ = http_requests(&mut s, move |_| reply_tls.clone()).await;
+        }
+    })
+    .await;
+    let mut tls_conn = tunnel_tls(&e_tls, tls_port, true).await.unwrap();
+    let tls_req = format!(
+        "POST /echo?tok={token} HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: {}\r\n\r\n{straddling}",
+        straddling.len()
+    );
+    let r_tls = roundtrip(&mut tls_conn, &tls_req).await;
+    assert!(r_tls.ends_with(&straddling), "{r_tls}");
+
+    let c_tls = next(&mut e_tls.rx).await;
+    assert!(c_tls.truncated);
+    assert_eq!(c_tls.target, "/echo?tok=[redacted]");
+    let cap_tls_req = text(&c_tls.request);
+    let cap_tls_resp = text(c_tls.response.as_ref().unwrap());
+    assert!(cap_tls_req.ends_with("\r\n\r\nprefix0123[redac"), "{cap_tls_req}");
+    assert!(cap_tls_resp.ends_with("\r\n\r\nprefix0123[redac"), "{cap_tls_resp}");
+    assert!(!cap_tls_req.contains("s3cr3t") && !cap_tls_resp.contains("s3cr3t"));
+}
+
+#[tokio::test]
+async fn tap_finish_analyzes_post_redaction_bytes_for_mounted_secrets_and_rewrite_union() {
+    let mut e = env(CaptureGrant { max_bytes: 4096, ..intercepting() }).await;
+    let sid = SessionId::from("s-capture");
+
+    // Mounted secret has AWS access-key shape that would trigger `secret_leak` if analyzed pre-redaction.
+    let mounted_aws = format!("{}{}", "AKIA", "0123456789ABCDEF");
+    let items = vec![item(ItemKind::Header, "X-Api-Key", &mounted_aws, "127.0.0.1")];
+    let secrets = ferret_core::creds::Secrets::for_items(&items);
+    assert!(e.proxy.set_inject_with_secrets(&sid, Some(Arc::new(Inject::new(items))), secrets));
+
+    // Also configure a sensitive request rewrite secret to test `mounted_secrets ∪ rewrites.secrets()`.
+    let rw_ghp = format!("{}{}", "ghp_", "0123456789abcdefghijklmnopqrstuvwxyz");
+    e.proxy.set_rewrites(RewriteSet::compile(&[RewriteRule {
+        id: 20,
+        name: "ghp header".into(),
+        enabled: true,
+        phase: RewritePhase::Request,
+        priority: 1,
+        matchers: RewriteMatcher { host: Some("127.0.0.1".into()), ..Default::default() },
+        actions: vec![RewriteAction::SetHeader {
+            name: "X-Extra-Token".into(),
+            value: Some(rw_ghp.clone()),
+            sensitive: true,
+        }],
+        note: String::new(),
+    }]));
+
+    let body_html = format!("<html><body>echo1={mounted_aws} echo2={rw_ghp}</body></html>");
+    let reply = format!(
+        "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nSet-Cookie: sid=publicval; Path=/\r\nContent-Length: {}\r\n\r\n{body_html}",
+        body_html.len()
+    );
+    let port = tls_server(move |mut s| {
+        let reply = reply.clone();
+        async move {
+            let _ = http_requests(&mut s, move |_| reply.clone()).await;
+        }
+    })
+    .await;
+
+    let mut conn = tunnel_tls(&e, port, true).await.unwrap();
+    let wire_resp = roundtrip(&mut conn, "GET /page HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n").await;
+    assert!(wire_resp.contains(&mounted_aws) && wire_resp.contains(&rw_ghp));
+
+    let c = next(&mut e.rx).await;
+    let cap_req = text(&c.request);
+    let cap_resp = text(c.response.as_ref().unwrap());
+    assert!(cap_req.contains("X-Api-Key: [redacted]\r\n"), "{cap_req}");
+    assert!(cap_req.contains("X-Extra-Token: [redacted]\r\n"), "{cap_req}");
+    assert!(cap_resp.ends_with("<html><body>echo1=[redacted] echo2=[redacted]</body></html>"), "{cap_resp}");
+    assert!(!cap_req.contains(&mounted_aws) && !cap_resp.contains(&mounted_aws));
+    assert!(!cap_req.contains(&rw_ghp) && !cap_resp.contains(&rw_ghp));
+
+    // Real passive findings fire, while `secret_leak` NEVER fires on the redacted secrets!
+    assert!(c.passive_signals.iter().any(|sig| sig.kind == "cookie_insecure"), "{:?}", c.passive_signals);
+    assert!(c.passive_signals.iter().any(|sig| sig.kind == "missing_security_headers"), "{:?}", c.passive_signals);
+    assert!(!c.passive_signals.iter().any(|sig| sig.kind == "secret_leak"), "{:?}", c.passive_signals);
+    for sig in &c.passive_signals {
+        assert!(!sig.summary.contains(&mounted_aws) && !sig.detail.contains(&mounted_aws));
+        assert!(!sig.summary.contains(&rw_ghp) && !sig.detail.contains(&rw_ghp));
+    }
 }

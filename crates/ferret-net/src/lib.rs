@@ -21,7 +21,8 @@ pub use inject::Inject;
 pub use pace::{render_noise_profile_prompt, Governor, HostNoise, NoiseProfile};
 pub use policy::{Policy, Verdict};
 pub use proxy::{
-    host_listed, AuditFn, Limits, Proxy, ProxyError, ReferenceGrant, SessionGrant, CHECK_METHOD, RULE_HEADER,
+    host_listed, AuditFn, Limits, Proxy, ProxyError, ReferenceGrant, SessionGrant, CHECK_METHOD,
+    PROTECTED_ENDPOINT_RULE, RULE_HEADER,
 };
 pub use rewrite::{
     AssessmentUa, HeaderMatch, RewriteAction, RewriteMatcher, RewritePhase, RewriteRule, RewriteSet, RewriteStore,

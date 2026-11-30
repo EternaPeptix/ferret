@@ -65,16 +65,26 @@
 //! descriptor. The fresh port is added to the own ports **before** `listen`. A later grant of a session
 //! whose listener was closed opens a new one (on a fresh port; its new sandbox names it).
 //!
-//! **The proxy never connects to itself.** A destination address that is loopback (`127.0.0.0/8`, `::1`,
-//! and IPv6 forms carrying a `127.x` address) or unspecified (`0.0.0.0/8`, `::`, and such forms) with a
-//! port of one of the proxy's listeners (the shared one and every session's, open or retired) is refused
-//! whatever the policy says, before `check_addr`, for a tunnel, a forwarded request and a check alike,
-//! with rule `deny the egress proxy's own port {port}`. A connection that succeeds is checked again
-//! against the own ports before anything is recorded as allowed or sent (a listener opened between the
-//! first check and the connect is in the set by then, since its port is added before it listens); a hit
-//! closes it and refuses it the same way. Otherwise a session whose policy reaches
-//! loopback (`allow_private`, a granted `127.0.0.1:{port}`) could open a tunnel to another session's
-//! listener and present that session's credentials there, through the proxy, which would accept them.
+//! **The proxy never connects to itself or to protected harness/model endpoints.** A destination address
+//! that is loopback (`127.0.0.0/8`, `::1`, and IPv6 forms carrying a `127.x` address) or unspecified
+//! (`0.0.0.0/8`, `::`, and such forms) with a port of one of the proxy's listeners (the shared one and
+//! every session's, open or retired) is refused whatever the policy says, before `check_addr`, for a tunnel,
+//! a forwarded request and a check alike, with rule `deny the egress proxy's own port {port}`. Likewise,
+//! `set_denied_endpoints(ports, host_ports)` registers local harness ports (such as `daemon.bind`) and
+//! configured model endpoints (`[models.*] base_url` `(host, port)`); any matching host or resolved address
+//! (normalized across case, trailing dots, IPv6 brackets, loopback/unspecified/`localhost` families, and
+//! IPv4-in-IPv6 forms) is refused unconditionally before `Policy::check_name` / `Policy::check_addr` — even
+//! under `open` mode, `allow_private`, explicit grants or target scopes — with rule
+//! [`PROTECTED_ENDPOINT_RULE`] (`refused: protected harness/model endpoint`), and any active tunnel matching
+//! a newly registered endpoint is severed immediately. A connection that succeeds is checked again against
+//! the own ports and denied endpoints before anything is recorded as allowed or sent (a listener opened
+//! between the first check and the connect is in the set by then, since its port is added before it listens);
+//! a hit closes it and refuses it the same way. Otherwise a session whose policy reaches loopback or a LAN
+//! subnet (`allow_private`, a granted `127.0.0.1:{port}`) could open a tunnel to another session's listener,
+//! `ferretd`, or an unauthenticated LAN model server.
+//! `set_inject_with_secrets(session, inject, secrets)` (with `set_inject` delegating using empty secrets)
+//! attaches a credential profile's items to forwarded plain and intercepted requests while storing `[redacted]`
+//! in the captured request head regardless of value length (S5) and unioning `secrets` into capture redaction.
 //! `set_policy(session, policy)` replaces the policy of a session that holds a grant and keeps its
 //! credentials, so commands already running pick the change up on their next connection.
 //! `SessionGrant::env()` gives the variables to place in a command's environment so that ordinary
@@ -193,8 +203,8 @@
 mod intercept;
 pub use self::intercept::listed as host_listed;
 
-use self::intercept::{CaptureCfg, Tap};
-use crate::policy::{is_local_literal, normalize_host, Policy, Verdict};
+use self::intercept::{tap_secrets, CaptureCfg, Tap};
+use crate::policy::{canonical_ip, is_local_literal, normalize_host, Policy, Verdict};
 use base64::Engine as _;
 use ferret_core::event::NetDecision;
 use ferret_core::SessionId;
@@ -233,6 +243,8 @@ const MARKER: &str = "x-ferret-proxy";
 pub const CHECK_METHOD: &str = "FERRET-CHECK";
 /// The header of a check's answer that carries the rule.
 pub const RULE_HEADER: &str = "X-Ferret-Rule";
+/// Refusal rule for protected harness (`daemon.bind`) and configured model (`[models.*] base_url`) endpoints.
+pub const PROTECTED_ENDPOINT_RULE: &str = "refused: protected harness/model endpoint";
 
 /// The audit hook: called with the session (`None` for an answer that names no granted session) and
 /// the decision, it must have recorded the decision durably when it returns `Ok`. It may block (it
@@ -400,11 +412,31 @@ impl SessionControl {
                 .values()
                 .filter(|c| !c.reference && !c.cancel.is_cancelled())
                 .filter(|c| {
-                    let nv = policy.check_name(&c.host, c.port);
+                    let nv = shared.check_host(policy, &c.host, c.port);
                     if !nv.allowed {
                         return true;
                     }
                     c.resolved.is_some_and(|ip| !shared.check_addr(policy, &c.host, c.port, ip, &nv.rule).allowed)
+                })
+                .map(|c| c.cancel.clone())
+                .collect()
+        };
+        let n = tokens.len();
+        for t in tokens {
+            t.cancel();
+        }
+        n
+    }
+
+    fn cancel_denied(&self, shared: &Shared) -> usize {
+        let tokens: Vec<CancellationToken> = {
+            let active = lock(&self.active);
+            active
+                .values()
+                .filter(|c| !c.cancel.is_cancelled())
+                .filter(|c| {
+                    shared.denied_host_verdict(&c.host, c.port).is_some()
+                        || c.resolved.is_some_and(|ip| shared.denied_addr_verdict(&c.host, c.port, ip).is_some())
                 })
                 .map(|c| c.cancel.clone())
                 .collect()
@@ -455,10 +487,95 @@ struct Entry {
     /// The credential profile's items attached to this credential's forwarded requests; only on a session's
     /// command credential (S3).
     inject: Option<Arc<crate::inject::Inject>>,
+    /// The mission's mounted secret set for redacting captured traffic and passive analysis (S5); only on a
+    /// session's command credential.
+    secrets: Option<Arc<ferret_core::creds::Secrets>>,
     /// The in-process tools' credential (S9): never intercepted, captured or injected.
     tool: bool,
     /// Live cancellation controller shared across all credentials of `session`.
     control: Arc<SessionControl>,
+}
+
+/// Protected harness (`daemon.bind`) and model (`[models.*] base_url`) endpoints that the proxy
+/// unconditionally refuses regardless of session policy or `allow_private`.
+#[derive(Default)]
+struct DeniedEndpoints {
+    /// Local listener ports (`daemon.bind`, local model endpoints): denied for any loopback/unspecified
+    /// address (including IPv4-in-IPv6 forms) and `localhost`.
+    local_ports: HashSet<u16>,
+    /// Exact normalized `(host, port)` pairs.
+    hosts: HashSet<(String, u16)>,
+    /// Canonical `(ip, port)` pairs from IP-literal endpoints.
+    ips: HashSet<(IpAddr, u16)>,
+}
+
+impl DeniedEndpoints {
+    fn from_parts(ports: Vec<u16>, host_ports: Vec<(String, u16)>) -> Self {
+        let mut local_ports: HashSet<u16> = ports.into_iter().filter(|p| *p != 0).collect();
+        let mut hosts = HashSet::new();
+        let mut ips = HashSet::new();
+        for (raw_host, port) in host_ports {
+            if port == 0 {
+                continue;
+            }
+            let h = normalize_host(&raw_host);
+            if h.is_empty() {
+                continue;
+            }
+            if let Ok(ip) = h.parse::<IpAddr>() {
+                let can = canonical_ip(ip);
+                ips.insert((can, port));
+                if is_local_literal(can) {
+                    local_ports.insert(port);
+                }
+            } else if h == "localhost" || h.ends_with(".localhost") {
+                local_ports.insert(port);
+            }
+            hosts.insert((h, port));
+        }
+        Self { local_ports, hosts, ips }
+    }
+
+    fn is_empty(&self) -> bool {
+        self.local_ports.is_empty() && self.hosts.is_empty() && self.ips.is_empty()
+    }
+
+    fn matches_host(&self, host: &str, port: u16) -> bool {
+        if self.is_empty() {
+            return false;
+        }
+        let h = normalize_host(host);
+        if self.hosts.contains(&(h.clone(), port)) {
+            return true;
+        }
+        if let Ok(ip) = h.parse::<IpAddr>() {
+            let can = canonical_ip(ip);
+            if self.ips.contains(&(can, port)) {
+                return true;
+            }
+            if is_local_literal(can) && self.local_ports.contains(&port) {
+                return true;
+            }
+        } else if (h == "localhost" || h.ends_with(".localhost")) && self.local_ports.contains(&port) {
+            return true;
+        }
+        false
+    }
+
+    fn matches_addr(&self, host: &str, port: u16, ip: IpAddr) -> bool {
+        if self.is_empty() {
+            return false;
+        }
+        let can = canonical_ip(ip);
+        if is_local_literal(can) && self.local_ports.contains(&port) {
+            return true;
+        }
+        if self.ips.contains(&(can, port)) {
+            return true;
+        }
+        let h = normalize_host(host);
+        self.hosts.contains(&(h, port))
+    }
 }
 
 /// A pending connection: its id, the token that closes it and its connection permit.
@@ -505,6 +622,8 @@ struct Shared {
     /// The ports of session listeners that were closed by a revoke, as numbers only. Always also in
     /// `own_ports`.
     retired: Mutex<HashSet<u16>>,
+    /// Protected harness (`daemon.bind`) and model (`[models.*] base_url`) endpoints refused unconditionally.
+    denied: Mutex<DeniedEndpoints>,
     /// The TLS client configs used towards destinations of intercepted tunnels.
     upstream_tls: Mutex<intercept::UpstreamTls>,
     /// Target egress noise governor (Off = strict passthrough).
@@ -527,10 +646,24 @@ impl Shared {
     fn rewrites(&self) -> crate::rewrite::RewriteSet {
         lock(&self.rewrites).clone()
     }
+
+    /// The verdict on a destination host name before resolution: refused when it matches a protected
+    /// harness or model endpoint, else the policy's.
+    fn check_host(&self, policy: &Policy, host: &str, port: u16) -> Verdict {
+        if let Some(refused) = self.denied_host_verdict(host, port) {
+            return refused;
+        }
+        policy.check_name(host, port)
+    }
+
     /// The verdict on one resolved address: refused when it reaches one of the proxy's own listeners
-    /// (a loopback or unspecified address with an own port), else the policy's.
+    /// (a loopback or unspecified address with an own port) or a protected harness/model endpoint, else
+    /// the policy's.
     fn check_addr(&self, policy: &Policy, host: &str, port: u16, ip: IpAddr, name_rule: &str) -> Verdict {
         if let Some(refused) = self.own_port_verdict(ip, port) {
+            return refused;
+        }
+        if let Some(refused) = self.denied_addr_verdict(host, port, ip) {
             return refused;
         }
         policy.check_addr(host, port, ip, name_rule)
@@ -542,6 +675,18 @@ impl Shared {
             return Some(Verdict { allowed: false, rule: format!("deny the egress proxy's own port {port}") });
         }
         None
+    }
+
+    fn denied_host_verdict(&self, host: &str, port: u16) -> Option<Verdict> {
+        lock(&self.denied)
+            .matches_host(host, port)
+            .then(|| Verdict { allowed: false, rule: PROTECTED_ENDPOINT_RULE.to_string() })
+    }
+
+    fn denied_addr_verdict(&self, host: &str, port: u16, ip: IpAddr) -> Option<Verdict> {
+        lock(&self.denied)
+            .matches_addr(host, port, ip)
+            .then(|| Verdict { allowed: false, rule: PROTECTED_ENDPOINT_RULE.to_string() })
     }
 
     /// Registers a new connection, which has not sent its head yet, as pending; returns its id and the
@@ -719,6 +864,7 @@ impl Proxy {
             tasks: TaskTracker::new(),
             own_ports: Mutex::new(HashSet::from([bound])),
             retired: Mutex::new(HashSet::new()),
+            denied: Mutex::new(DeniedEndpoints::default()),
             upstream_tls: Mutex::new(intercept::UpstreamTls::default()),
             governor: Mutex::new(Arc::new(crate::pace::Governor::default())),
             assessment_ua: Mutex::new(None),
@@ -814,6 +960,19 @@ impl Proxy {
         *lock(&self.inner.shared.rewrites) = rewrites;
     }
 
+    /// Replace the protected harness listener ports (`daemon.bind`) and configured model `(host, port)`
+    /// endpoints (`[models.*] base_url`). Matching requests and checks are unconditionally refused with
+    /// [`PROTECTED_ENDPOINT_RULE`] even when `allow_private` or explicit scope grants are enabled, and
+    /// any active tunnels reaching a newly protected endpoint are severed immediately.
+    pub fn set_denied_endpoints(&self, ports: Vec<u16>, host_ports: Vec<(String, u16)>) {
+        *lock(&self.inner.shared.denied) = DeniedEndpoints::from_parts(ports, host_ports);
+        let ctrls: Vec<Arc<SessionControl>> =
+            lock(&self.inner.shared.session_controls).values().cloned().collect();
+        for ctrl in ctrls {
+            ctrl.cancel_denied(&self.inner.shared);
+        }
+    }
+
     pub fn grant(&self, session: &SessionId, policy: Policy) -> Result<SessionGrant, ProxyError> {
         self.grant_inner(session, policy, None)
     }
@@ -849,6 +1008,7 @@ impl Proxy {
             lookups: semaphore(limits.max_lookups_per_session),
             capture,
             inject: None,
+            secrets: None,
             tool: false,
             control: control.clone(),
         };
@@ -865,6 +1025,7 @@ impl Proxy {
             lookups: entry.lookups.clone(),
             capture: None,
             inject: None,
+            secrets: None,
             tool: true,
             control,
         };
@@ -898,6 +1059,7 @@ impl Proxy {
             lookups: semaphore(limits.max_lookups_per_session),
             capture: None,
             inject: None,
+            secrets: None,
             tool: false,
             control,
         };
@@ -920,13 +1082,29 @@ impl Proxy {
     /// (CONTRACTS-TRAFFIC-TARGETS S3): plain and intercepted requests made with the session's command
     /// credential whose destination host equals an item's host get [`crate::inject::apply`] /
     /// [`crate::inject::apply_head`] after the connection is allowed and before the head is sent upstream,
-    /// decided again for every request (a kept-alive intercepted connection, each request after a redirect).
-    /// Never on the reference credential or the tool credential (S8, S9). The runtime calls it right after
-    /// the grant, before the session is handed its environment. False when the session holds no grant.
+    /// decided again for every request (a kept-alive intercepted connection, each request after a redirect),
+    /// while the captured request head records `[redacted]` for every value ferret injected (S5).
+    /// Never on the reference credential or the tool credential (S8, S9). Delegates to
+    /// [`Proxy::set_inject_with_secrets`] with [`ferret_core::creds::Secrets::default`].
     pub fn set_inject(&self, session: &SessionId, inject: Option<Arc<crate::inject::Inject>>) -> bool {
+        self.set_inject_with_secrets(session, inject, ferret_core::creds::Secrets::default())
+    }
+
+    /// As [`Proxy::set_inject`], also registering the mission's mounted [`ferret_core::creds::Secrets`]
+    /// redaction set (S5) so captured request/response bodies, targets, errors and passive analysis
+    /// redact echoed session secrets with a non-zero truncation margin before storage.
+    pub fn set_inject_with_secrets(
+        &self,
+        session: &SessionId,
+        inject: Option<Arc<crate::inject::Inject>>,
+        secrets: impl Into<Arc<ferret_core::creds::Secrets>>,
+    ) -> bool {
+        let secrets: Arc<ferret_core::creds::Secrets> = secrets.into();
+        let secrets = (!secrets.is_empty()).then_some(secrets);
         match lock(&self.inner.shared.sessions).get_mut(session.as_str()) {
             Some(entry) if !entry.reference && !entry.tool => {
                 entry.inject = inject;
+                entry.secrets = secrets;
                 true
             }
             _ => false,
@@ -961,10 +1139,12 @@ impl Proxy {
         updated
     }
 
-    /// What the name check of the session's current policy says about `host:port`; `None` when the
-    /// session holds no grant.
+    /// What the name check of the session's current policy (plus protected harness/model endpoint
+    /// rules) says about `host:port`; `None` when the session holds no grant.
     pub fn check_name(&self, session: &SessionId, host: &str, port: u16) -> Option<crate::policy::Verdict> {
-        lock(&self.inner.shared.sessions).get(session.as_str()).map(|e| e.policy.check_name(host, port))
+        lock(&self.inner.shared.sessions)
+            .get(session.as_str())
+            .map(|e| self.inner.shared.check_host(&e.policy, host, port))
     }
 
     /// Drops the session's credentials, closes its listener, retires its port, and immediately
@@ -1406,6 +1586,7 @@ struct Authed {
     lookups: Arc<Semaphore>,
     capture: Option<Arc<CaptureCfg>>,
     inject: Option<Arc<crate::inject::Inject>>,
+    secrets: Option<Arc<ferret_core::creds::Secrets>>,
     tool: bool,
     control: Arc<SessionControl>,
 }
@@ -1439,6 +1620,7 @@ fn authenticate(shared: &Shared, head: &Head) -> Result<Authed, String> {
             lookups: e.lookups.clone(),
             capture: e.capture.clone(),
             inject: e.inject.clone(),
+            secrets: e.secrets.clone(),
             tool: e.tool,
             control: e.control.clone(),
         })
@@ -1642,7 +1824,7 @@ async fn open_upstream(
     if cancel.is_cancelled() {
         return Err(UpstreamErr::Cancelled);
     }
-    let v = policy.check_name(cx.host, cx.port);
+    let v = cx.shared.check_host(policy, cx.host, cx.port);
     if !v.allowed {
         cx.record_best_effort(false, v.rule.clone(), None).await;
         let (s, b) = cx.refused(&v.rule);
@@ -1691,7 +1873,7 @@ async fn open_upstream(
                 }
                 guard.set_resolved(ip);
                 // Re-check revocation and latest policy after registering the resolved IP so a
-                // CIDR/IP `revoke_hosts` racing with DNS resolution cannot slip through.
+                // CIDR/IP `revoke_hosts` or `set_denied_endpoints` racing with DNS resolution cannot slip through.
                 if cancel.is_cancelled() {
                     drop(s);
                     return Err(UpstreamErr::Cancelled);
@@ -1701,7 +1883,7 @@ async fn open_upstream(
                     drop(s);
                     return Err(UpstreamErr::Cancelled);
                 };
-                let lnv = latest_policy.check_name(cx.host, cx.port);
+                let lnv = cx.shared.check_host(&latest_policy, cx.host, cx.port);
                 if !lnv.allowed {
                     drop(s);
                     cx.record_best_effort(false, lnv.rule.clone(), Some(ip)).await;
@@ -1764,7 +1946,7 @@ async fn check(
     slot: OwnedSemaphorePermit,
     cancel: &CancellationToken,
 ) {
-    let name = policy.check_name(cx.host, cx.port);
+    let name = cx.shared.check_host(policy, cx.host, cx.port);
     let found = if name.allowed {
         let addrs = match cx.host.parse::<IpAddr>() {
             Ok(ip) => Ok(vec![ip]),
@@ -1855,8 +2037,10 @@ async fn handle(
             return unauthorized(&mut client, &shared, slot).await;
         }
     };
-    let Authed { reference, session, cred_user, policy, permits, lookups, capture, inject, tool, control } = auth;
+    let Authed { reference, session, cred_user, policy, permits, lookups, capture, inject, secrets, tool, control } =
+        auth;
     let inject = inject.filter(|_| !reference && !tool);
+    let secrets = secrets.filter(|_| !reference && !tool);
     // Command credentials count only on their own session's listener, reference ones only on the shared
     // one; nothing else of the request is acted on before this.
     let wrong_port = match (&origin, reference) {
@@ -1930,6 +2114,7 @@ async fn handle(
                         &cred_user,
                         capture.as_deref(),
                         inject.as_deref(),
+                        secrets.as_ref(),
                         !reference && !tool,
                         slot,
                         &guard,
@@ -1966,7 +2151,14 @@ async fn handle(
             }
             let (shared, session, lookups) = (&*shared, &session, &lookups);
             let cx = Ctx { shared, session, lookups, method: &head.method, host: &host, port };
-            let fx = Forward { authority: &authority, path: &path, reference, tool, inject: inject.as_deref() };
+            let fx = Forward {
+                authority: &authority,
+                path: &path,
+                reference,
+                tool,
+                inject: inject.as_deref(),
+                secrets: secrets.as_ref(),
+            };
             forward(
                 client,
                 extra,
@@ -2013,6 +2205,7 @@ async fn tunnel(
     cred_user: &str,
     capture: Option<&CaptureCfg>,
     inject: Option<&crate::inject::Inject>,
+    secrets: Option<&Arc<ferret_core::creds::Secrets>>,
     paced: bool,
     slot: OwnedSemaphorePermit,
     guard: &ConnGuard,
@@ -2066,7 +2259,7 @@ async fn tunnel(
     // Interception (I4): a tunnel the session captures is decrypted and relayed as HTTP; bytes the client
     // sent ahead of the 200 are not TLS the proxy could take over, so such a tunnel stays opaque.
     if let Some(cap) = capture.filter(|c| extra.is_empty() && c.intercepts(cx.host, cx.port)) {
-        match intercept::run(client, up, cx, &allowed, cap, inject, &cancel, &proxy_cancel).await {
+        match intercept::run(client, up, cx, &allowed, cap, inject, secrets, &cancel, &proxy_cancel).await {
             intercept::Ended::Done => return,
             intercept::Ended::Opaque(c, u) => (client, up) = (c, u),
         }
@@ -3337,6 +3530,8 @@ struct Forward<'a> {
     tool: bool,
     /// The items to attach, `None` for the reference and tool credentials and sessions without a profile.
     inject: Option<&'a crate::inject::Inject>,
+    /// The session's mounted secret set (S5), `None` on reference/tool credentials or when empty.
+    secrets: Option<&'a Arc<ferret_core::creds::Secrets>>,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -3354,7 +3549,7 @@ async fn forward(
     cancel: CancellationToken,
     proxy_cancel: CancellationToken,
 ) {
-    let Forward { authority, path, reference, tool, inject } = *fx;
+    let Forward { authority, path, reference, tool, inject, secrets: mounted_secrets } = *fx;
     let idle = cx.shared.limits.idle_timeout;
     let body = match body_kind(head) {
         Ok(b) => b,
@@ -3372,46 +3567,60 @@ async fn forward(
         Err(UpstreamErr::Cancelled) => return,
     };
 
-    // S3: the profile's items for the destination, after the connection was allowed; the request's own cookies
-    // and headers win.
-    let mut attached = None;
-    if let Some(inj) = inject.filter(|i| i.applies_to(cx.host)) {
-        let mut headers = head.headers.clone();
-        if crate::inject::apply(inj.items(), cx.host, &mut headers, &[]) > 0 {
-            attached = Some(headers);
-        }
-    }
+    // S3, S5: the profile's items for the destination, after the connection was allowed; the request's own cookies
+    // and headers win, and `attached_cap` stores `[redacted]` for every item ferret itself added regardless of length.
+    let (attached_wire, attached_cap) = match inject
+        .filter(|i| i.applies_to(cx.host))
+        .and_then(|inj| crate::inject::apply_for_capture(inj.items(), cx.host, &head.headers, &[]))
+    {
+        Some((wire, shown)) => (Some(wire), Some(shown)),
+        None => (None, None),
+    };
     let rewrites = cx.shared.rewrites();
     let mut req_method = head.method.clone();
     let mut req_path = path.to_string();
-    let mut headers: Vec<(String, Vec<u8>)> = attached
+    let keep_header = |(n, _): &(String, Vec<u8>)| {
+        let drop = ["proxy-authorization", "proxy-connection", "connection", "keep-alive", "upgrade", "host"]
+            .iter()
+            .any(|d| n.eq_ignore_ascii_case(d));
+        let secret = reference && ["authorization", "cookie", "referer"].iter().any(|x| n.eq_ignore_ascii_case(x));
+        !(drop || secret)
+    };
+    let mut headers: Vec<(String, Vec<u8>)> = attached_wire
         .as_ref()
         .unwrap_or(&head.headers)
         .iter()
-        .filter(|(n, _)| {
-            let drop = ["proxy-authorization", "proxy-connection", "connection", "keep-alive", "upgrade", "host"]
-                .iter()
-                .any(|d| n.eq_ignore_ascii_case(d));
-            let secret = reference && ["authorization", "cookie", "referer"].iter().any(|x| n.eq_ignore_ascii_case(x));
-            !(drop || secret)
-        })
+        .filter(|h| keep_header(h))
         .cloned()
         .collect();
-    let mut captured_headers: Option<Vec<(String, Vec<u8>)>> = None;
+    let mut captured_headers: Option<Vec<(String, Vec<u8>)>> =
+        attached_cap.map(|ch| ch.into_iter().filter(keep_header).collect());
     if command_traffic {
         if let Some(ua) = cx.shared.assessment_ua() {
             ua.apply_headers("http", cx.host, cx.port, &mut headers);
+            if let Some(ch) = captured_headers.as_mut() {
+                ua.apply_headers("http", cx.host, cx.port, ch);
+            }
         }
         if !headers.iter().any(|(n, _)| n.eq_ignore_ascii_case("user-agent")) {
             if let Some(ua) = gov.profile().user_agent.as_deref() {
                 headers.push(("User-Agent".to_string(), ua.as_bytes().to_vec()));
+                if let Some(ch) = captured_headers.as_mut() {
+                    ch.push(("User-Agent".to_string(), ua.as_bytes().to_vec()));
+                }
             }
         }
-        if let Some(rw) = rewrites.apply_request_head_for_capture(cx.host, &req_method, &req_path, &headers) {
+        if let Some(rw) = rewrites.apply_request_head_with_cap(
+            cx.host,
+            &req_method,
+            &req_path,
+            &headers,
+            captured_headers.as_deref(),
+        ) {
             req_method = rw.method;
             req_path = rw.target;
             headers = rw.wire_headers;
-            if rw.sensitive_applied {
+            if rw.sensitive_applied || captured_headers.is_some() {
                 captured_headers = Some(rw.captured_headers);
             }
         }
@@ -3433,7 +3642,8 @@ async fn forward(
             Some(ch) => build_head(ch),
             None => out.clone(),
         };
-        Tap::new_with_secrets(c.grant.max_bytes, cap_head, rewrites.secrets(), rewrites.max_secret_len())
+        let (secrets, max_secret_len) = tap_secrets(mounted_secrets, &rewrites);
+        Tap::new_with_secrets(c.grant.max_bytes, cap_head, secrets, max_secret_len)
     });
     let finish = |error: Option<String>| {
         if let (Some(c), Some(t)) = (capture, &tap) {
@@ -5683,5 +5893,158 @@ mod tests {
         assert!(!resp2.to_ascii_lowercase().contains("transfer-encoding:"), "{resp2}");
         assert!(resp2.contains("Content-Length: 22\r\n"), "{resp2}");
         assert!(resp2.ends_with("\r\n\r\nhello ferret-rewritten"), "{resp2}");
+    }
+
+    #[tokio::test]
+    async fn denied_endpoints_refuse_daemon_port_across_local_forms_and_dns_even_with_allow_private() {
+        let resolver: Resolver = Arc::new(|name: &str| match name {
+            "localhost" | "api.localhost" | "rebind.test" => vec![IpAddr::from([127, 0, 0, 1])],
+            "public.example.test" => vec![IpAddr::from([93, 184, 216, 34])],
+            _ => Vec::new(),
+        });
+        let (p, _rx, _seen) = start_audited(false, Limits::default(), Some(resolver)).await;
+        let (daemon_port, accepted) = counting_server().await;
+        let echo = echo_server().await;
+        p.set_denied_endpoints(vec![daemon_port], Vec::new());
+
+        let pol = Policy::with_hosts(
+            &NetworkCfg {
+                mode: NetworkMode::Open,
+                allow_private: vec!["127.0.0.0/8".into(), "::1".into(), "0.0.0.0/8".into(), "::/128".into()],
+                ..NetworkCfg::default()
+            },
+            &[format!("127.0.0.1:{daemon_port}")],
+        )
+        .unwrap();
+        let sid = SessionId::from("s-daemon-deny");
+        let g = p.grant(&sid, pol).unwrap();
+
+        for host in [
+            "127.0.0.1",
+            "127.1.2.3",
+            "[::1]",
+            "[::ffff:127.0.0.1]",
+            "0.0.0.0",
+            "[::]",
+            "localhost",
+            "api.localhost",
+            "rebind.test",
+        ] {
+            let dest = format!("{host}:{daemon_port}");
+            let connect = raw(g.port, connect_req(&g, &dest).as_bytes()).await;
+            let forwarded = raw(g.port, format!("GET http://{dest}/ HTTP/1.1\r\n{}\r\n", auth(&g)).as_bytes()).await;
+            let checked =
+                raw(g.port, format!("{CHECK_METHOD} {dest} HTTP/1.1\r\n{}\r\n", auth(&g)).as_bytes()).await;
+            for (what, r) in [("CONNECT", connect), ("GET", forwarded), ("check", checked)] {
+                assert_eq!(status(&r), 403, "{what} {dest}: {r}");
+                assert!(r.contains(PROTECTED_ENDPOINT_RULE), "{what} {dest}: {r}");
+            }
+            if host != "rebind.test" {
+                let nv = p.check_name(&sid, host, daemon_port).unwrap();
+                assert!(!nv.allowed && nv.rule == PROTECTED_ENDPOINT_RULE, "{host}: {nv:?}");
+            }
+        }
+        assert_eq!(accepted.load(Ordering::SeqCst), 0, "daemon listener must never receive a proxied connection");
+
+        // Another loopback port and a public IP on `daemon_port` remain allowed.
+        let ok_loopback = format!("127.0.0.1:{echo}");
+        assert_eq!(status(&raw(g.port, connect_req(&g, &ok_loopback).as_bytes()).await), 200);
+        let pub_check = raw(
+            g.port,
+            format!("{CHECK_METHOD} public.example.test:{daemon_port} HTTP/1.1\r\n{}\r\n", auth(&g)).as_bytes(),
+        )
+        .await;
+        assert_eq!(status(&pub_check), 200, "{pub_check}");
+    }
+
+    #[tokio::test]
+    async fn denied_endpoints_refuse_lan_vllm_normalize_ipv4_ipv6_and_sever_live_tunnels() {
+        let resolver: Resolver = Arc::new(|name: &str| match name {
+            "lan-alias.internal" => vec![IpAddr::from([10, 20, 30, 40])],
+            "lan-other.internal" => vec![IpAddr::from([10, 20, 30, 41])],
+            _ => Vec::new(),
+        });
+        let (p, _rx, _seen) = start_audited(false, Limits::default(), Some(resolver)).await;
+        p.set_denied_endpoints(
+            Vec::new(),
+            vec![
+                ("10.20.30.40".into(), 8000),
+                ("[FD00:0000::0001]".into(), 8000),
+                ("VLLM.Internal.Test.".into(), 8443),
+                ("localhost".into(), 11434),
+            ],
+        );
+
+        let pol = Policy::with_hosts(
+            &NetworkCfg {
+                mode: NetworkMode::Open,
+                allow_private: vec!["10.0.0.0/8".into(), "fd00::/8".into(), "127.0.0.0/8".into(), "::1".into()],
+                ..NetworkCfg::default()
+            },
+            &["10.20.30.40:8000".into(), "[fd00::1]:8000".into()],
+        )
+        .unwrap();
+        let sid = SessionId::from("s-vllm-deny");
+        let g = p.grant(&sid, pol).unwrap();
+
+        for (host, port) in [
+            ("10.20.30.40", 8000),
+            ("[::ffff:10.20.30.40]", 8000),
+            ("[64:ff9b::10.20.30.40]", 8000),
+            ("[2002:0a14:1e28::1]", 8000),
+            ("lan-alias.internal", 8000),
+            ("[fd00::1]", 8000),
+            ("[FD00:0:0::1]", 8000),
+            ("vllm.internal.test", 8443),
+            ("VLLM.INTERNAL.TEST.", 8443),
+            ("localhost", 11434),
+            ("127.0.0.1", 11434),
+            ("[::1]", 11434),
+        ] {
+            let dest = format!("{host}:{port}");
+            let checked =
+                raw(g.port, format!("{CHECK_METHOD} {dest} HTTP/1.1\r\n{}\r\n", auth(&g)).as_bytes()).await;
+            assert_eq!(status(&checked), 403, "{dest}: {checked}");
+            assert!(checked.contains(PROTECTED_ENDPOINT_RULE), "{dest}: {checked}");
+            let connect = raw(g.port, connect_req(&g, &dest).as_bytes()).await;
+            assert_eq!(status(&connect), 403, "CONNECT {dest}: {connect}");
+            assert!(connect.contains(PROTECTED_ENDPOINT_RULE), "CONNECT {dest}: {connect}");
+        }
+
+        // Same LAN host on a different port (8080) and neighbor LAN host on port 8000 remain allowed.
+        for ok_dest in [
+            "10.20.30.40:8080",
+            "10.20.30.41:8000",
+            "lan-other.internal:8000",
+            "[fd00::1]:8080",
+            "[fd00::2]:8000",
+        ] {
+            let checked =
+                raw(g.port, format!("{CHECK_METHOD} {ok_dest} HTTP/1.1\r\n{}\r\n", auth(&g)).as_bytes()).await;
+            assert_eq!(status(&checked), 200, "expected allow for {ok_dest}: {checked}");
+        }
+
+        // Live reload (`set_denied_endpoints`) immediately severs an already-open tunnel to a newly added model port.
+        let model_port = echo_server().await;
+        let mut live = TcpStream::connect(("127.0.0.1", g.port)).await.unwrap();
+        live.write_all(connect_req(&g, &format!("127.0.0.1:{model_port}")).as_bytes()).await.unwrap();
+        let mut head = Vec::new();
+        let mut b = [0u8; 1];
+        while !head.ends_with(b"\r\n\r\n") {
+            timeout(T, live.read_exact(&mut b)).await.unwrap().unwrap();
+            head.push(b[0]);
+        }
+        assert!(String::from_utf8_lossy(&head).starts_with("HTTP/1.1 200"), "{head:?}");
+        live.write_all(b"ping").await.unwrap();
+        let mut pong = [0u8; 4];
+        timeout(T, live.read_exact(&mut pong)).await.unwrap().unwrap();
+        assert_eq!(&pong, b"ping");
+
+        p.set_denied_endpoints(Vec::new(), vec![("127.0.0.1".into(), model_port)]);
+        let mut eof = [0u8; 16];
+        let closed = timeout(Duration::from_millis(500), live.read(&mut eof))
+            .await
+            .expect("tunnel to newly denied model endpoint must close promptly");
+        assert!(matches!(closed, Ok(0) | Err(_)), "expected EOF/reset, got {closed:?}");
     }
 }

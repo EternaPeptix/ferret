@@ -1,4 +1,4 @@
-//! Captured exchanges and HTTPS interception of the proxy (CONTRACTS-TRAFFIC-TARGETS C3, I4).
+//! Captured exchanges and HTTPS interception of the proxy (CONTRACTS-TRAFFIC-TARGETS C3, I4, S3, S5).
 //!
 //! CONTRACT
 //!
@@ -6,8 +6,12 @@
 //! captured: one [`Captured`] per request, sent to the grant's sink with the session id when the request
 //! ends (response complete, or failed with `error`). `request` is the head as the destination received
 //! it (origin-form target, no `Proxy-Authorization`, `Proxy-Connection`, `Connection` or `Upgrade`, and the
-//! proxy's own `Connection: close`) and the request body; `response` is the head and body as the proxy
-//! relayed them to the client (for plain HTTP that is the rewritten head of *Forwarded requests*). Each body is
+//! proxy's own `Connection: close`), with every credential item value ferret itself injected (S3) or sensitive
+//! rewrite action value replaced by `[redacted]` regardless of length (S5), and the request body; `response` is
+//! the head and body as the proxy relayed them to the client (for plain HTTP that is the rewritten head of
+//! *Forwarded requests*). Session secrets from [`Proxy::set_inject_with_secrets`] unioned with rewrite secrets
+//! redact request/response bodies, targets and errors with a non-zero truncation margin before cutting to
+//! `max_bytes`, and [`crate::analyze::analyze_exchange`] runs on those post-redaction bytes. Each body is
 //! kept up to `max_bytes`; `request_bytes` and `response_bytes` are the sizes of the whole messages (head and
 //! the full body) and `truncated` says a body was cut. Capture only copies what is relayed: it does not
 //! wait for the sink (an unbounded channel), and a closed sink drops the capture and nothing else.
@@ -38,7 +42,7 @@
 
 use super::*;
 use crate::capture::{CaptureGrant, CaptureSink, Captured, Transport};
-use crate::inject::{apply_head, Inject};
+use crate::inject::{apply_head_for_capture, Inject};
 use crate::tls::Ca;
 use rustls::pki_types::{CertificateDer, ServerName};
 use rustls::ClientConfig;
@@ -150,7 +154,27 @@ struct TapData {
     status: Option<u16>,
 }
 
+/// Combine the session's mounted credential secrets (`set_inject_with_secrets`, S5) with active
+/// sensitive rewrite secrets (`rewrites.secrets()`), returning a non-zero truncation margin whenever
+/// any secret is active so a value straddling `capture_max_bytes` is redacted whole before cutting.
+pub(super) fn tap_secrets(
+    mounted: Option<&Arc<ferret_core::creds::Secrets>>,
+    rewrites: &crate::rewrite::RewriteSet,
+) -> (Arc<ferret_core::creds::Secrets>, usize) {
+    let rw_secrets = rewrites.secrets();
+    match mounted.filter(|s| !s.is_empty()) {
+        None => (rw_secrets, rewrites.max_secret_len()),
+        Some(m) if rw_secrets.is_empty() => (m.clone(), MAX_HEAD),
+        Some(m) => (
+            Arc::new(ferret_core::creds::Secrets::union(&[m.as_ref(), rw_secrets.as_ref()])),
+            MAX_HEAD.max(rewrites.max_secret_len()),
+        ),
+    }
+}
+
 impl Tap {
+    #[cfg(test)]
+    #[allow(dead_code)]
     pub fn new(max_bytes: u64, req_head: Vec<u8>) -> Tap {
         Tap::new_with_secrets(max_bytes, req_head, Arc::new(ferret_core::creds::Secrets::default()), 0)
     }
@@ -165,7 +189,13 @@ impl Tap {
             .duration_since(std::time::UNIX_EPOCH)
             .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX));
         let req_head = if secrets.is_empty() { req_head } else { secrets.redact_bytes(&req_head).into_owned() };
-        let secret_margin = if secrets.is_empty() { 0 } else { max_secret_len.min(MAX_HEAD) };
+        let secret_margin = if secrets.is_empty() {
+            0
+        } else if max_secret_len == 0 {
+            MAX_HEAD
+        } else {
+            max_secret_len.min(MAX_HEAD)
+        };
         let d = TapData {
             req_head,
             req_body: Vec::new(),
@@ -319,6 +349,7 @@ pub(super) async fn run(
     allowed: &Allowed,
     cap: &CaptureCfg,
     inject: Option<&Inject>,
+    mounted_secrets: Option<&Arc<ferret_core::creds::Secrets>>,
     cancel: &CancellationToken,
     proxy_cancel: &CancellationToken,
 ) -> Ended {
@@ -342,7 +373,7 @@ pub(super) async fn run(
     let config = lock(&cx.shared.upstream_tls).get(!insecure);
     let (config, name) = match (config, ServerName::try_from(cx.host.to_string())) {
         (Ok(c), Ok(n)) => (c, n),
-        (Err(why), _) => return refuse_client(client, cx, allowed, cap, &why, insecure).await,
+        (Err(why), _) => return refuse_client(client, cx, allowed, cap, mounted_secrets, &why, insecure).await,
         (_, Err(_)) => return Ended::Opaque(client, up),
     };
 
@@ -364,7 +395,7 @@ pub(super) async fn run(
                 _ => format!("the TLS handshake did not finish within {}", human(CONNECT_TIMEOUT)),
             };
             let why = format!("upstream certificate not valid for {}: {reason}", cx.host);
-            return refuse_client(client, cx, allowed, cap, &why, insecure).await;
+            return refuse_client(client, cx, allowed, cap, mounted_secrets, &why, insecure).await;
         }
     };
 
@@ -390,7 +421,7 @@ pub(super) async fn run(
         return Ended::Done;
     };
     let cancelled = tokio::select! {
-        _ = serve(client_tls, up_tls, cx, cap, inject, insecure, cancel) => false,
+        _ = serve(client_tls, up_tls, cx, cap, inject, mounted_secrets, insecure, cancel) => false,
         _ = cancel.cancelled() => true,
     };
     if cancelled {
@@ -406,11 +437,14 @@ async fn refuse_client(
     cx: &Ctx<'_>,
     allowed: &Allowed,
     cap: &CaptureCfg,
+    mounted_secrets: Option<&Arc<ferret_core::creds::Secrets>>,
     why: &str,
     unverified: bool,
 ) -> Ended {
     cx.record_best_effort(false, why.to_string(), Some(allowed.ip)).await;
-    let tap = Tap::new(cap.grant.max_bytes, Vec::new());
+    let rewrites = cx.shared.rewrites();
+    let (secrets, max_secret_len) = tap_secrets(mounted_secrets, &rewrites);
+    let tap = Tap::new_with_secrets(cap.grant.max_bytes, Vec::new(), secrets, max_secret_len);
     let target = format!("{}:{}", cx.host, cx.port);
     cap.send(cx, tap.finish(cx.host, Transport::Intercepted, "CONNECT", &target, Some(why.to_string()), unverified));
     if let Ok(refusing) = crate::tls::refusing_server_config() {
@@ -483,12 +517,14 @@ async fn bad_request_tls<W: AsyncWrite + Unpin>(w: &mut W, why: &str, idle: Dura
 }
 
 /// The decrypted stream of an intercepted tunnel: requests one by one, then closed.
+#[allow(clippy::too_many_arguments)]
 async fn serve(
     client: Cs,
     up: Us,
     cx: &Ctx<'_>,
     cap: &CaptureCfg,
     inject: Option<&Inject>,
+    mounted_secrets: Option<&Arc<ferret_core::creds::Secrets>>,
     unverified: bool,
     cancel: &CancellationToken,
 ) {
@@ -502,7 +538,7 @@ async fn serve(
             Req::Head(h, raw) => (h, raw),
             Req::Closed => break,
             Req::NotHttp => {
-                raw_tls(&mut cr, &mut cw, &mut ur, &mut uw, cbuf, cx, cap, unverified).await;
+                raw_tls(&mut cr, &mut cw, &mut ur, &mut uw, cbuf, cx, cap, mounted_secrets, unverified).await;
                 return;
             }
             Req::Bad(why) => {
@@ -516,28 +552,45 @@ async fn serve(
         if cancel.is_cancelled() {
             return;
         }
-        // S3, S6: decided again for every request of the connection, on the tunnel's destination.
-        let mut raw = match inject.filter(|i| i.applies_to(cx.host)).and_then(|i| apply_head(i.items(), cx.host, &raw)) {
-            Some(injected) => injected,
+        // S3, S5, S6: decided again for every request of the connection, on the tunnel's destination;
+        // `cap_head` holds `[redacted]` for every item ferret itself attached, regardless of length.
+        let mut cap_head: Option<Vec<u8>> = None;
+        let mut raw = match inject
+            .filter(|i| i.applies_to(cx.host))
+            .and_then(|i| apply_head_for_capture(i.items(), cx.host, &raw))
+        {
+            Some((wire, shown)) => {
+                cap_head = Some(shown);
+                wire
+            }
             None => raw,
         };
         if let Some(ua) = cx.shared.assessment_ua() {
             if let Some(tagged) = ua.apply_raw_request_head("https", cx.host, cx.port, &raw) {
                 raw = tagged;
             }
+            if let Some(ch) = cap_head.as_mut() {
+                if let Some(tagged) = ua.apply_raw_request_head("https", cx.host, cx.port, ch) {
+                    *ch = tagged;
+                }
+            }
         }
         if let Some(ua) = gov.profile().user_agent.as_deref() {
             if let Some(tagged) = crate::rewrite::apply_default_ua_raw(&raw, ua) {
                 raw = tagged;
             }
+            if let Some(ch) = cap_head.as_mut() {
+                if let Some(tagged) = crate::rewrite::apply_default_ua_raw(ch, ua) {
+                    *ch = tagged;
+                }
+            }
         }
         let rewrites = cx.shared.rewrites();
         let mut req_method = head.method.clone();
         let mut req_target = head.target.clone();
-        let mut cap_head: Option<Vec<u8>> = None;
-        if let Some(rw) = rewrites.apply_raw_request_head_for_capture(cx.host, &raw) {
+        if let Some(rw) = rewrites.apply_raw_request_head_with_cap(cx.host, &raw, cap_head.as_deref()) {
             raw = rw.wire_head;
-            if rw.sensitive_applied {
+            if rw.sensitive_applied || cap_head.is_some() {
                 cap_head = Some(rw.captured_head);
             }
             req_method = rw.method;
@@ -556,11 +609,12 @@ async fn serve(
         };
         let http11 = raw.split(|b| *b == b'\n').next().is_some_and(|l| l.trim_ascii_end().ends_with(b"HTTP/1.1"));
         let keep = http11 && !connection_has(&head.headers, "close");
+        let (secrets, max_secret_len) = tap_secrets(mounted_secrets, &rewrites);
         let tap = Tap::new_with_secrets(
             cap.grant.max_bytes,
             cap_head.unwrap_or_else(|| raw.clone()),
-            rewrites.secrets(),
-            rewrites.max_secret_len(),
+            secrets,
+            max_secret_len,
         );
         let resp_rewrite = rewrites.has_response_rules().then(|| {
             let req_headers = try_parse(&raw)
@@ -624,6 +678,7 @@ async fn raw_tls<CR, CW, UR, UW>(
     ahead: Vec<u8>,
     cx: &Ctx<'_>,
     cap: &CaptureCfg,
+    mounted_secrets: Option<&Arc<ferret_core::creds::Secrets>>,
     unverified: bool,
 ) where
     CR: AsyncRead + Unpin,
@@ -632,7 +687,9 @@ async fn raw_tls<CR, CW, UR, UW>(
     UW: AsyncWrite + Unpin,
 {
     let idle = cx.shared.limits.idle_timeout;
-    let tap = Tap::new(cap.grant.max_bytes, Vec::new());
+    let rewrites = cx.shared.rewrites();
+    let (secrets, max_secret_len) = tap_secrets(mounted_secrets, &rewrites);
+    let tap = Tap::new_with_secrets(cap.grant.max_bytes, Vec::new(), secrets, max_secret_len);
     let mut out = ahead.len() as u64;
     let mut back = 0u64;
     if ahead.is_empty() || send(uw, &ahead, idle).await {
