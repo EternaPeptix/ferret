@@ -30,13 +30,17 @@ case "$ARCH" in
 esac
 TARGET="${FERRET_TARGET:-${ARCH}-apple-macos14.0}"
 SIGN_ID="${FERRET_CODESIGN_ID:--}"
+CLEANUP_DIR=""
+trap '[ -n "$CLEANUP_DIR" ] && rm -rf "$CLEANUP_DIR"' EXIT INT TERM HUP
 
 check_not_running() {
     local app_path="$1"
     if [ "${FERRET_ALLOW_LIVE_OVERWRITE:-0}" = "1" ]; then
         return 0
     fi
-    if pgrep -f "$app_path/Contents/MacOS/$APP" >/dev/null 2>&1; then
+    local escaped
+    escaped="$(printf '%s' "$app_path/Contents/MacOS/$APP" | sed 's/[][\\.^$*+?(){}|]/\\&/g')"
+    if pgrep -f "^${escaped}([[:space:]]|$)" >/dev/null 2>&1; then
         echo "build.sh: $app_path is currently running. Quit ferret-desk first, set FERRET_OUT_DIR=<dir> to build elsewhere, or set FERRET_ALLOW_LIVE_OVERWRITE=1." >&2
         return 10
     fi
@@ -72,7 +76,7 @@ build_local() {
     # Compile and sign in a staging bundle so a failed build never deletes a working .app.
     local stage="$out_dir/.$APP.app.staging.$$"
     rm -rf "$stage"
-    trap 'rm -rf "$stage"' RETURN
+    CLEANUP_DIR="$stage"
     mkdir -p "$stage/Contents/MacOS" "$stage/Contents/Resources" || return 1
 
     # All Swift sources, compiled to one binary against the system frameworks.
@@ -90,7 +94,7 @@ build_local() {
     codesign --verify --deep --strict "$stage" || return 5
 
     atomic_swap "$stage" "$out" || return $?
-    trap - RETURN
+    CLEANUP_DIR=""
     echo "built $out ($(du -sh "$out" | cut -f1), target=$TARGET, sign=$SIGN_ID)"
 }
 
@@ -102,9 +106,9 @@ SSH=(ssh -o BatchMode=yes -o ConnectTimeout=10 "$HOST")
 "${SSH[@]}" "mkdir -p \$HOME/$REMOTE" || { echo "build.sh: cannot reach $HOST" >&2; exit 90; }
 rsync -a --delete --exclude '/dist' "$HERE/" "$HOST:$REMOTE/" || { echo "build.sh: rsync failed" >&2; exit 91; }
 # Build on the host (FERRET_BUILD_HOST=local makes that invocation compile in place, no further ssh).
-# Flags are quoted with printf %q so the host's shell receives each as one literal value.
+# Pass the caller Mac's resolved TARGET so cross-arch build hosts compile for the operator's Mac.
 QFLAGS="$(printf '%q' "${FERRET_SWIFTFLAGS:-}")"
-QTARGET="$(printf '%q' "${FERRET_TARGET:-}")"
+QTARGET="$(printf '%q' "$TARGET")"
 QSIGN="$(printf '%q' "${FERRET_CODESIGN_ID:-}")"
 "${SSH[@]}" "cd \$HOME/$REMOTE && FERRET_BUILD_HOST=local FERRET_SWIFTFLAGS=$QFLAGS FERRET_TARGET=$QTARGET FERRET_CODESIGN_ID=$QSIGN bash build.sh" || exit $?
 
@@ -115,10 +119,10 @@ if [ "${1:-}" = "--pull" ]; then
     check_not_running "$DEST" || exit $?
     PULL_STAGE="$OUT_DIR/.$APP.app.pull.$$"
     rm -rf "$PULL_STAGE"
-    trap 'rm -rf "$PULL_STAGE"' EXIT
+    CLEANUP_DIR="$PULL_STAGE"
     rsync -a --delete "$HOST:$REMOTE/dist/$APP.app/" "$PULL_STAGE/" || exit 92
     xattr -dr com.apple.quarantine "$PULL_STAGE" 2>/dev/null || true
     atomic_swap "$PULL_STAGE" "$DEST" || exit 93
-    trap - EXIT
+    CLEANUP_DIR=""
     echo "pulled to $DEST (quarantine cleared)"
 fi

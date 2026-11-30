@@ -18,6 +18,25 @@ struct Counts: Equatable {
         "\(running) \(running == 1 ? "mission" : "missions") running · \(runningAgents) \(runningAgents == 1 ? "agent" : "agents") running"
     }
 
+    /// Dropdown menu summary including non-blocking host scope requests when present.
+    var menuSummary: String {
+        requests > 0 ? "\(summary) · \(requests) asking for hosts" : summary
+    }
+
+    /// Menu-bar "Open Inbox" title naming both blocking items and non-blocking host scope requests.
+    var inboxActionTitle: String {
+        switch (waiting > 0, requests > 0) {
+        case (true, true):
+            return "Open Inbox (\(waiting) \(waiting == 1 ? "item needs" : "items need") you, \(requests) asking for hosts)"
+        case (true, false):
+            return "Open Inbox (\(waiting) \(waiting == 1 ? "item needs" : "items need") you)"
+        case (false, true):
+            return "Open Inbox (\(requests) asking for hosts)"
+        case (false, false):
+            return "Open Inbox"
+        }
+    }
+
     /// Full verbose label (used for VoiceOver and when compact menu bar is off).
     var menuLabel: String {
         var parts: [String] = []
@@ -91,6 +110,19 @@ final class AppState: ObservableObject {
     private var pendingRoute: WebPane.Route?
     /// Last non-code `#/...` SPA fragment observed on the active web view, restored across reloads/re-auth.
     private var lastRouteFragment: String?
+    /// True when the next `requestWebEntry` should embed `lastRouteFragment` as `&next=/...`.
+    private var preserveRouteOnNextEntry = false
+    /// Guards live `.localFile` / `.fetchOverSsh` token-rotation recovery against concurrent re-reads.
+    private var tokenRefreshInFlight = false
+    private final class AtomicFlag: @unchecked Sendable {
+        private let lock = NSLock()
+        private var value = false
+        func set(_ v: Bool) { lock.withLock { value = v } }
+        func get() -> Bool { lock.withLock { value } }
+    }
+    private let notifAuthorizedFlag = AtomicFlag()
+    /// Active in-flight `WKDownload` count on the current web pane, used to guard `⌘Q` quit.
+    @Published var activeDownloadCount = 0
     /// Per-connection ephemeral data store: never touches disk, preserved across reloads of the SAME connection,
     /// replaced on disconnect / connection switch / identity failure.
     private(set) var webDataStore: WKWebsiteDataStore = .nonPersistent()
@@ -230,9 +262,10 @@ final class AppState: ObservableObject {
 
     /// A fresh entry URL for the live connection: first makes the daemon prove its identity (the token is
     /// not sent to anything that cannot), then asks it for a one-time login code (`POST /api/login-codes`,
-    /// bearer token) and builds `<base>/#code=<code>`. The token is never put in a URL. Refuses when
-    /// the ssh child of a tunnel connection is gone, so the web view is never pointed at a dead forward.
-    private func makeEntryURL(base: String, token: String) async throws -> EntryOutcome {
+    /// bearer token) and builds `<base>/#code=<code>` (or `<base>/#code=<code>&next=/...`). The token is
+    /// never put in a URL. Refuses when the ssh child of a tunnel connection is gone, so the web view is
+    /// never pointed at a dead forward.
+    private func makeEntryURL(base: String, token: String, next: String? = nil) async throws -> EntryOutcome {
         let idOutcome = await DaemonClient.verifyIdentity(baseURL: base, token: token)
         try checkTunnelAlive()
         switch idOutcome {
@@ -248,7 +281,7 @@ final class AppState: ObservableObject {
         try checkTunnelAlive()
         let url: URL?
         switch outcome {
-        case .code(let c): url = DaemonClient.codeEntryURL(base: base, code: c)
+        case .code(let c): url = DaemonClient.codeEntryURL(base: base, code: c, next: next)
         case .failed(let m): throw ConnectError(m)
         }
         guard let url else { throw ConnectError("could not build the web address from the daemon URL") }
@@ -286,21 +319,23 @@ final class AppState: ObservableObject {
         NSPasteboard.general.setString(DaemonClient.addressForPasteboard(base: base), forType: .string)
     }
 
-    /// Mints a fresh one-time login code (preserving the `/healthz` HMAC proof) and opens the daemon UI
-    /// in the default browser. Never writes any code or token to the pasteboard.
+    /// Mints a fresh one-time login code (preserving the `/healthz` HMAC proof and current `#/...` route via
+    /// `#code=<hex>&next=/...`) and opens the daemon UI in the default browser. Never writes any code or
+    /// token to the pasteboard.
     func openInDefaultBrowser() {
         guard case .connected = link, let base = baseURL, let token, isTunnelAlive else { return }
         let gen = generation
+        let nextRoute = pendingRoute?.percentEncodedPath ?? lastRouteFragment
         Task { [weak self] in
             guard let self else { return }
             do {
-                let result = try await self.makeEntryURL(base: base, token: token)
+                let result = try await self.makeEntryURL(base: base, token: token, next: nextRoute)
                 guard gen == self.generation else { return }
                 switch result {
                 case .url(let u):
                     NSWorkspace.shared.open(u)
                 case .identityMismatch(let why):
-                    self.failIdentity(why)
+                    self.handleIdentityMismatch(why)
                 }
             } catch {
                 guard gen == self.generation else { return }
@@ -310,17 +345,25 @@ final class AppState: ObservableObject {
     }
 
     /// Reload (and Retry) = a new web pane, which asks for a fresh one-time code while preserving the
-    /// operator's current `#/...` mission/tab route and per-connection ephemeral web store.
+    /// operator's current `#/...` mission/tab route via `#code=<hex>&next=/...` (never leaving spent
+    /// `#code=` entries in `WKWebView.backForwardList`) and resetting stale FindBar state.
     func reload(preserveRoute: Bool = true) {
         guard case .connected = link else { return }
         pendingEntry = nil
         webLoadedOnce = false
         webState = .loading
-        if preserveRoute, pendingRoute == nil, let frag = lastRouteFragment {
-            pendingRoute = .fragment(frag)
-            routeTick += 1
-        }
+        activeDownloadCount = 0
+        resetFindOnReload()
+        preserveRouteOnNextEntry = preserveRoute
         paneEpoch += 1
+    }
+
+    func resetFindOnReload() {
+        findDebounceTask?.cancel()
+        findDebounceTask = nil
+        pendingFindAction = nil
+        findVisible = false
+        findNotFound = false
     }
 
     /// Navigate the active web pane to the web UI's `#/inbox` route without injecting scripts.
@@ -338,6 +381,7 @@ final class AppState: ObservableObject {
     func openConnectionsManager() {
         openWindow()
         if link != .none {
+            editingConnection = nil
             showingConnectionsSheet = true
         }
     }
@@ -545,25 +589,36 @@ final class AppState: ObservableObject {
     }
 
     /// Called once by every newly created web pane (connect, reload, the window built again): asks the
-    /// daemon for a one-time code and hands the entry URL to that pane. Nothing is minted ahead of time,
-    /// so a pane never gets a spent or expired code.
+    /// daemon for a one-time code and hands the entry URL (`#code=<hex>&next=/...`) to that pane. Nothing
+    /// is minted ahead of time, so a pane never gets a spent or expired code.
     func requestWebEntry(for epoch: Int) {
         guard case .connected = link, epoch == paneEpoch, let base = baseURL, let token else { return }
         let gen = generation
+        let initialRoute: String?
+        if let queued = pendingRoute {
+            pendingRoute = nil
+            initialRoute = queued.percentEncodedPath
+            if let initialRoute { lastRouteFragment = initialRoute }
+        } else if preserveRouteOnNextEntry {
+            initialRoute = lastRouteFragment
+        } else {
+            initialRoute = nil
+        }
+        preserveRouteOnNextEntry = false
         pendingEntry = nil
         webLoadedOnce = false
         webState = .loading
         Task { [weak self] in
             guard let self else { return }
             do {
-                let result = try await self.makeEntryURL(base: base, token: token)
+                let result = try await self.makeEntryURL(base: base, token: token, next: initialRoute)
                 guard gen == self.generation, epoch == self.paneEpoch else { return }
                 switch result {
                 case .url(let u):
                     self.pendingEntry = u
                     self.entryTick += 1
                 case .identityMismatch(let why):
-                    self.failIdentity(why)
+                    self.handleIdentityMismatch(why)
                 }
             } catch {
                 guard gen == self.generation, epoch == self.paneEpoch else { return }
@@ -607,20 +662,24 @@ final class AppState: ObservableObject {
         navQueue.clear()
         findDebounceTask?.cancel()
         findDebounceTask = nil
+        pendingFindAction = nil
         findVisible = false
         findNotFound = false
+        activeDownloadCount = 0
+        tokenRefreshInFlight = false
         nextReconnectAt = nil
         waitingForNetwork = false
         if switchingConnection {
             pendingRoute = nil
             lastRouteFragment = nil
+            preserveRouteOnNextEntry = false
             webDataStore = .nonPersistent()
             notificationSeeds.removeAll()
             Notifier.withdrawAll()
-        } else if pendingRoute == nil, let frag = lastRouteFragment {
-            // Reconnecting the same connection (e.g., after sleep/wake): return to the mission the operator had open.
-            pendingRoute = .fragment(frag)
-            routeTick += 1
+        } else {
+            // Reconnecting the same connection (e.g., after sleep/wake): embed `lastRouteFragment` directly
+            // in `#code=<hex>&next=/...` so the operator returns to their mission without `#code=` history.
+            preserveRouteOnNextEntry = true
         }
         counts = Counts()
         feedStatus = DaemonClient.FeedStatus()
@@ -789,11 +848,17 @@ final class AppState: ObservableObject {
         daemonUnreachable = false
         pendingRoute = nil
         lastRouteFragment = nil
+        preserveRouteOnNextEntry = false
+        tokenRefreshInFlight = false
+        activeDownloadCount = 0
+        showingConnectionsSheet = false
+        editingConnection = nil
         webDataStore = .nonPersistent()
         notificationSeeds.removeAll()
         canGoBack = false
         canGoForward = false
         navQueue.clear()
+        pendingFindAction = nil
         findVisible = false
         findNotFound = false
         Notifier.withdrawAll()
@@ -829,6 +894,8 @@ final class AppState: ObservableObject {
         findDebounceTask = nil
         nextReconnectAt = nil
         waitingForNetwork = false
+        tokenRefreshInFlight = false
+        activeDownloadCount = 0
         endBackgroundActivity()
         client.stop()
         tunnel.close()
@@ -837,11 +904,89 @@ final class AppState: ObservableObject {
         pendingEntry = nil
     }
 
+    /// True when a non-403 `/healthz?nonce=` mismatch can be caused by a live daemon rotating its disk token
+    /// (`.localFile` or `.fetchOverSsh`), warranting one re-read + re-proof before failing the link.
+    nonisolated static func canReloadRotatedToken(for connection: Connection,
+                                                  mismatchMessage: String,
+                                                  isTunnelAlive: Bool) -> Bool {
+        if mismatchMessage.contains("(HTTP 403)") { return false }
+        switch connection.mode {
+        case .direct:
+            return connection.tokenSource == .localFile
+        case .sshTunnel:
+            return connection.tokenSource == .fetchOverSsh && isTunnelAlive
+        }
+    }
+
+    /// Re-reads `.localFile` / `.fetchOverSsh` once when a live daemon restarts with a rotated token and
+    /// proves the new token against `/healthz?nonce=` before sending it anywhere; otherwise fails the link.
+    private func handleIdentityMismatch(_ why: String) {
+        guard !tokenRefreshInFlight,
+              let conn = active,
+              let base = baseURL,
+              Self.canReloadRotatedToken(for: conn, mismatchMessage: why, isTunnelAlive: isTunnelAlive) else {
+            failIdentity(why)
+            return
+        }
+        tokenRefreshInFlight = true
+        let gen = generation
+        let previousToken = token
+        Task { [weak self] in
+            guard let self else { return }
+            let candidate: String?
+            switch conn.mode {
+            case .direct:
+                candidate = await Task.detached(priority: .userInitiated) {
+                    ConnectionStore.readLocalToken()
+                }.value
+            case .sshTunnel:
+                candidate = try? await self.tunnel.fetchToken(host: conn.sshHost)
+            }
+            guard self.generation == gen else { return }
+            guard let fresh = candidate,
+                  ConnectionStore.isValidToken(fresh),
+                  fresh != previousToken,
+                  self.isTunnelAlive else {
+                self.tokenRefreshInFlight = false
+                self.failIdentity(why)
+                return
+            }
+            let check = await DaemonClient.verifyIdentity(baseURL: base, token: fresh)
+            guard self.generation == gen else { return }
+            guard self.isTunnelAlive, case .proven = check else {
+                self.tokenRefreshInFlight = false
+                self.failIdentity(why)
+                return
+            }
+            if conn.mode == .sshTunnel {
+                let kcStatus = await Task.detached(priority: .userInitiated) {
+                    ConnectionStore.setTokenDetailed(fresh, for: conn.id)
+                }.value
+                guard self.generation == gen else { return }
+                self.tokenPresenceEpoch += 1
+                if kcStatus == errSecSuccess {
+                    self.storageError = nil
+                } else {
+                    self.storageError = ConnectionStore.keychainFailureMessage(status: kcStatus, action: "store the fetched token")
+                }
+            }
+            self.tokenRefreshInFlight = false
+            self.token = fresh
+            self.daemonUnreachable = false
+            self.generation += 1
+            let newGen = self.generation
+            self.startClient(connectionID: conn.id, base: base, token: fresh, gen: newGen)
+            self.reload(preserveRoute: true)
+        }
+    }
+
     /// The daemon was replaced by something that cannot prove itself: drop the token and fail the link.
     private func failIdentity(_ why: String) {
         generation += 1
         reconnectable = false
         pendingNetworkReconnect = false
+        tokenRefreshInFlight = false
+        activeDownloadCount = 0
         backoffTask?.cancel()
         backoffTask = nil
         wakeProbeTask?.cancel()
@@ -858,6 +1003,7 @@ final class AppState: ObservableObject {
         pendingEntry = nil
         pendingRoute = nil
         lastRouteFragment = nil
+        preserveRouteOnNextEntry = false
         webDataStore = .nonPersistent()
         notificationSeeds.removeAll()
         counts = Counts()
@@ -868,9 +1014,11 @@ final class AppState: ObservableObject {
 
     private func startClient(connectionID: UUID, base: String, token: String, gen: Int) {
         let initialSeed = notificationSeeds[connectionID]
+        let authFlag = notifAuthorizedFlag
         client.start(
             baseURL: base, token: token,
             initialNotifications: initialSeed,
+            notificationsAuthorized: { authFlag.get() },
             onCounts: { [weak self] c in
                 Task { @MainActor in
                     guard let self, self.generation == gen else { return }
@@ -893,7 +1041,7 @@ final class AppState: ObservableObject {
                 Task { @MainActor in
                     guard let self, self.generation == gen else { return }
                     if mode.hasPrefix(DaemonClient.identityModePrefix) {
-                        self.failIdentity(String(mode.dropFirst(DaemonClient.identityModePrefix.count)))
+                        self.handleIdentityMismatch(String(mode.dropFirst(DaemonClient.identityModePrefix.count)))
                         return
                     }
                     if mode.hasPrefix(DaemonClient.unreachableModePrefix) {
@@ -1116,10 +1264,25 @@ final class AppState: ObservableObject {
 
     // MARK: connections list
 
+    /// Computes the next `active` value when `saved` is persisted via `upsert`:
+    /// while `saved` is live (`.connecting` / `.connected`), only its display `name` updates in place so
+    /// live transport/auth fields (`mode`, `sshHost`, `remotePort`, `tokenSource`, `baseURL`) never diverge
+    /// from the running tunnel/client until `connect(saved)` runs.
+    nonisolated static func updatedActiveOnUpsert(currentActive: Connection?,
+                                                  saved: Connection,
+                                                  isCurrentlyActive: Bool) -> Connection? {
+        guard var cur = currentActive, cur.id == saved.id else { return currentActive }
+        if isCurrentlyActive {
+            cur.name = saved.name
+            return cur
+        }
+        return saved
+    }
+
     /// Insert or replace, persist, and optionally store or clear a token in the Keychain.
     func upsert(_ c: Connection, token newToken: String?, clearToken: Bool = false) {
         if let i = connections.firstIndex(where: { $0.id == c.id }) { connections[i] = c } else { connections.append(c) }
-        if active?.id == c.id { active = c }
+        active = Self.updatedActiveOnUpsert(currentActive: active, saved: c, isCurrentlyActive: isCurrentlyActive(c))
         var problems: [String] = []
         if !ConnectionStore.save(connections) { problems.append("could not write connections.json") }
         if let t = newToken, !t.isEmpty {
@@ -1155,7 +1318,19 @@ final class AppState: ObservableObject {
         guard Bundle.main.bundleURL.pathExtension == "app" else { return }
         UNUserNotificationCenter.current().getNotificationSettings { s in
             let status = s.authorizationStatus
-            Task { @MainActor in self.notifStatus = status }
+            Task { @MainActor in
+                let wasAuthorized = self.notifStatus == .authorized
+                let nowAuthorized = status == .authorized
+                self.notifAuthorizedFlag.set(nowAuthorized)
+                self.notifStatus = status
+                if wasAuthorized != nowAuthorized,
+                   case .connected(let base) = self.link,
+                   let conn = self.active,
+                   let tok = self.token,
+                   DaemonClient.isLoopbackHTTP(base) {
+                    self.startClient(connectionID: conn.id, base: base, token: tok, gen: self.generation)
+                }
+            }
         }
     }
 
@@ -1248,7 +1423,6 @@ enum Notifier {
     }
 }
 
-#if DEBUG
 enum SelfCheck {
     /// Opens a real ssh tunnel to `host` (daemon on 7878 there), fetches the token, prints whether it
     /// validates (never the token itself), then closes.
@@ -1298,6 +1472,46 @@ enum SelfCheck {
         if Counts(running: 2, waiting: 1, active: 3, runningAgents: 4).compactMenuLabel != "!1 2m 4a" { failures.append("Counts.compactMenuLabel urgent first") }
         if Counts().compactMenuLabel != "ferret" { failures.append("Counts.compactMenuLabel empty") }
         if Counts(running: 1, runningAgents: 1).summary != "1 mission running · 1 agent running" { failures.append("Counts.summary singular") }
+        if Counts(running: 1, requests: 2, runningAgents: 0).menuSummary != "1 mission running · 0 agents running · 2 asking for hosts" {
+            failures.append("Counts.menuSummary requests")
+        }
+        if Counts(waiting: 0, requests: 3).inboxActionTitle != "Open Inbox (3 asking for hosts)" {
+            failures.append("Counts.inboxActionTitle requests only")
+        }
+        if Counts(waiting: 1, requests: 2).inboxActionTitle != "Open Inbox (1 item needs you, 2 asking for hosts)" {
+            failures.append("Counts.inboxActionTitle waiting + requests")
+        }
+        if Counts().inboxActionTitle != "Open Inbox" {
+            failures.append("Counts.inboxActionTitle idle")
+        }
+        // Active-connection upsert immutability + rotated-token eligibility.
+        let sharedID = UUID()
+        let liveSSH = Connection(id: sharedID, name: "studio", mode: .sshTunnel, sshHost: "studio-a", remotePort: 7878, tokenSource: .fetchOverSsh)
+        let editedDirect = Connection(id: sharedID, name: "renamed", mode: .direct, tokenSource: .localFile, baseURL: "http://127.0.0.1:9000")
+        let keptLive = AppState.updatedActiveOnUpsert(currentActive: liveSSH, saved: editedDirect, isCurrentlyActive: true)
+        if keptLive?.name != "renamed" || keptLive?.mode != .sshTunnel || keptLive?.sshHost != "studio-a" || keptLive?.remotePort != 7878 {
+            failures.append("AppState.updatedActiveOnUpsert mutated live transport fields")
+        }
+        let updatedFailed = AppState.updatedActiveOnUpsert(currentActive: liveSSH, saved: editedDirect, isCurrentlyActive: false)
+        if updatedFailed != editedDirect {
+            failures.append("AppState.updatedActiveOnUpsert did not update inactive/failed active entry")
+        }
+        if !AppState.canReloadRotatedToken(for: editedDirect, mismatchMessage: "something answered", isTunnelAlive: true) {
+            failures.append("AppState.canReloadRotatedToken rejected .localFile")
+        }
+        if !AppState.canReloadRotatedToken(for: liveSSH, mismatchMessage: "something answered", isTunnelAlive: true) {
+            failures.append("AppState.canReloadRotatedToken rejected .fetchOverSsh with live tunnel")
+        }
+        if AppState.canReloadRotatedToken(for: liveSSH, mismatchMessage: "something answered", isTunnelAlive: false) {
+            failures.append("AppState.canReloadRotatedToken accepted dead SSH tunnel")
+        }
+        if AppState.canReloadRotatedToken(for: editedDirect, mismatchMessage: "the daemon refused this address (HTTP 403)", isTunnelAlive: true) {
+            failures.append("AppState.canReloadRotatedToken accepted HTTP 403 host refusal")
+        }
+        let manualConn = Connection(name: "m", mode: .direct, tokenSource: .manual, baseURL: "http://127.0.0.1:7878")
+        if AppState.canReloadRotatedToken(for: manualConn, mismatchMessage: "something answered", isTunnelAlive: true) {
+            failures.append("AppState.canReloadRotatedToken accepted .manual token source")
+        }
         if AppState.backoffDelay(attempt: 0) != 2 || AppState.backoffDelay(attempt: 99) != 30 { failures.append("AppState.backoffDelay") }
         if AppState.clampedZoom(.nan) != 1.0 || AppState.clampedZoom(.infinity) != 1.0 { failures.append("AppState.clampedZoom non-finite") }
         if AppState.clampedZoom(0.2) != 0.5 || AppState.clampedZoom(2.5) != 2.0 { failures.append("AppState.clampedZoom bounds") }
@@ -1341,4 +1555,3 @@ enum SelfCheck {
         return failures.isEmpty ? 0 : 1
     }
 }
-#endif

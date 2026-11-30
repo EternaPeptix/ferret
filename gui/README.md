@@ -30,7 +30,8 @@ reaches it, authenticates, watches `/api/events` for the counts, and shows the p
   that refuses the address (HTTP 403: the local port is not its own) gets no token either; the
   connection fails and says so.
 - **Direct URLs:** A Direct connection may use `http` only for `127.0.0.1`, `localhost` or `[::1]`;
-  any other host needs `https`.
+  any other host needs `https` (behind a TLS reverse proxy that rewrites both `Host` and `Origin` to
+  `http://127.0.0.1:<port>`).
 - The link button copies the daemon's base address only (`⇧⌘C`), never a code or token. A tunnel whose
   ssh process ends reconnects automatically with exponential backoff and actively probes on system wake.
 
