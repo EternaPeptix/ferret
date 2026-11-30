@@ -64,6 +64,9 @@
 //! - `inbox`: `render::inbox_list`. `answer <item> <text…>`: `client.answer`; `answered {item}`.
 //! - `ledger <session|mission>`: the ledger's `markdown`, then one line for each of `LedgerView::notices`
 //!   (entries written by a newer ferret that are not shown, an ignored torn tail, entries past the head record).
+//! - `findings <session|mission> [<finding-id>] [--all] [--severity <sev>] [--coverage] [--markdown [--format ghsa|asf-plain] [--include-secrets] [-o <path>]] [--json]`:
+//!   structured security findings table (`render::findings_table`), full finding detail card (`render::finding_detail`)
+//!   when `<finding-id>` is given, surface coverage table (`--coverage`), or deterministic security advisory export (`--markdown`).
 //! - `score <session|mission> [--json]`: `client.score` of the mission, as `render::score_table`
 //!   followed by `Harness tax: <summary>`; with `--json` the `ScoreView` itself, indented, for a
 //!   script that compares runs.
@@ -400,14 +403,31 @@ pub enum QueuedAction {
 pub struct FindingsArgs {
     /// A session id, prefix/suffix, `last`, or a mission id
     pub session: String,
+    /// Optional finding id (for example `fn-1a2b`) to inspect in full detail
+    pub finding: Option<String>,
     /// Include withdrawn findings
     #[arg(short, long)]
     pub all: bool,
     /// Filter by severity: critical, high, medium, low, or info
     #[arg(long)]
     pub severity: Option<String>,
-    /// Output findings and surface coverage as JSON
+    /// Show the per-(surface, risk_area) security coverage matrix
     #[arg(long)]
+    pub coverage: bool,
+    /// Export deterministic security advisory (GHSA Markdown by default)
+    #[arg(long)]
+    pub markdown: bool,
+    /// Advisory format when --markdown is used: ghsa or asf-plain
+    #[arg(long, default_value = "ghsa", value_parser = ["ghsa", "asf-plain"])]
+    pub format: String,
+    /// Include raw credentials and tokens in --markdown advisory output (redacted by default)
+    #[arg(long)]
+    pub include_secrets: bool,
+    /// Write --markdown advisory output atomically to this file path instead of stdout
+    #[arg(short, long, value_name = "PATH", requires = "markdown")]
+    pub output: Option<PathBuf>,
+    /// Output findings and surface coverage as JSON
+    #[arg(long, conflicts_with = "markdown")]
     pub json: bool,
 }
 
@@ -2359,8 +2379,54 @@ async fn dispatch(command: Command) -> Result<i32, String> {
             }
             let c = client_of(&paths)?;
             let mission = c.mission_of(&a.session).await?;
+            if a.markdown {
+                let mut query: Vec<(&str, String)> = vec![("format", a.format.clone())];
+                if let Some(fid) = a.finding.as_deref() {
+                    query.push(("finding", fid.to_string()));
+                }
+                if a.all {
+                    query.push(("all", "true".to_string()));
+                }
+                if a.include_secrets {
+                    query.push(("sanitize", "false".to_string()));
+                }
+                let text = c.advisory(&mission, &query).await?;
+                if let Some(out_path) = a.output {
+                    if let Some(parent) = out_path.parent().filter(|p| !p.as_os_str().is_empty()) {
+                        std::fs::create_dir_all(parent)
+                            .map_err(|e| format!("Could not create `{}`: {e}", parent.display()))?;
+                    }
+                    let name = out_path.file_name().and_then(|n| n.to_str()).unwrap_or("advisory.md");
+                    let tmp = out_path.with_file_name(format!(".{name}.{}.tmp", std::process::id()));
+                    let write_res = (|| -> std::io::Result<()> {
+                        let mut f = std::fs::File::create(&tmp)?;
+                        f.write_all(text.as_bytes())?;
+                        f.sync_all()?;
+                        std::fs::rename(&tmp, &out_path)?;
+                        Ok(())
+                    })();
+                    if let Err(e) = write_res {
+                        let _ = std::fs::remove_file(&tmp);
+                        return Err(format!("Could not write `{}`: {e}", out_path.display()));
+                    }
+                    return outln(&format!("wrote security advisory to {}", out_path.display())).map(|()| 0);
+                }
+                return block(text.trim_end_matches('\n')).map(|()| 0);
+            }
             let view = c.ledger(&mission).await?;
             if a.json {
+                if let Some(fid) = a.finding.as_deref() {
+                    let key = fid.trim();
+                    let Some(found) = view.state.security.findings.get(key).or_else(|| {
+                        view.state.security.findings.values().find(|x| x.id.eq_ignore_ascii_case(key))
+                    }) else {
+                        return Err(format!("There is no finding {key} in mission {mission}."));
+                    };
+                    return json_out(&serde_json::json!({
+                        "mission": mission,
+                        "finding": found,
+                    }));
+                }
                 let mut findings: Vec<&ferret_core::security_state::Finding> = view
                     .state
                     .security
@@ -2379,7 +2445,15 @@ async fn dispatch(command: Command) -> Result<i32, String> {
                     "surface_coverage": coverage,
                 }));
             }
-            block(&render::findings_table(&view.state, a.all, a.severity.as_deref(), &style())).map(|()| 0)
+            let st = style();
+            if let Some(fid) = a.finding.as_deref() {
+                let detail = render::finding_detail(&view.state, fid, &st)?;
+                return block(detail.trim_end_matches('\n')).map(|()| 0);
+            }
+            if a.coverage {
+                return block(&render::surface_coverage_table(&view.state, &st)).map(|()| 0);
+            }
+            block(&render::findings_table(&view.state, a.all, a.severity.as_deref(), &st)).map(|()| 0)
         }
         Command::Traffic(a) => {
             let c = client_of(&paths)?;
@@ -4995,5 +5069,21 @@ mod tests {
         });
         assert!(summary.contains("imported scope into acme (hackerone): +2 in-scope (total 5), +1 exclude (total 2)"));
         assert!(!summary.contains('\x1b'), "{summary}");
+
+        // `ferret findings <mission> [id] [--coverage] [--markdown] [--format ghsa|asf-plain]`
+        let Command::Findings(fa) = ok(&["findings", "m-sec", "fn-1", "--markdown", "--format", "asf-plain"]) else {
+            panic!("not findings");
+        };
+        assert_eq!(fa.session, "m-sec");
+        assert_eq!(fa.finding.as_deref(), Some("fn-1"));
+        assert!(fa.markdown);
+        assert_eq!(fa.format, "asf-plain");
+
+        let Command::Findings(fc) = ok(&["findings", "last", "--coverage"]) else {
+            panic!("not findings coverage");
+        };
+        assert!(fc.coverage);
+        rejected(&["findings", "m-sec", "--markdown", "--json"]);
+        rejected(&["findings", "m-sec", "-o", "adv.md"]);
     }
 }

@@ -144,8 +144,37 @@ const FILE_TOOLS = new Set(["read", "write", "edit", "multi_edit", "patch", "ls"
 const PATH_KEYS = ["path", "file_path", "absolute_path", "target_file", "file"];
 const firstString = (args, keys) => { for (const k of keys) if (typeof args[k] === "string" && args[k]) return args[k]; return ""; };
 
+function formatFindingArgs(raw, isUpdate = false) {
+  const f = raw && typeof raw === "object" && !Array.isArray(raw) ? raw : {};
+  const id = firstString(f, ["id", "finding_id"]);
+  const sev = firstString(f, ["severity"]).toUpperCase();
+  const cwe = firstString(f, ["cwe", "cve"]);
+  const title = firstString(f, ["title"]);
+  const where = firstString(f, ["endpoint", "target"]);
+  const status = firstString(f, ["status"]);
+  const reason = firstString(f, ["update_reason", "withdrawn_reason"]);
+  const tags = [sev ? `[${sev}]` : "", cwe].filter(Boolean).join(" ");
+  if (isUpdate && id) {
+    const tail = [status, title || reason].filter(Boolean).join(" — ");
+    return [id, tags, tail].filter(Boolean).join(" ");
+  }
+  const head = [tags, title || id].filter(Boolean).join(" ");
+  if (head && where) return `${head} — ${where}`;
+  return head || where || reason || "";
+}
+
+function formatCoverageArgs(raw) {
+  const c = raw && typeof raw === "object" && !Array.isArray(raw) ? raw : {};
+  const surface = firstString(c, ["surface", "id", "entry_id"]);
+  const risk = firstString(c, ["risk_area"]);
+  const outcome = firstString(c, ["outcome"]);
+  const lhs = surface && risk ? `${surface} · ${risk}` : surface || risk;
+  if (lhs && outcome) return `${lhs} → ${outcome}`;
+  return lhs || outcome || "";
+}
+
 /** The arguments of a tool call on one line: bash shows its command, file tools their path, search tools their
- *  pattern (and where), web_fetch its URL, job tools their job. `name` is the tool that ran (see `tool_result`). */
+ *  pattern (and where), HTTP/security/agent/blob tools their concise target and disposition, the rest compact JSON. */
 export function argsLine(name, args, max = 240) {
   if (args === null || args === undefined) return "";
   if (typeof args === "string") return oneLine(args, max);
@@ -155,13 +184,113 @@ export function argsLine(name, args, max = 240) {
       const p = firstString(args, PATH_KEYS);
       if (p) return oneLine(p, max);
     }
+    if (name === "out_read") {
+      const h = firstString(args, ["handle", "blob", ...PATH_KEYS]);
+      if (h) {
+        const s = Number.isInteger(args.start) ? args.start : null;
+        const e = Number.isInteger(args.end) ? args.end : null;
+        const range = s !== null && e !== null ? ` ${s}–${e}` : s !== null ? ` ${s}:` : e !== null ? ` :${e}` : "";
+        return oneLine(h + range, max);
+      }
+    }
     if (name === "grep" || name === "glob" || name === "out_grep") {
       const pat = firstString(args, ["pattern", "query", "regex", "glob"]);
-      const where = firstString(args, [...PATH_KEYS, "dir", "directory", "handle"]);
+      const where = firstString(args, [...PATH_KEYS, "dir", "directory", "handle", "blob"]);
       if (pat) return oneLine(where ? `${pat} in ${where}` : pat, max);
     }
     if (name === "web_fetch" && typeof args.url === "string") return oneLine(args.url, max);
-    if ((name === "job_wait" || name === "job_kill") && typeof args.job === "string") return oneLine(args.job, max);
+    if (name === "http_send") {
+      const req = args.request && typeof args.request === "object" ? args.request : args;
+      const method = (firstString(req, ["method"]) || "GET").toUpperCase();
+      const url = firstString(req, ["url", "target", "endpoint"]);
+      const prof = firstString(args, ["as_profile", "profile"]);
+      if (url) return oneLine(`${method} ${url}${prof ? ` (as ${prof})` : ""}`, max);
+    }
+    if (name === "http_repeat") {
+      const id = firstString(args, ["request_id", "exchange", "id"]);
+      const prof = firstString(args, ["as_profile", "profile"]);
+      if (id) return oneLine(`${id}${prof ? ` (as ${prof})` : ""}`, max);
+    }
+    if (name === "http_fuzz") {
+      const req = args.request && typeof args.request === "object" ? args.request : args;
+      const method = firstString(req, ["method"]).toUpperCase();
+      const target = firstString(req, ["url", "target", "endpoint"]) || firstString(args, ["request_id"]);
+      const count = Array.isArray(args.payloads) ? `${args.payloads.length} payloads` : firstString(args, ["wordlist"]);
+      const head = [method, target].filter(Boolean).join(" ");
+      if (head) return oneLine(count ? `${head} (${count})` : head, max);
+    }
+    if (name === "http_authz_matrix") {
+      const method = firstString(args, ["method"]).toUpperCase();
+      const target = firstString(args, ["url", "target", "endpoint", "request_id"]);
+      const ps = Array.isArray(args.principals) ? args.principals.filter((p) => typeof p === "string" && p.trim()) : [];
+      const pText = ps.length ? ` [${ps.join(", ")}]` : "";
+      const head = [method, target].filter(Boolean).join(" ");
+      if (head || pText) return oneLine(`${head}${pText}`.trim(), max);
+    }
+    if (name === "finding_record" || name === "finding_update") {
+      const inner = (args.finding && typeof args.finding === "object" && args.finding)
+        || (args.update && typeof args.update === "object" && args.update)
+        || args;
+      const line = formatFindingArgs(inner, name === "finding_update");
+      if (line) return oneLine(line, max);
+    }
+    if (name === "coverage_record" || name === "coverage_update") {
+      const inner = (args.coverage && typeof args.coverage === "object" && args.coverage)
+        || (args.entry && typeof args.entry === "object" && args.entry)
+        || args;
+      const line = formatCoverageArgs(inner);
+      if (line) return oneLine(line, max);
+    }
+    if (name === "security_record") {
+      const act = firstString(args, ["action"]);
+      if (act === "finding_record" || act === "finding_update") {
+        const line = formatFindingArgs(args.finding || args.update || args, act === "finding_update");
+        if (line) return oneLine(line, max);
+      } else if (act === "coverage_record" || act === "coverage_update") {
+        const line = formatCoverageArgs(args.coverage || args.entry || args);
+        if (line) return oneLine(line, max);
+      } else if (act === "batch" && Array.isArray(args.operations)) {
+        return oneLine(`batch (${args.operations.length} ${args.operations.length === 1 ? "op" : "ops"})`, max);
+      } else if (act) {
+        const detail = firstString(args, ["target", "id", "alias"])
+          || (args.asset && firstString(args.asset, ["locator", "kind"]))
+          || "";
+        return oneLine(detail ? `${act}: ${detail}` : act, max);
+      }
+    }
+    if (name === "oracle_check") {
+      const cand = firstString(args, ["candidate", "candidate_file", ...PATH_KEYS]);
+      const kind = firstString(args, ["oracle", "kind"]);
+      if (cand) return oneLine(kind ? `${kind}: ${cand}` : cand, max);
+    }
+    if (name === "agent_spawn") {
+      const role = firstString(args, ["role"]) || "agent";
+      const brief = args.brief && typeof args.brief === "object" ? args.brief : {};
+      const task = firstString(args, ["title", "question", "prompt", "assignment", "task"])
+        || firstString(brief, ["question", "task", "goal", "text"]);
+      const tags = [];
+      if (args.mode === "fork" || args.fork === true) tags.push("fork");
+      if (args.workspace === "copy") tags.push("copy");
+      const head = tags.length ? `${role} (${tags.join(", ")})` : role;
+      return oneLine(task ? `${head}: ${task}` : head, max);
+    }
+    if (name === "agent_fanout") {
+      const list = Array.isArray(args.agents) ? args.agents : Array.isArray(args.tasks) ? args.tasks : null;
+      if (list) {
+        const roles = list.map((a) => (a && typeof a.role === "string" && a.role ? a.role : "agent"));
+        const preview = roles.slice(0, 4).join(", ") + (roles.length > 4 ? ", …" : "");
+        return oneLine(`${list.length} ${list.length === 1 ? "agent" : "agents"}${preview ? ` (${preview})` : ""}`, max);
+      }
+    }
+    if (name === "job_wait" || name === "job_kill") {
+      if (typeof args.job === "string" && args.job) {
+        const t = Number.isFinite(args.timeout_s) ? ` (${args.timeout_s}s)` : "";
+        return oneLine(args.job + t, max);
+      }
+      if (name === "job_wait" && typeof args.reason === "string" && args.reason) {
+        return oneLine(`wait: ${args.reason}`, max);
+      }
+    }
   }
   let json;
   try {
@@ -910,6 +1039,87 @@ export function rowSummary(row, lastRecord, now) {
   return agent ? `${info.role || "agent"} · ${text}` : text;
 }
 
+const SEVERITY_ORDER = ["critical", "high", "medium", "low", "info"];
+const SEVERITY_RANK = { critical: 0, high: 1, medium: 2, low: 3, info: 4 };
+const SURFACE_OUTCOME_LABELS = {
+  reported: "Reported",
+  no_issue_found: "No issue found",
+  ruled_out: "Ruled out",
+  not_applicable: "Not applicable",
+  needs_follow_up: "Needs follow-up",
+};
+
+function mapValues(col) {
+  if (!col) return [];
+  if (Array.isArray(col)) return col.filter(Boolean);
+  if (typeof col === "object") return Object.values(col).filter(Boolean);
+  return [];
+}
+
+/** Concise security counts and summary sentence for `LedgerState` (used by `missionOverview`, `evidenceBadge`, and rail). */
+export function securityCounts(ledgerState) {
+  const sec = (ledgerState && typeof ledgerState.security === "object" && ledgerState.security) || {};
+  const findings = mapValues(sec.findings);
+  const severityCounts = { critical: 0, high: 0, medium: 0, low: 0, info: 0 };
+  let active = 0;
+  let withdrawn = 0;
+  for (const f of findings) {
+    if (f.status === "withdrawn") {
+      withdrawn++;
+    } else {
+      active++;
+      const sev = String(f.severity || "info").toLowerCase();
+      if (sev in severityCounts) severityCounts[sev]++;
+      else severityCounts.info++;
+    }
+  }
+  const surfaceCoverage = mapValues(sec.surface_coverage).length;
+  const crashes = mapValues(sec.crashes).length;
+  const assets = mapValues(sec.assets).length;
+  const footholds = mapValues(sec.footholds).length;
+  const blocked = mapValues(sec.blocked).length;
+  const credentials = mapValues(sec.credentials).length;
+  const sevParts = SEVERITY_ORDER.filter((k) => severityCounts[k] > 0).map((k) => `${severityCounts[k]} ${k}`);
+  const summaryParts = [];
+  if (active > 0) summaryParts.push(`${count(active, "finding")}${sevParts.length ? ` (${sevParts.join(", ")})` : ""}`);
+  if (withdrawn > 0 && active === 0) summaryParts.push(`${withdrawn} withdrawn ${withdrawn === 1 ? "finding" : "findings"}`);
+  if (surfaceCoverage > 0) summaryParts.push(`${count(surfaceCoverage, "surface")} covered`);
+  if (crashes > 0) summaryParts.push(count(crashes, "crash"));
+  if (footholds > 0) summaryParts.push(count(footholds, "foothold"));
+  if (blocked > 0) summaryParts.push(`${blocked} blocked`);
+  const hasAny = active > 0 || withdrawn > 0 || surfaceCoverage > 0 || crashes > 0 || assets > 0 || footholds > 0 || blocked > 0 || credentials > 0;
+  return {
+    findingsActive: active,
+    findingsWithdrawn: withdrawn,
+    findingsCriticalHigh: severityCounts.critical + severityCounts.high,
+    severityCounts,
+    surfaceCoverage,
+    crashes,
+    assets,
+    footholds,
+    blocked,
+    credentials,
+    hasAny,
+    summary: summaryParts.join(" · "),
+  };
+}
+
+/** Badge text and visibility for `#evidence-count` in the session tab bar. */
+export function evidenceBadge(ledgerState) {
+  const claims = (ledgerState && Array.isArray(ledgerState.claims) ? ledgerState.claims : []);
+  const openClaims = claims.filter((c) => c && c.status === "open").length;
+  const sec = securityCounts(ledgerState);
+  let text = "";
+  if (sec.findingsActive > 0 && openClaims > 0) {
+    text = `${count(sec.findingsActive, "finding")} · ${openClaims} open`;
+  } else if (sec.findingsActive > 0) {
+    text = count(sec.findingsActive, "finding");
+  } else if (openClaims > 0) {
+    text = `${openClaims} open`;
+  }
+  return { text, hidden: !text, openClaims, findingsActive: sec.findingsActive };
+}
+
 /**
  * Recorded mission changes and ledger state; it does not infer semantic success from receipts.
  * Every change is listed. `fresh` marks those recorded after `sinceSeq` (the last record seen on
@@ -947,11 +1157,13 @@ export function missionOverview(records, ledgerState, inboxEntries, sinceSeq = n
   }
   const plan = ledger.plan || [];
   const claims = ledger.claims || [];
+  const security = securityCounts(ledger);
   return {
     activeSteps: plan.filter((s) => s.status === "doing"),
     changes,
     lastActivity,
     pendingDecisions,
+    security,
     counts: {
       planTotal: plan.length,
       planDone: plan.filter((s) => s.status === "done").length,
@@ -2273,11 +2485,261 @@ export function windowRows(w, { hideFolded = false } = {}) {
 // ---------------------------------------------------------------------------------------------
 // Ledger and network
 
+/** Unified diff text for a finding `CodeLocation` carrying `fix_before` / `fix_after` (empty when neither exists). */
+export function findingFixDiff(loc) {
+  if (!loc) return "";
+  const before = loc.fix_before ?? loc.fixBefore ?? null;
+  const after = loc.fix_after ?? loc.fixAfter ?? null;
+  if (before === null && after === null) return "";
+  if (!before && !after) return "";
+  const file = String(loc.file || "file").replace(/^\/+/, "");
+  const start = Math.max(1, Number(loc.start_line ?? loc.startLine) || 1);
+  const bLines = before ? String(before).replace(/\n$/, "").split("\n") : [];
+  const aLines = after ? String(after).replace(/\n$/, "").split("\n") : [];
+  const out = [`--- a/${file}`, `+++ b/${file}`, `@@ -${start},${bLines.length} +${start},${aLines.length} @@`];
+  for (const l of bLines) out.push("-" + l);
+  for (const l of aLines) out.push("+" + l);
+  return out.join("\n");
+}
+
+function normalizeRelativeRepoPath(raw) {
+  const s = String(raw || "").trim().replace(/\\/g, "/");
+  if (!s || s.startsWith("/") || /[\u0000-\u001f\u007f]/.test(s)) return null;
+  const parts = [];
+  for (const part of s.split("/")) {
+    if (!part || part === ".") continue;
+    if (part === "..") return null;
+    parts.push(part);
+  }
+  if (!parts.length || parts[0].includes(":")) return null;
+  return parts.join("/");
+}
+
+function projectSecurity(sec, evById, mapEv) {
+  const src = sec && typeof sec === "object" ? sec : {};
+  const rawFindings = mapValues(src.findings);
+  const mappedFindings = rawFindings.map((f) => {
+    const sevRaw = String(f.severity || "info").toLowerCase();
+    const severity = SEVERITY_ORDER.includes(sevRaw) ? sevRaw : "info";
+    const status = f.status === "withdrawn" ? "withdrawn" : "active";
+    const cvss = typeof f.cvss === "number" && Number.isFinite(f.cvss) ? f.cvss.toFixed(1) : null;
+    const evidenceIds = (f.evidence || []).map(String);
+    const codeLocations = (f.code_locations || []).map((loc) => {
+      const file = String(loc.file || "");
+      const repoPath = normalizeRelativeRepoPath(file);
+      const startLine = Math.max(1, Number(loc.start_line) || 1);
+      const endLine = Math.max(startLine, Number(loc.end_line) || startLine);
+      return {
+        file,
+        repoPath,
+        startLine,
+        endLine,
+        rangeText: endLine > startLine ? `${file}:${startLine}-${endLine}` : `${file}:${startLine}`,
+        snippet: loc.snippet || "",
+        label: loc.label || "",
+        fixBefore: loc.fix_before ?? null,
+        fixAfter: loc.fix_after ?? null,
+        fixDiff: findingFixDiff(loc),
+      };
+    });
+    return {
+      id: String(f.id || ""),
+      title: String(f.title || ""),
+      description: String(f.description || ""),
+      impact: String(f.impact || ""),
+      target: String(f.target || ""),
+      severity,
+      cvss,
+      cvssVector: f.cvss_vector || null,
+      confidence: String(f.confidence || "medium").toLowerCase(),
+      confidenceRationale: f.confidence_rationale || "",
+      counterevidence: f.counterevidence || "",
+      severityChangeConditions: f.severity_change_conditions || "",
+      technicalAnalysis: f.technical_analysis || "",
+      remediationSteps: f.remediation_steps || "",
+      assumptions: f.assumptions || "",
+      pocDescription: f.poc_description || "",
+      pocHandle: f.poc_handle || null,
+      fixEffort: f.fix_effort || null,
+      fixVerification: f.fix_verification || "",
+      endpoint: f.endpoint || null,
+      method: f.method || null,
+      cve: f.cve || null,
+      cwe: f.cwe || null,
+      codeLocations,
+      httpExchanges: (f.http_exchanges || []).map(String),
+      evidenceIds,
+      evidence: evidenceIds.map((id) => evById.get(id)).filter(Boolean).map(mapEv),
+      asset: f.asset || null,
+      claim: f.claim || null,
+      fingerprint: f.fingerprint || null,
+      status,
+      withdrawnReason: f.withdrawn_reason || "",
+      recordedBy: f.recorded_by || null,
+      updatedBy: f.updated_by || null,
+      revisions: Array.isArray(f.revisions) ? f.revisions : [],
+    };
+  });
+  mappedFindings.sort((a, b) => (SEVERITY_RANK[a.severity] ?? 9) - (SEVERITY_RANK[b.severity] ?? 9) || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
+  const activeFindings = mappedFindings.filter((f) => f.status === "active");
+  const withdrawnFindings = mappedFindings.filter((f) => f.status === "withdrawn");
+  const severityCounts = { critical: 0, high: 0, medium: 0, low: 0, info: 0 };
+  for (const f of activeFindings) severityCounts[f.severity] = (severityCounts[f.severity] || 0) + 1;
+
+  const coverageCounts = { reported: 0, no_issue_found: 0, ruled_out: 0, not_applicable: 0, needs_follow_up: 0 };
+  const surfaceCoverage = mapValues(src.surface_coverage).map((c) => {
+    const outcome = String(c.outcome || "needs_follow_up");
+    if (outcome in coverageCounts) coverageCounts[outcome]++;
+    const evidenceIds = (c.evidence || []).map(String);
+    return {
+      id: String(c.id || ""),
+      surface: String(c.surface || ""),
+      riskArea: String(c.risk_area || ""),
+      asset: c.asset || null,
+      outcome,
+      outcomeLabel: SURFACE_OUTCOME_LABELS[outcome] || outcome.replace(/_/g, " "),
+      control: c.control || "",
+      location: c.location || "",
+      reason: c.reason || "",
+      evidenceIds,
+      evidence: evidenceIds.map((id) => evById.get(id)).filter(Boolean).map(mapEv),
+      recordedBy: c.recorded_by || null,
+      updatedBy: c.updated_by || null,
+      historyCount: Array.isArray(c.history) ? c.history.length : 0,
+    };
+  });
+  surfaceCoverage.sort((a, b) => a.surface.localeCompare(b.surface) || a.riskArea.localeCompare(b.riskArea) || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
+
+  const crashes = mapValues(src.crashes).map((cr) => {
+    const sig = cr.signature || {};
+    const frames = (sig.frames || []).map((fr, idx) => ({
+      function: String(fr.function || "?"),
+      file: String(fr.file || "?"),
+      line: idx === 0 && Number.isFinite(fr.line) ? fr.line : null,
+    }));
+    const top = frames[0] ? `${frames[0].function} (${frames[0].file}${frames[0].line ? ":" + frames[0].line : ""})` : sig.sanitizer || cr.id;
+    return {
+      id: String(cr.id || ""),
+      sanitizer: String(sig.sanitizer || "crash"),
+      frames,
+      topFrame: top,
+      count: Number(cr.count) || 1,
+      attempts: (cr.attempts || []).map((at) => ({
+        vector: String(at.vector || ""),
+        summary: String(at.summary || ""),
+        evidenceIds: (at.evidence || []).map(String),
+      })),
+    };
+  });
+
+  const assets = mapValues(src.assets).map((a) => ({
+    id: String(a.id || ""),
+    kind: String(a.kind || "host"),
+    locator: String(a.locator || ""),
+    mandatory: a.mandatory !== false,
+    parent: a.parent || null,
+    coverageStatus: (a.coverage && a.coverage.status) || "untested",
+    coverageReason: (a.coverage && a.coverage.reason) || "",
+    evidenceIds: (a.evidence || []).map(String),
+  }));
+
+  // Credentials expose handles ONLY — never secret material.
+  const credentials = mapValues(src.credentials).map((cr) => {
+    const inp = cr.input || cr;
+    return {
+      id: String(cr.id || ""),
+      asset: String(inp.asset || ""),
+      principal: String(inp.principal || ""),
+      secretHandle: String(inp.secret_handle || ""),
+      evidenceIds: (inp.evidence || []).map(String),
+    };
+  });
+
+  const footholds = mapValues(src.footholds).map((fh) => {
+    const inp = fh.input || fh;
+    return {
+      id: String(fh.id || ""),
+      asset: String(inp.asset || ""),
+      principal: String(inp.principal || ""),
+      access: String(inp.access || ""),
+      evidenceIds: (inp.evidence || []).map(String),
+    };
+  });
+
+  const blocked = mapValues(src.blocked).map((bl) => ({
+    target: String(bl.target || ""),
+    conditions: (bl.conditions || []).map((c) => `${c.kind}:${c.value}`),
+  }));
+
+  const hasAny = activeFindings.length > 0
+    || withdrawnFindings.length > 0
+    || surfaceCoverage.length > 0
+    || crashes.length > 0
+    || assets.length > 0
+    || credentials.length > 0
+    || footholds.length > 0
+    || blocked.length > 0;
+
+  return {
+    activeFindings,
+    withdrawnFindings,
+    totalFindings: mappedFindings.length,
+    severityCounts,
+    surfaceCoverage,
+    coverageCounts,
+    crashes,
+    assets,
+    credentials,
+    footholds,
+    blocked,
+    hasAny,
+  };
+}
+
+/** Filter pills for structured findings in the Evidence tab. */
+export function findingFilters(security) {
+  const sec = security || {};
+  const active = sec.activeFindings || [];
+  const withdrawn = sec.withdrawnFindings || [];
+  const counts = sec.severityCounts || {};
+  const out = [{ key: "active", label: `Active ${active.length}`, count: active.length }];
+  for (const sev of SEVERITY_ORDER) {
+    if ((counts[sev] || 0) > 0) out.push({ key: sev, label: `${sev[0].toUpperCase() + sev.slice(1)} ${counts[sev]}`, count: counts[sev] });
+  }
+  if (withdrawn.length > 0) out.push({ key: "withdrawn", label: `Withdrawn ${withdrawn.length}`, count: withdrawn.length });
+  return out;
+}
+
+/** Return the findings matching `filterKey` (`active`, `critical`..`info`, `withdrawn`, or `all`). */
+export function filterFindings(security, filterKey = "active") {
+  const sec = security || {};
+  const active = sec.activeFindings || [];
+  const withdrawn = sec.withdrawnFindings || [];
+  if (filterKey === "all") return [...active, ...withdrawn];
+  if (filterKey === "withdrawn") return withdrawn;
+  if (SEVERITY_ORDER.includes(filterKey)) return active.filter((f) => f.severity === filterKey);
+  return active;
+}
+
 export function ledgerModel(view) {
   const s = (view && view.state) || {};
   const evById = new Map((s.evidence || []).map((e) => [e.id, e]));
   const range = (e) => (Array.isArray(e.lines) && e.lines[0] >= 1 && e.lines[1] >= e.lines[0] ? [e.lines[0], e.lines[1]] : null);
   const lines = (e) => (range(e) ? sourceRangeWords(...range(e)) : "");
+  const mapEv = (e) => ({
+    id: e.id,
+    supports: !!e.supports,
+    kind: e.kind,
+    attested: !!e.attested,
+    quote: e.quote || "",
+    blob: e.blob || null,
+    range: range(e),
+    lines: lines(e),
+    note: e.note || "",
+    call_id: e.call_id,
+    session: e.session || null,
+  });
+  const security = projectSecurity(s.security, evById, mapEv);
   const n = (view && view.skipped) || 0;
   const ahead = (view && view.ahead_of_head) || 0;
   const notices = [];
@@ -2289,7 +2751,7 @@ export function ledgerModel(view) {
   if (ahead > 0) notices.push(`${ahead} ledger ${ahead === 1 ? "entry is" : "entries are"} not vouched for by the ledger's head record, so removing ${ahead === 1 ? "it" : "them"} would go unnoticed.`);
   return {
     notices,
-    empty: !s.entries,
+    empty: !s.entries && !security.hasAny,
     goal: s.goal || null,
     constraints: (s.constraints || []).map((c) => ({ id: c.id, text: c.text, retired: c.retired || null })),
     approvals: (s.approvals || []).map((a) => ({ id: a.id, text: a.text, scope: a.scope || "", usedFor: a.used_for || null })),
@@ -2300,19 +2762,7 @@ export function ledgerModel(view) {
       status: c.status,
       note: c.note || "",
       assets: (c.assets || []).map(String),
-      evidence: (c.evidence || []).map((id) => evById.get(id)).filter(Boolean).map((e) => ({
-        id: e.id,
-        supports: !!e.supports,
-        kind: e.kind,
-        attested: !!e.attested,
-        quote: e.quote || "",
-        blob: e.blob || null,
-        range: range(e),
-        lines: lines(e),
-        note: e.note || "",
-        call_id: e.call_id,
-        session: e.session || null,
-      })),
+      evidence: (c.evidence || []).map((id) => evById.get(id)).filter(Boolean).map(mapEv),
     })),
     obligations: (s.obligations || []).filter((o) => o.outcome === null || o.outcome === undefined).map((o) => ({ id: o.id, kind: o.kind, text: o.text })),
     decisions: (s.decisions || []).map((d) => ({ id: d.id, text: d.text, reason: d.reason })),
@@ -2320,6 +2770,7 @@ export function ledgerModel(view) {
     questions: (s.questions || []).map((q) => ({ id: q.id, text: q.text, blocking: !!q.blocking, answer: q.answer ?? null })),
     scope: grantedHosts(s.scope_grants),
     outcome: outcomeOf(s),
+    security,
   };
 }
 
@@ -2582,18 +3033,45 @@ export function packNote(pack) {
   return pack && pack.description ? String(pack.description).trim() : "";
 }
 
-/** Detailed Pack + Role metadata for the New mission form: pack description, selected role description, flags, and open-network warning. */
+/** Detailed Pack + Role metadata for the New mission form: pack description, selected role description, tools/may_spawn preview, flags, and open-network warning. */
 export function packRoleSummary(pack, roleName = "", daemonNetwork = "") {
   const desc = packNote(pack);
   const role = pack && Array.isArray(pack.roles) ? pack.roles.find((r) => r && r.name === roleName) : null;
   const roleDesc = role && role.description ? String(role.description).trim() : "";
+  const tools = role && Array.isArray(role.tools) ? role.tools.map(String).filter(Boolean) : [];
+  const maySpawn = role && Array.isArray(role.may_spawn) ? role.may_spawn.map(String).filter(Boolean) : [];
+  const verifier = role && typeof role.verifier === "string" && role.verifier ? role.verifier : null;
+  const readOnly = !!(role && role.read_only);
   const flags = [];
   if (pack && pack.intercept) flags.push("MITM proxy intercept");
   if (pack && pack.requires_restricted_network) flags.push("Requires restricted network");
+  if (readOnly) flags.push("Read-only workspace");
   const warning = pack && pack.requires_restricted_network && daemonNetwork === "open"
     ? "This pack requires a restricted network mode (allowlist or deny_all), but the daemon is running in open mode — starting a mission will be refused until config.network.mode is restricted."
     : null;
-  return { desc, roleDesc, flags, warning };
+  return { desc, roleDesc, tools, maySpawn, verifier, readOnly, flags, warning };
+}
+
+/** Git cleanliness indicator for `#picker` and `#new-form` (`DirsView.git`). */
+export function workspaceGitWarning(git, { readOnly = false } = {}) {
+  if (!git || typeof git !== "object") return null;
+  const branch = typeof git.branch === "string" && git.branch ? git.branch : null;
+  if (!git.dirty) {
+    return {
+      dirty: false,
+      branch,
+      text: branch ? `Git worktree clean (${branch}).` : "Git worktree clean.",
+    };
+  }
+  const n = Number(git.changed) || 1;
+  const countText = `${n} uncommitted ${n === 1 ? "change" : "changes"}`;
+  const suffix = readOnly ? " (this role is read-only)." : " — write tools in this mission will edit in place unless child copies are used.";
+  return {
+    dirty: true,
+    changed: n,
+    branch,
+    text: `Dirty git worktree${branch ? ` (${branch})` : ""}: ${countText}${suffix}`,
+  };
 }
 
 /** Map pasted session ids (`s-...`) to their mission ids when known in `sessionsById`, leaving valid mission ids intact. */
@@ -2658,8 +3136,39 @@ export function buildNewSession(form) {
   if (target && credsProfiles.length) body.creds_profiles = credsProfiles;
   // `core` is the daemon's default pack: a core mission's body names none.
   if (form.pack && form.pack !== "core") body.pack = String(form.pack);
-  // Only a role that starts agents has an agents' model: the choice for every role goes with it, before its first agent.
-  if (form.agentModel && form.startsAgents) body.role_models = { "*": form.agentModel };
+  // Only a role that starts agents has agent models: `*` applies to every role, plus optional per-role overrides.
+  if (form.startsAgents) {
+    const roleModels = {};
+    if (form.agentModel) roleModels["*"] = String(form.agentModel);
+    if (form.roleModels && typeof form.roleModels === "object") {
+      for (const [rName, prof] of Object.entries(form.roleModels)) {
+        const k = String(rName || "").trim();
+        const v = String(prof || "").trim();
+        if (k && v) roleModels[k] = v;
+      }
+    }
+    if (Object.keys(roleModels).length > 0) body.role_models = roleModels;
+  }
+  const parseBudgetField = (raw, label) => {
+    const s = String(raw ?? "").trim();
+    if (!s) return { value: null };
+    if (!/^\d+$/.test(s)) return { error: `${label} must be a positive whole number.` };
+    const n = Number(s);
+    if (!Number.isSafeInteger(n) || n < 1) return { error: `${label} must be at least 1.` };
+    return { value: n };
+  };
+  const stepsB = parseBudgetField(form.maxSteps, "Max steps");
+  if (stepsB.error) return { error: stepsB.error };
+  const minsB = parseBudgetField(form.maxMinutes, "Max minutes");
+  if (minsB.error) return { error: minsB.error };
+  if (stepsB.value !== null || minsB.value !== null) {
+    const budget = {};
+    if (stepsB.value !== null) budget.max_steps = stepsB.value;
+    if (minsB.value !== null) budget.max_minutes = minsB.value;
+    body.budget = budget;
+  }
+  if (form.intercept === true || form.intercept === "on" || form.intercept === "true") body.intercept = true;
+  else if (form.intercept === false || form.intercept === "off" || form.intercept === "false") body.intercept = false;
   const title = String(form.title || "").trim();
   if (title) body.title = title;
   const prior = [];
@@ -2721,10 +3230,66 @@ export function errorSentence(status, bodyText) {
 
 export const LOST_TOKEN = 'This page is not signed in. Run "ferret open" again.';
 
-/** The login code of a URL fragment (`#code=<hex>`), or null. Anything else in the fragment is not a code. */
+/** Parse `#code=<hex>` or `#code=<hex>&next=/...` into `{ code, next }`, or `null` when invalid. */
+export function loginFromHash(hash) {
+  const m = /^#code=([0-9a-f]{16,128})(?:&next=([^&#]*))?$/.exec(String(hash || ""));
+  if (!m) return null;
+  if (m[2] === undefined) return { code: m[1], next: null };
+  if (!m[2]) return null;
+  let next;
+  try {
+    next = decodeURIComponent(m[2]);
+  } catch {
+    return null;
+  }
+  if (!next.startsWith("/") || next.startsWith("//") || /[\u0000-\u001f\u007f]/.test(next)) return null;
+  return { code: m[1], next };
+}
+
+/** The login code of a URL fragment (`#code=<hex>` or `#code=<hex>&next=/...`), or null. Anything else in the fragment is not a code. */
 export function codeFromHash(hash) {
-  const m = /^#code=([0-9a-f]{16,128})$/.exec(String(hash || ""));
-  return m ? m[1] : null;
+  const parsed = loginFromHash(hash);
+  return parsed ? parsed.code : null;
+}
+
+/** Relative URL for downloading a complete workspace file (`GET /api/sessions/{id}/files/raw?path=...`). */
+export function fileRawUrl(sessionId, relPath) {
+  return `/api/sessions/${encodeURIComponent(String(sessionId || ""))}/files/raw?path=${encodeURIComponent(String(relPath || ""))}`;
+}
+
+/** Relative URL for exporting a mission's security advisory (`GET /api/missions/{id}/advisory.md`). */
+export function advisoryUrl(missionId, { format = "ghsa", finding = "", all = false, sanitize = true } = {}) {
+  const params = [];
+  if (format && format !== "ghsa") params.push(`format=${encodeURIComponent(format)}`);
+  if (finding) params.push(`finding=${encodeURIComponent(finding)}`);
+  if (all) params.push("all=true");
+  if (sanitize === false) params.push("sanitize=false");
+  const qs = params.length ? `?${params.join("&")}` : "";
+  return `/api/missions/${encodeURIComponent(String(missionId || ""))}/advisory.md${qs}`;
+}
+
+const SCOPE_IMPORT_FORMATS = new Set(["auto", "hackerone", "bugcrowd", "intigriti", "yeswehack", "burp"]);
+
+/** Build `{ body }` or `{ error }` for `POST /api/targets/{name}/import-scope`. */
+export function scopeImportBody(format, payload) {
+  const fmt = String(format || "auto").trim().toLowerCase();
+  if (!SCOPE_IMPORT_FORMATS.has(fmt)) return { error: `Unsupported scope format "${fmt}".` };
+  const text = String(payload ?? "");
+  if (!text.trim()) return { error: "Select a scope file or paste scope JSON/CSV first." };
+  return { body: { format: fmt, payload: text } };
+}
+
+/** Human-readable receipt for `ScopeImportResult`. */
+export function formatScopeImport(res) {
+  if (!res || typeof res !== "object") return "Imported scope.";
+  const fmt = res.format ? ` (${res.format})` : "";
+  const addedScope = Number(res.added_scope) || 0;
+  const totalScope = Number(res.total_scope) || 0;
+  const addedEx = Number(res.added_exclude) || 0;
+  const totalEx = Number(res.total_exclude) || 0;
+  const notes = Array.isArray(res.notes) ? res.notes.filter((n) => typeof n === "string" && n.trim()) : [];
+  const head = `Imported${fmt}: +${addedScope} in-scope (${totalScope} total), +${addedEx} out-of-scope (${totalEx} total).`;
+  return notes.length ? `${head} ${notes.join(" · ")}` : head;
 }
 
 /** Milliseconds to wait before reconnecting a dropped stream: 1 s, doubling, at most 15 s. */
@@ -3771,10 +4336,10 @@ export function sendStateText({ loaded = true, seat = null, message = null } = {
 // ---------------------------------------------------------------------------------------------
 // Pass 2: prose, switcher, quiet indicator, endings and notifications, agents, find, progress, inbox triage
 
-function safeHttpUrl(raw) {
+function safeHttpLink(raw) {
   try {
     const u = new URL(String(raw));
-    if (u.protocol === "http:" || u.protocol === "https:") return u.href;
+    if (u.protocol === "http:" || u.protocol === "https:") return { href: u.href, host: u.host };
   } catch { /* invalid URL stays literal */ }
   return null;
 }
@@ -3807,7 +4372,7 @@ const HR_LINE = /^\s*(?:-{3,}|_{3,}|\*{3,})\s*$/;
  * | {type:"hr"}
  * | {type:"table", headers: inline[], rows: inline[][]}
  * | {type:"pre", text}
- * `inline` is a list of {type:"text"|"strong"|"em"|"code", text} or {type:"a", text, href}.
+ * `inline` is a list of {type:"text"|"strong"|"em"|"code", text} or {type:"link", text, href, host} (inert external link, never an anchor).
  * Nothing here is HTML: the caller makes elements and text nodes.
  */
 export function proseTree(text) {
@@ -3830,8 +4395,8 @@ export function proseTree(text) {
       } else if (raw.startsWith("**")) {
         parts.push({ type: "strong", text: raw.slice(2, -2) });
       } else if (raw.startsWith("[")) {
-        const href = safeHttpUrl(m[3]);
-        if (href) parts.push({ type: "a", text: m[2], href });
+        const link = safeHttpLink(m[3]);
+        if (link) parts.push({ type: "link", text: m[2], href: link.href, host: link.host });
         else pushText(parts, raw);
       } else {
         const prevCh = m.index > 0 ? value[m.index - 1] : "";
@@ -4309,6 +4874,102 @@ export function spawnSeqs(blocks) {
   const m = new Map();
   for (const b of blocks || []) if (b && b.kind === "child_spawned" && b.child) m.set(b.child, b.seq);
   return m;
+}
+
+/** Map child session id -> spawn mode (`fork` or `fresh`) from `child_spawned` blocks. */
+export function spawnModes(blocks) {
+  const m = new Map();
+  for (const b of blocks || []) {
+    if (b && b.kind === "child_spawned" && b.child && typeof b.mode === "string" && b.mode) m.set(b.child, b.mode);
+  }
+  return m;
+}
+
+/**
+ * Hierarchical parent → child spawn tree for the Agents tab (`Spawn tree` view).
+ * Roots come first (in creation order), followed recursively by each parent's children in creation order.
+ */
+export function agentTree(store, inbox, missionId, opts = {}) {
+  const now = Number.isFinite(opts.now) ? opts.now : Date.now();
+  const activity = opts.activity instanceof Map ? opts.activity : new Map();
+  const groupLabels = new Map(AGENT_GROUPS);
+  const members = [...store.byId.values()].filter((s) => (s.mission || s.id) === missionId);
+  const ids = new Set(members.map((s) => s.id));
+  const ordered = members.slice().sort((a, b) => (Number(a.created_ms) || 0) - (Number(b.created_ms) || 0) || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
+  const childrenByParent = new Map();
+  const roots = [];
+  for (const info of ordered) {
+    const pid = info.parent && ids.has(info.parent) && info.parent !== info.id ? info.parent : null;
+    if (!pid) {
+      roots.push(info);
+    } else {
+      if (!childrenByParent.has(pid)) childrenByParent.set(pid, []);
+      childrenByParent.get(pid).push(info);
+    }
+  }
+  let running = 0;
+  for (const info of members) {
+    if (info.status && info.status.phase === "running") running++;
+  }
+  const rows = [];
+  const visited = new Set();
+  const visit = (info, ancestors, isLastSibling) => {
+    if (visited.has(info.id)) return;
+    visited.add(info.id);
+    const st = info.status || {};
+    const attention = attentionFor(inbox, info.id);
+    const waiting = waitingFor(inbox, [info.id]);
+    const statusGroup = st.phase === "ended" ? "ended" : attention.blocking > 0 ? "needs_you" : st.phase === "running" ? "running" : st.last_end === "waiting" ? "waiting" : "idle";
+    const depth = ancestors.length;
+    const a = activity.get(info.id);
+    const recordedMs = a && Number.isFinite(a.ts) ? a.ts : null;
+    const when = recordedMs === null ? null : age(now, recordedMs);
+    const kids = childrenByParent.get(info.id) || [];
+    const spawnMode = (opts.modes && opts.modes.get(info.id)) || (info.forked ? "fork" : "");
+    rows.push({
+      id: info.id,
+      info,
+      parentId: ancestors.length ? ancestors[ancestors.length - 1].id : null,
+      depth,
+      indent: Math.min(depth, 5),
+      crumbs: depth > 5 ? ancestors.map((p) => p.title || p.id) : [],
+      isLastSibling,
+      childCount: kids.length,
+      spawnMode,
+      statusGroup,
+      statusLabel: groupLabels.get(statusGroup) || statusGroup,
+      title: info.title || info.id,
+      role: info.role || "session",
+      roleLine: `${info.role || "session"} · ${info.profile || "?"}`,
+      mark: rowMark(info, attention),
+      step: Number(st.step) || 0,
+      ageText: when === null ? null : when === "now" ? "just now" : `${when} ago`,
+      recordedMs,
+      quiet: quietFor(info, a, now, opts.since),
+      generated: st.completion_tokens_total > 0 ? `${tokens(st.completion_tokens_total)} generated` : "",
+      outcome: st.phase === "ended" ? (st.outcome ? outcomeWords(st.outcome) : "ended") : "",
+      waiting: waitingReason(waiting, now),
+      score: (opts.score && opts.score.bySession.get(info.id)) || null,
+      spawnSeq: opts.spawns && opts.spawns.has(info.id) ? opts.spawns.get(info.id) : null,
+    });
+    const nextAncestors = [...ancestors, info];
+    for (let i = 0; i < kids.length; i++) {
+      visit(kids[i], nextAncestors, i === kids.length - 1);
+    }
+  };
+  for (let i = 0; i < roots.length; i++) {
+    visit(roots[i], [], i === roots.length - 1);
+  }
+  // Any disconnected cycle fallbacks in creation order so no session is ever dropped.
+  for (const info of ordered) {
+    if (!visited.has(info.id)) visit(info, [], true);
+  }
+  const agents = members.filter((s) => s.parent).length;
+  const agentsRunning = members.filter((s) => s.parent && s.status && s.status.phase === "running").length;
+  const leadRunning = running - agentsRunning > 0;
+  const summary = agents === 0 ? "No agents yet" + (leadRunning ? " · the lead is running" : "")
+    : count(agents, "agent") + (agentsRunning ? ` · ${agentsRunning} running` : "") + (leadRunning ? " · the lead is running" : "");
+  return { rows, total: members.length, running, agents, agentsRunning, summary, badge: running ? `${running} running` : "" };
 }
 
 /**
@@ -6296,8 +6957,8 @@ export function switcherActions(query, { targetsSupported = false, inSession = f
 export function classifyAuthInput(raw) {
   const s = String(raw ?? "").trim();
   if (!s) return { error: "Paste a login URL, login code, or access token." };
-  const fromHash = codeFromHash(s.includes("#") ? s.slice(s.indexOf("#")) : "#" + s);
-  if (fromHash) return { kind: "code", value: fromHash };
+  const parsed = loginFromHash(s.includes("#") ? s.slice(s.indexOf("#")) : "#" + s);
+  if (parsed) return parsed.next ? { kind: "code", value: parsed.code, next: parsed.next } : { kind: "code", value: parsed.code };
   // A standalone hex code from `ferret open` / web-session redemption vs an arbitrary bearer token.
   // Login codes minted by the daemon are lowercase hex (32-64 chars); bearer tokens may be hex too,
   // so try redeeming hex strings as login codes first and fall back to bearer test if 401.

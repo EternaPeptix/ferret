@@ -217,6 +217,48 @@ pub struct DirsView {
     /// Folders that were left out because of the cap.
     #[serde(default)]
     pub more: u64,
+    /// Read-only git working-tree cleanliness when `path` lies inside a git worktree (`None` otherwise).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub git: Option<GitDirStatus>,
+}
+
+/// Lightweight read-only git status of a folder (`DirsView.git`); never lists file names or contents.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GitDirStatus {
+    /// True when `git status --porcelain=v1` reports at least one modified, staged, or untracked path.
+    pub dirty: bool,
+    /// Count of changed/untracked entries reported by `git status --porcelain=v1`.
+    #[serde(default)]
+    pub changed: u64,
+    /// Current branch name when on a branch (`None` when detached or unknown).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub branch: Option<String>,
+}
+
+/// Enriched `GET /api/packs` role view: [`ferret_agent::runtime::RoleView`] plus tool and child-role capabilities.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PackRoleDetailView {
+    #[serde(flatten)]
+    pub role: ferret_agent::runtime::RoleView,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tools: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub may_spawn: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub verifier: Option<String>,
+    #[serde(default)]
+    pub read_only: bool,
+}
+
+/// Enriched `GET /api/packs` pack view.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PackDetailView {
+    pub name: String,
+    pub description: String,
+    pub default_role: String,
+    pub intercept: bool,
+    pub requires_restricted_network: bool,
+    pub roles: Vec<PackRoleDetailView>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

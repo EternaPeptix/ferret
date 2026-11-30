@@ -4441,8 +4441,9 @@ test("proseTree renders tables, blockquotes, hr, heading levels, italics and saf
   assert.deepEqual(blocks[3].rows[0][1], [{ type: "strong", text: "ok" }]);
   assert.deepEqual(blocks[3].rows[1][0], [{ type: "text", text: "b|c.test" }]);
   assert.deepEqual(blocks[3].rows[1][1], [{ type: "em", text: "warn" }]);
-  assert.ok(blocks[4].inline.some((p) => p.type === "a" && p.href === "https://example.com/a" && p.text === "docs"));
-  assert.ok(!blocks[4].inline.some((p) => p.type === "a" && /javascript:/i.test(p.href)), "javascript: links stay inert text");
+  assert.ok(blocks[4].inline.some((p) => p.type === "link" && p.href === "https://example.com/a" && p.host === "example.com" && p.text === "docs"));
+  assert.ok(!blocks[4].inline.some((p) => p.type === "a"), "proseTree never emits clickable anchor nodes");
+  assert.ok(!blocks[4].inline.some((p) => p.type === "link" && /javascript:/i.test(p.href)), "javascript: links stay inert text");
   assert.ok(blocks[4].inline.some((p) => p.type === "text" && p.text.includes("[bad](javascript:alert(1))")));
   const pInline = blocks[6].inline;
   assert.ok(pInline.some((p) => p.type === "text" && p.text.includes("snake_case_name") && p.text.includes("2*3*4")));
@@ -5129,4 +5130,274 @@ test("GUI zoom scaling: layoutQueries, clampInspectorWidth, and zoom-resilient C
     assert.ok(depth >= 0, "unexpected closing brace in style.css");
   }
   assert.equal(depth, 0, "unclosed brace in style.css");
+});
+
+test("ledgerModel projects LedgerState.security, findingFixDiff, filters, evidenceBadge, and missionOverview.security", () => {
+  const state = {
+    entries: 5,
+    claims: [],
+    evidence: [
+      { id: "e1", supports: true, kind: "execution", attested: true, quote: "HTTP/1.1 200 OK", blob: "ab".repeat(32), lines: [1, 4], session: "s-web", call_id: "c1" },
+    ],
+    security: {
+      assets: {
+        "as-1": { id: "as-1", kind: "host", locator: "api.acme.test", mandatory: true, coverage: { status: "tested", evidence: ["e1"] }, evidence: ["e1"] },
+      },
+      credentials: {
+        "cr-1": { id: "cr-1", input: { asset: "as-1", principal: "alice", secret_handle: "cred:alice_jwt", evidence: ["e1"] } },
+      },
+      footholds: {
+        "fh-1": { id: "fh-1", input: { asset: "as-1", principal: "alice", access: "admin read", evidence: ["e1"] } },
+      },
+      blocked: {
+        "admin.acme.test": { target: "admin.acme.test", conditions: [{ kind: "auth", value: "vpn" }] },
+      },
+      crashes: {
+        "cs-1": {
+          id: "cs-1",
+          signature: { sanitizer: "ASAN: heap-buffer-overflow", frames: [{ function: "parse_hdr", file: "src/http.c", line: 44 }], outcome: "crash" },
+          attempts: [{ vector: "seed-1", summary: "4B overread", evidence: ["e1"] }],
+          count: 2,
+        },
+      },
+      surface_coverage: {
+        "cv-1": { id: "cv-1", surface: "GET /v2/users/{id}", risk_area: "idor", outcome: "reported", evidence: ["e1"], recorded_by: "s-web", updated_by: "s-web" },
+        "cv-2": { id: "cv-2", surface: "POST /login", risk_area: "sqli", outcome: "ruled_out", control: "prepared statements", location: "src/auth.rs:42", evidence: ["e1"], recorded_by: "s-web", updated_by: "s-web" },
+      },
+      findings: {
+        "fn-high": {
+          id: "fn-high",
+          title: "IDOR in user profile endpoint",
+          description: "Low-priv caller reads admin profile.",
+          impact: "Cross-tenant PII exposure.",
+          target: "https://api.acme.test",
+          endpoint: "/v2/users/2",
+          method: "GET",
+          severity: "high",
+          cvss: 8.2,
+          cwe: "CWE-639",
+          confidence: "high",
+          counterevidence: "Checked public profile flag.",
+          severity_change_conditions: "Critical if write is also permitted.",
+          poc_handle: "out:0123456789abcdef",
+          http_exchanges: ["ex-1"],
+          code_locations: [
+            { file: "src/users.rs", start_line: 18, end_line: 20, fix_before: "let user = db.get(id)?;", fix_after: "let user = db.get_owned(caller, id)?;" },
+            { file: "../outside.rs", start_line: 1, end_line: 1 },
+          ],
+          evidence: ["e1"],
+          status: "active",
+        },
+        "fn-withdrawn": {
+          id: "fn-withdrawn",
+          title: "Benign CORS header",
+          description: "Public catalog endpoint.",
+          impact: "None.",
+          target: "https://api.acme.test",
+          severity: "low",
+          confidence: "low",
+          counterevidence: "No credentials.",
+          severity_change_conditions: "N/A",
+          evidence: ["e1"],
+          status: "withdrawn",
+          withdrawn_reason: "Public endpoint.",
+        },
+      },
+    },
+  };
+
+  const model = C.ledgerModel({ state });
+  assert.equal(model.security.hasAny, true);
+  assert.equal(model.security.activeFindings.length, 1);
+  assert.equal(model.security.withdrawnFindings.length, 1);
+  assert.equal(model.security.severityCounts.high, 1);
+  assert.equal(model.security.activeFindings[0].cvss, "8.2");
+  assert.equal(model.security.activeFindings[0].codeLocations[0].repoPath, "src/users.rs");
+  assert.equal(model.security.activeFindings[0].codeLocations[1].repoPath, null, "traversal path is rejected for repo viewer");
+  assert.match(model.security.activeFindings[0].codeLocations[0].fixDiff, /--- a\/src\/users\.rs[\s\S]*-let user = db\.get\(id\)\?;[\s\S]*\+let user = db\.get_owned\(caller, id\)\?;/);
+  assert.equal(model.security.credentials[0].secretHandle, "cred:alice_jwt");
+  assert.equal(model.security.surfaceCoverage.length, 2);
+  assert.equal(model.security.coverageCounts.reported, 1);
+  assert.equal(model.security.coverageCounts.ruled_out, 1);
+
+  const filters = C.findingFilters(model.security);
+  assert.deepEqual(filters.map((f) => f.key), ["active", "high", "withdrawn"]);
+  assert.equal(C.filterFindings(model.security, "active").length, 1);
+  assert.equal(C.filterFindings(model.security, "withdrawn").length, 1);
+  assert.equal(C.filterFindings(model.security, "critical").length, 0);
+
+  // #evidence-count unhidden when findings exist even with 0 prose claims!
+  const badge = C.evidenceBadge(state);
+  assert.equal(badge.hidden, false);
+  assert.equal(badge.text, "1 finding");
+  const bothBadge = C.evidenceBadge({ ...state, claims: [{ id: "c1", status: "open", text: "x" }] });
+  assert.equal(bothBadge.text, "1 finding · 1 open");
+  assert.equal(C.evidenceBadge({ entries: 0, claims: [] }).hidden, true);
+
+  const ov = C.missionOverview([], state, []);
+  assert.equal(ov.security.findingsActive, 1);
+  assert.equal(ov.security.findingsCriticalHigh, 1);
+  assert.match(ov.security.summary, /1 finding \(1 high\) · 2 surfaces covered · 1 crash · 1 foothold · 1 blocked/);
+});
+
+test("loginFromHash, codeFromHash, and app.js signIn() support #code=<hex>&next=/... and distinguish 403 Origin from 401", async (t) => {
+  const code = "0123456789abcdef0123456789abcdef";
+  assert.deepEqual(C.loginFromHash("#code=" + code), { code, next: null });
+  assert.deepEqual(C.loginFromHash("#code=" + code + "&next=/s/s-audit/evidence"), { code, next: "/s/s-audit/evidence" });
+  assert.deepEqual(C.loginFromHash("#code=" + code + "&next=" + encodeURIComponent("/t/acme")), { code, next: "/t/acme" });
+  assert.equal(C.codeFromHash("#code=" + code + "&next=/s/s-1"), code);
+  assert.deepEqual(C.classifyAuthInput("http://127.0.0.1:7878/#code=" + code + "&next=/s/s-1"), { kind: "code", value: code, next: "/s/s-1" });
+
+  // Protocol-relative, external URLs, empty next, or unknown params must be rejected.
+  for (const bad of [
+    "#code=" + code + "&next=",
+    "#code=" + code + "&next=//evil.example",
+    "#code=" + code + "&next=https://evil.example",
+    "#code=" + code + "&next=%2F%2Fevil.example",
+    "#code=" + code + "&next=/ok\nheader",
+    "#code=" + code + "&x=1",
+  ]) {
+    assert.equal(C.loginFromHash(bad), null, bad);
+    assert.equal(C.codeFromHash(bad), null, bad);
+  }
+
+  // Verify app.js 1) replaceStates onto #<next> on 200 login, and 2) never sets "ferret · not signed in" on HTTP 403.
+  let replacedUrl = null;
+  const makeNode = (id) => ({
+    id, hidden: true, textContent: "", value: "", dataset: {}, inert: false,
+    classList: { toggle() {}, contains: () => false, add() {}, remove() {} },
+    style: { setProperty() {} },
+    addEventListener() {}, focus() {}, setAttribute() {}, removeAttribute() {}, append() {}, replaceChildren() {}, querySelector: () => null, querySelectorAll: () => [],
+  });
+  const baseIds = ["auth-overlay", "auth-overlay-title", "auth-overlay-reason", "auth-overlay-error", "auth-overlay-form", "auth-overlay-input", "auth-overlay-toggle", "auth-overlay-submit", "auth-overlay-retry", "left", "mid", "right"];
+  const nodes403 = new Map(baseIds.map((id) => [id, makeNode(id)]));
+  const fake403 = {
+    document: {
+      title: "ferret",
+      getElementById: (id) => nodes403.get(id) || null,
+      querySelectorAll: () => [],
+      createElement: (tag) => ({ tag, kids: [], append(...k) { this.kids.push(...k); }, setAttribute() {} }),
+      createTextNode: (text) => ({ textContent: text }),
+      body: { classList: { add() {}, toggle() {}, contains: () => false }, replaceChildren() {} },
+    },
+    window: { addEventListener() {} },
+    location: { hash: "#code=" + code + "&next=/s/s-1", pathname: "/", search: "", reload() {} },
+    history: { replaceState: (_s, _t, u) => { replacedUrl = u; } },
+    matchMedia: () => ({ matches: false, addEventListener() {} }),
+    sessionStorage: { getItem: () => null, setItem() {}, removeItem() {} },
+    fetch: async () => ({ ok: false, status: 403, text: async () => '{"error":"Origin not allowed"}' }),
+  };
+  for (const [name, value] of Object.entries(fake403)) {
+    const before = Object.getOwnPropertyDescriptor(globalThis, name);
+    Object.defineProperty(globalThis, name, { value, configurable: true, writable: true });
+    t.after(() => (before ? Object.defineProperty(globalThis, name, before) : delete globalThis[name]));
+  }
+  await import("./app.js?page=origin-403-check");
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.notEqual(globalThis.document.title, "ferret · not signed in", "403 must never trigger ferret-desk sign-out KVO loop");
+  assert.equal(globalThis.document.title, "ferret · origin refused");
+  assert.match(nodes403.get("auth-overlay-title").textContent, /Origin.*403/i);
+  assert.equal(replacedUrl, "/");
+});
+
+test("argsLine formats security, HTTP, oracle, agent, blob, and job tools concisely", () => {
+  assert.equal(
+    C.argsLine("http_send", { request: { method: "post", url: "https://api.acme.test/v2/users" }, as_profile: "alice" }),
+    "POST https://api.acme.test/v2/users (as alice)",
+  );
+  assert.equal(C.argsLine("http_fuzz", { method: "GET", url: "https://api.acme.test/q", payloads: ["a", "b", "c"] }), "GET https://api.acme.test/q (3 payloads)");
+  assert.equal(C.argsLine("http_authz_matrix", { method: "DELETE", url: "https://api.acme.test/u/2", principals: ["anon", "user_a", "admin"] }), "DELETE https://api.acme.test/u/2 [anon, user_a, admin]");
+  assert.equal(C.argsLine("finding_record", { finding: { severity: "critical", cwe: "CWE-89", title: "SQLi in search", endpoint: "/api/search" } }), "[CRITICAL] CWE-89 SQLi in search — /api/search");
+  assert.equal(C.argsLine("coverage_record", { surface: "POST /login", risk_area: "sqli", outcome: "ruled_out" }), "POST /login · sqli → ruled_out");
+  assert.equal(C.argsLine("security_record", { action: "batch", operations: [{}, {}] }), "batch (2 ops)");
+  assert.equal(C.argsLine("oracle_check", { candidate: "out:abcdef012345" }), "out:abcdef012345");
+  assert.equal(C.argsLine("agent_spawn", { role: "prober", mode: "fork", workspace: "copy", brief: { question: "Test /v2/users IDOR" } }), "prober (fork, copy): Test /v2/users IDOR");
+  assert.equal(C.argsLine("agent_fanout", { agents: [{ role: "prober" }, { role: "prober" }, { role: "verifier" }] }), "3 agents (prober, prober, verifier)");
+  assert.equal(C.argsLine("out_read", { handle: "out:abcdef012345", start: 10, end: 40 }), "out:abcdef012345 10–40");
+  assert.equal(C.argsLine("out_grep", { pattern: "admin", handle: "out:abcdef012345" }), "admin in out:abcdef012345");
+  assert.equal(C.argsLine("job_wait", { job: "j7", timeout_s: 30 }), "j7 (30s)");
+  assert.equal(C.argsLine("job_wait", { reason: "awaiting background probers" }), "wait: awaiting background probers");
+});
+
+test("buildNewSession budget/intercept/roleModels, packRoleSummary capabilities, workspaceGitWarning, scopeImport, raw/advisory URLs, and agentTree", () => {
+  const built = C.buildNewSession({
+    workspace: "/w",
+    message: "audit",
+    pack: "webapp",
+    role: "lead",
+    startsAgents: true,
+    agentModel: "fast",
+    roleModels: { prober: "deep", verifier: "" },
+    maxSteps: "80",
+    maxMinutes: "45",
+    intercept: "off",
+  });
+  assert.deepEqual(built.body.budget, { max_steps: 80, max_minutes: 45 });
+  assert.equal(built.body.intercept, false);
+  assert.deepEqual(built.body.role_models, { "*": "fast", prober: "deep" });
+  assert.match(C.buildNewSession({ workspace: "/w", message: "x", maxSteps: "0" }).error, /Max steps/);
+  assert.match(C.buildNewSession({ workspace: "/w", message: "x", maxMinutes: "abc" }).error, /Max minutes/);
+
+  const pack = {
+    name: "webapp",
+    description: "Web pack",
+    intercept: true,
+    requires_restricted_network: false,
+    roles: [{ name: "lead", description: "Lead", tools: ["http_send", "finding_record"], may_spawn: ["prober"], verifier: "verifier", read_only: true }],
+  };
+  const prs = C.packRoleSummary(pack, "lead", "allowlist");
+  assert.deepEqual(prs.tools, ["http_send", "finding_record"]);
+  assert.deepEqual(prs.maySpawn, ["prober"]);
+  assert.equal(prs.verifier, "verifier");
+  assert.equal(prs.readOnly, true);
+  assert.ok(prs.flags.includes("Read-only workspace"));
+
+  assert.equal(C.workspaceGitWarning(null), null);
+  assert.equal(C.workspaceGitWarning({ dirty: false, changed: 0, branch: "main" }).dirty, false);
+  const dirtyWarn = C.workspaceGitWarning({ dirty: true, changed: 4, branch: "feat" });
+  assert.equal(dirtyWarn.dirty, true);
+  assert.match(dirtyWarn.text, /4 uncommitted changes/);
+
+  assert.equal(C.fileRawUrl("s-1", "src/a b.rs"), "/api/sessions/s-1/files/raw?path=src%2Fa%20b.rs");
+  assert.equal(C.advisoryUrl("m-1"), "/api/missions/m-1/advisory.md");
+  assert.equal(C.advisoryUrl("m-1", { format: "asf-plain", finding: "fn-1", all: true, sanitize: false }), "/api/missions/m-1/advisory.md?format=asf-plain&finding=fn-1&all=true&sanitize=false");
+
+  assert.match(C.scopeImportBody("auto", "   ").error, /Select a scope file/);
+  assert.match(C.scopeImportBody("unknown", "{}").error, /Unsupported scope format/);
+  assert.deepEqual(C.scopeImportBody("HackerOne", '{"targets":[]}').body, { format: "hackerone", payload: '{"targets":[]}' });
+  assert.match(C.formatScopeImport({ format: "hackerone", added_scope: 3, total_scope: 5, added_exclude: 1, total_exclude: 2, notes: ["skipped 1 mobile asset"] }), /\+3 in-scope \(5 total\), \+1 out-of-scope \(2 total\).*skipped 1 mobile asset/);
+
+  // agentTree pre-order hierarchy
+  const store = C.createSessionStore();
+  for (const s of [
+    { id: "s-lead", mission: "m-1", parent: null, role: "lead", profile: "p1", created_ms: 100, status: { phase: "running", step: 5 } },
+    { id: "s-c1", mission: "m-1", parent: "s-lead", role: "worker", profile: "p1", created_ms: 200, status: { phase: "running", step: 2 } },
+    { id: "s-c2", mission: "m-1", parent: "s-lead", role: "reviewer", profile: "p1", created_ms: 300, status: { phase: "ended", outcome: "done", step: 4 } },
+    { id: "s-gc1", mission: "m-1", parent: "s-c1", role: "sub", profile: "p1", created_ms: 250, status: { phase: "idle", step: 1 } },
+  ]) C.applySessionEvent(store, s);
+  const modes = C.spawnModes([{ kind: "child_spawned", child: "s-c1", seq: 4, mode: "fork" }]);
+  const tree = C.agentTree(store, C.createInbox(), "m-1", { now: 1000, modes, spawns: new Map([["s-c1", 4]]) });
+  assert.deepEqual(tree.rows.map((r) => [r.id, r.depth, r.isLastSibling, r.childCount]), [
+    ["s-lead", 0, true, 2],
+    ["s-c1", 1, false, 1],
+    ["s-gc1", 2, true, 0],
+    ["s-c2", 1, true, 0],
+  ]);
+  assert.equal(tree.rows[1].spawnMode, "fork");
+});
+
+test("app.js enforces inert prose links, #code=<hex>&next=/... replaceState, full-file viewer download, and EMBEDDED_DESK toast guard", () => {
+  const appSrc = readFileSync(join(here, "app.js"), "utf8");
+  const proseFn = /function prose\(text\)\s*\{[\s\S]*?\n\}/.exec(appSrc);
+  assert.ok(proseFn, "prose(text) exists in app.js");
+  assert.doesNotMatch(proseFn[0], /el\(["']a["']/, "prose() must never create <a> elements for external links");
+  assert.match(proseFn[0], /inert-link/, "prose() renders inert-link spans with copy button");
+  assert.match(proseFn[0], /return linkOutKeys\(root\);/, "prose() links out:<hex> handles across model replies and child reports");
+
+  assert.match(appSrc, /C\.fileRawUrl\(/, "#viewer-download uses full-file GET /api/sessions/{id}/files/raw route");
+  assert.match(appSrc, /C\.advisoryUrl\(/, "Evidence tab wires Export Markdown to /advisory.md");
+  assert.match(appSrc, /\/import-scope/, "scopeEditor wires Import scope JSON… to POST /api/targets/{name}/import-scope");
+  assert.match(appSrc, /if \(!EMBEDDED_DESK\) viewerStatus\(/, "#viewer-download suppresses premature status under EMBEDDED_DESK");
+  assert.match(appSrc, /if \(!EMBEDDED_DESK\) toast\("Downloaded SARIF report\."\)/, "Export SARIF suppresses premature toast under EMBEDDED_DESK");
+  assert.match(appSrc, /if \(!EMBEDDED_DESK\) toast\("Downloaded Markdown advisory\."\)/, "Export Markdown suppresses premature toast under EMBEDDED_DESK");
 });
