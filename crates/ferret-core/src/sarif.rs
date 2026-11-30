@@ -38,7 +38,8 @@
 use crate::event::EvidenceGrade;
 use crate::ledger::{Evidence, EvidenceKind, LedgerState};
 use crate::security_state::{
-    validate_cve, validate_cwe, validate_relative_posix_path, Finding, FindingStatus, SurfaceCoverage, SurfaceOutcome,
+    canonical_vuln_class, validate_cve, validate_cwe, validate_relative_posix_path, Finding, FindingStatus,
+    SurfaceCoverage, SurfaceOutcome,
 };
 use serde_json::{json, Map, Value};
 use std::collections::{BTreeMap, HashMap};
@@ -96,17 +97,22 @@ impl Default for SarifOptions {
     }
 }
 
-struct Scrubber<'a> {
+/// Deterministic text and URL secret scrubber shared by SARIF and advisory exports.
+pub struct Scrubber<'a> {
     enabled: bool,
     extra: &'a [String],
 }
 
 impl<'a> Scrubber<'a> {
-    fn from_opts(opts: &'a SarifOptions) -> Self {
-        Self { enabled: opts.sanitize, extra: &opts.extra_secrets }
+    pub fn new(enabled: bool, extra: &'a [String]) -> Self {
+        Self { enabled, extra }
     }
 
-    fn text<'b>(&self, s: &'b str) -> std::borrow::Cow<'b, str> {
+    pub fn from_opts(opts: &'a SarifOptions) -> Self {
+        Self::new(opts.sanitize, &opts.extra_secrets)
+    }
+
+    pub fn text<'b>(&self, s: &'b str) -> std::borrow::Cow<'b, str> {
         if self.enabled {
             crate::sanitize::sanitize_text(s, self.extra)
         } else {
@@ -114,7 +120,7 @@ impl<'a> Scrubber<'a> {
         }
     }
 
-    fn url(&self, s: &str) -> String {
+    pub fn url(&self, s: &str) -> String {
         if self.enabled {
             crate::sanitize::sanitize_url(s, self.extra)
         } else {
@@ -156,65 +162,6 @@ fn stride_legs_for_cwe(cwe: Option<&str>) -> &'static [&'static str] {
         _ => &["T", "I"],
     }
 }
-
-/// Curated vulnerability-class keywords for file-independent class fingerprints (ordered specific -> general).
-const VULN_CLASS_KEYWORDS: &[&str] = &[
-    "missing authentication",
-    "missing authorization",
-    "broken access control",
-    "incorrect authorization",
-    "default credentials",
-    "hardcoded credentials",
-    "hardcoded secret",
-    "hardcoded password",
-    "default admin",
-    "default password",
-    "session fixation",
-    "open redirect",
-    "path traversal",
-    "directory traversal",
-    "command injection",
-    "sql injection",
-    "code injection",
-    "template injection",
-    "xpath injection",
-    "ldap injection",
-    "log injection",
-    "header injection",
-    "csv injection",
-    "prompt injection",
-    "deserialization",
-    "buffer overflow",
-    "use after free",
-    "out of bounds",
-    "ssrf",
-    "xss",
-    "csrf",
-    "xxe",
-    "race condition",
-    "toctou",
-    "information disclosure",
-    "insecure direct object reference",
-    "idor",
-    "bola",
-    "bfla",
-    "cross-tenant",
-    "cross-project",
-    "tenant bypass",
-    "auth bypass",
-    "rate limiting",
-    "rate limit",
-    "weak cryptography",
-    "weak hash",
-    "weak random",
-    "insecure random",
-    "tls verification",
-    "certificate verification",
-    "denial of service",
-    "regex denial of service",
-    "redos",
-    "supply chain",
-];
 
 /// Build an OASIS SARIF 2.1.0 document from the mission ledger.
 pub fn build_sarif_report(ledger: &LedgerState, opts: &SarifOptions) -> Value {
@@ -968,12 +915,10 @@ fn class_fingerprint(rule_id: &str, title: &str) -> Option<String> {
 }
 
 fn class_keyword(title: &str) -> String {
-    let lower = title.to_ascii_lowercase();
-    for kw in VULN_CLASS_KEYWORDS {
-        if lower.contains(kw) {
-            return (*kw).to_string();
-        }
+    if let Some(canon) = canonical_vuln_class(None, title) {
+        return canon;
     }
+    let lower = title.to_ascii_lowercase();
     let mut words = Vec::new();
     let mut cur = String::new();
     for ch in lower.chars() {

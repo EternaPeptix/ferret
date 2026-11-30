@@ -7,13 +7,17 @@
 //!   or a CIDR (`10.20.0.0/24`). Matching is case-insensitive on names, ignores a trailing dot, and
 //!   `exclude` always wins. [`Scope::parse`] refuses an entry that is none of these with a sentence.
 //! - [`claim_hosts`] is implemented here and is final (F1): the hosts a claim names are those of its
-//!   network assets, plus the host of every `http://` or `https://` URL in its text, plus, when a scope
-//!   is given, every host name or IP in the text that the scope contains. Lower-cased, deduplicated,
-//!   in first-seen order.
+//!   network assets, plus — when `scope` is `None` — the host of every `http://` or `https://` URL in its
+//!   text, or — when `scope` is `Some(s)` — every `http://`/`https://` URL host and every bare host name or
+//!   IP in its text that `s.contains(&host)` accepts (so out-of-scope spec/namespace/reference URLs in prose
+//!   never trigger false traffic refusals). Lower-cased, deduplicated, in first-seen order.
 //! - [`TargetStore`], [`GraphLine`], [`NodeStatus`] and [`summary`] (part T):
 //!   `~/.ferret/targets/{name}/target.toml` and the hash-chained `graph.jsonl`, node ids shared with the
-//!   security state's asset ids, statuses as T6 says, and the summary text of T5. Credential profiles
-//!   live beside them under `creds/` (`crate::creds`, part S).
+//!   security state's asset ids, statuses as T6 says (folding `NodeSeen`, `Edge`, `Coverage`, `Finding`,
+//!   `Resolves` with synthesized `Host`/`Ip` nodes, `SecurityFinding` promoting to `NodeStatus::Finding`,
+//!   `Disposition` promoting `ruled_out`/`no_issue_found` to `NodeStatus::Tested`, `DeadEnd`, and `Passive`),
+//!   `±5`-line sink-proximity matching in [`TargetStore::find_duplicate_findings`], and the summary text of
+//!   T5. Credential profiles live beside them under `creds/` (`crate::creds`, part S).
 
 use serde::{Deserialize, Serialize};
 use std::net::IpAddr;
@@ -174,7 +178,10 @@ pub fn claim_hosts(text: &str, asset_hosts: &[String], scope: Option<&Scope>) ->
         } else {
             hostport.split_once(':').map_or(hostport, |(h, _)| h).to_string()
         };
-        push(norm_host(&host));
+        let norm = norm_host(&host);
+        if scope.is_none_or(|s| s.contains(&norm)) {
+            push(norm);
+        }
     }
     if let Some(scope) = scope {
         for word in text.split(|c: char| {
@@ -589,8 +596,11 @@ fn normalize_vuln_class(raw: &str) -> String {
         if !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_digit()) {
             let digits = rest.trim_start_matches('0');
             let digits = if digits.is_empty() { "0" } else { digits };
-            return format!("cwe-{digits}");
+            return format!("cwe_{digits}");
         }
+    }
+    if let Some(canon) = crate::security_state::canonical_vuln_class(None, &lower) {
+        return canon;
     }
     let mut out = String::with_capacity(lower.len());
     let mut prev_sep = false;
@@ -610,7 +620,7 @@ fn normalize_vuln_class(raw: &str) -> String {
 }
 
 fn normalize_path_part(path: &str) -> String {
-    let lower = path.to_ascii_lowercase();
+    let lower = path.to_ascii_lowercase().replace("%7b", "{").replace("%7d", "}");
     let templated = path_template(&lower);
     let mut collapsed = String::with_capacity(templated.len());
     let mut prev_slash = false;
@@ -678,6 +688,7 @@ fn normalize_surface(raw: &str) -> String {
         }
     }
     let no_query = without_method.split(['?', '#']).next().unwrap_or(without_method).trim();
+    let no_query = no_query.strip_prefix("./").unwrap_or(no_query);
     if no_query.starts_with('/') {
         return normalize_path_part(no_query);
     }
@@ -691,6 +702,66 @@ fn normalize_surface(raw: &str) -> String {
 
 fn normalize_param_or_sink(raw: &str) -> String {
     raw.split_whitespace().collect::<Vec<_>>().join(" ").to_ascii_lowercase()
+}
+
+fn parse_sink_file_line(raw: &str) -> Option<(String, u32)> {
+    let trimmed = raw.trim();
+    let (file_part, line_part) = trimmed.rsplit_once(':')?;
+    let line: u32 = line_part.trim().parse().ok().filter(|&n| n >= 1)?;
+    let canon_file = crate::security_state::validate_relative_posix_path(file_part).ok()?;
+    Some((canon_file, line))
+}
+
+fn param_or_sink_matches(a: &str, b: &str) -> bool {
+    if normalize_param_or_sink(a) == normalize_param_or_sink(b) {
+        return true;
+    }
+    if let (Some((fa, la)), Some((fb, lb))) = (parse_sink_file_line(a), parse_sink_file_line(b)) {
+        return fa == fb && la.abs_diff(lb) <= 5;
+    }
+    false
+}
+
+fn split_http_method(raw: &str) -> (Option<String>, &str) {
+    let trimmed = raw.trim();
+    if let Some((first, rest)) = trimmed.split_once(char::is_whitespace) {
+        let up = first.to_ascii_uppercase();
+        if matches!(up.as_str(), "GET" | "POST" | "PUT" | "PATCH" | "DELETE" | "HEAD" | "OPTIONS" | "TRACE") {
+            return (Some(up), rest.trim());
+        }
+    }
+    (None, trimmed)
+}
+
+fn surface_host(surface: &str) -> Option<String> {
+    let (_, without_method) = split_http_method(surface);
+    if without_method.is_empty() || without_method.starts_with('/') || without_method.starts_with("./") {
+        return None;
+    }
+    if let Ok(u) = url::Url::parse(without_method) {
+        if matches!(u.scheme(), "http" | "https" | "ws" | "wss") {
+            return u.host_str().map(norm_host).filter(|h| !h.is_empty());
+        }
+        return None;
+    }
+    let lead = without_method.split(['/', '?', '#']).next().unwrap_or("");
+    if lead.chars().any(char::is_whitespace) {
+        return None;
+    }
+    let hostport = lead.rsplit_once('@').map_or(lead, |(_, h)| h);
+    let candidate = if let Some(v6) = hostport.strip_prefix('[') {
+        v6.split_once(']').map_or(v6, |(h, _)| h)
+    } else if hostport.parse::<IpAddr>().is_ok() {
+        hostport
+    } else {
+        hostport.split_once(':').map_or(hostport, |(h, _)| h)
+    };
+    let h = norm_host(candidate);
+    if h.parse::<IpAddr>().is_ok() || (h.contains('.') && valid_name(&h)) {
+        Some(h)
+    } else {
+        None
+    }
 }
 
 /// The targets under `~/.ferret/targets`.
@@ -971,11 +1042,179 @@ impl TargetStore {
                         );
                     }
                 }
-                GraphLine::Resolves { .. }
-                | GraphLine::SecurityFinding { .. }
+                GraphLine::Resolves { host, ip, mission, at_ms, .. } => {
+                    let h = norm_host(host);
+                    if !h.is_empty() {
+                        let h_kind = if h.parse::<IpAddr>().is_ok() { NodeKind::Ip } else { NodeKind::Host };
+                        let hid = node_id(h_kind, &h);
+                        let a = acc.entry(hid).or_default();
+                        a.kind.get_or_insert(h_kind);
+                        if a.locator.is_empty() {
+                            a.locator = h;
+                        }
+                        a.last_seen = a.last_seen.max(*at_ms);
+                        a.missions.insert(mission.clone());
+                    }
+                    let i = norm_host(ip);
+                    if !i.is_empty() {
+                        let iid = node_id(NodeKind::Ip, &i);
+                        let a = acc.entry(iid).or_default();
+                        a.kind.get_or_insert(NodeKind::Ip);
+                        if a.locator.is_empty() {
+                            a.locator = i;
+                        }
+                        a.last_seen = a.last_seen.max(*at_ms);
+                        a.missions.insert(mission.clone());
+                    }
+                }
+                GraphLine::SecurityFinding { .. }
                 | GraphLine::Disposition { .. }
                 | GraphLine::DeadEnd { .. }
                 | GraphLine::Passive { .. } => {}
+            }
+        }
+
+        let resolve_surface = |acc: &mut BTreeMap<String, Acc>, surface: &str| -> Vec<String> {
+            let norm_surf = normalize_surface(surface);
+            if norm_surf.is_empty() {
+                return Vec::new();
+            }
+            let (surf_method, _) = split_http_method(surface);
+            let mut ep_matches: Vec<(String, bool)> = Vec::new();
+            for (id, a) in acc.iter() {
+                if !matches!(a.kind, Some(NodeKind::Endpoint | NodeKind::Service)) {
+                    continue;
+                }
+                let loc_surf = normalize_surface(&a.locator);
+                let surf_ok = if norm_surf.starts_with('/') {
+                    loc_surf == norm_surf
+                        || loc_surf
+                            .strip_suffix(&norm_surf)
+                            .is_some_and(|prefix| !prefix.is_empty() && !prefix.contains('/'))
+                } else {
+                    loc_surf == norm_surf
+                };
+                if !surf_ok {
+                    continue;
+                }
+                let (loc_method, _) = split_http_method(&a.locator);
+                let method_exact = match (&surf_method, &loc_method) {
+                    (Some(sm), Some(lm)) => sm == lm,
+                    _ => true,
+                };
+                ep_matches.push((id.clone(), method_exact));
+            }
+            if !ep_matches.is_empty() {
+                if ep_matches.iter().any(|(_, exact)| *exact) {
+                    return ep_matches.into_iter().filter(|(_, exact)| *exact).map(|(id, _)| id).collect();
+                }
+                return ep_matches.into_iter().map(|(id, _)| id).collect();
+            }
+
+            let Some(h) = surface_host(surface) else {
+                return Vec::new();
+            };
+            let host_matches: Vec<String> = acc
+                .iter()
+                .filter(|(_, a)| {
+                    matches!(a.kind, Some(NodeKind::Host | NodeKind::Ip | NodeKind::Domain))
+                        && norm_host(&a.locator) == h
+                })
+                .map(|(id, _)| id.clone())
+                .collect();
+            if !host_matches.is_empty() {
+                return host_matches;
+            }
+            let kind = if h.parse::<IpAddr>().is_ok() { NodeKind::Ip } else { NodeKind::Host };
+            let id = node_id(kind, &h);
+            let a = acc.entry(id.clone()).or_default();
+            a.kind = Some(kind);
+            a.locator = h;
+            vec![id]
+        };
+
+        for g in &lines {
+            match g {
+                GraphLine::SecurityFinding {
+                    id,
+                    mission,
+                    title,
+                    vuln_class,
+                    surface,
+                    param_or_sink,
+                    severity,
+                    at_ms,
+                    ..
+                } => {
+                    let summary = if param_or_sink.trim().is_empty() {
+                        format!("[{severity}] {title} ({vuln_class})")
+                    } else {
+                        format!("[{severity}] {title} ({vuln_class} · {param_or_sink})")
+                    };
+                    for nid in resolve_surface(&mut acc, surface) {
+                        if let Some(a) = acc.get_mut(&nid) {
+                            a.last_seen = a.last_seen.max(*at_ms);
+                            a.missions.insert(mission.clone());
+                            a.findings.insert(
+                                (mission.clone(), id.clone()),
+                                FindingView {
+                                    claim: id.clone(),
+                                    text: summary.clone(),
+                                    status: "open".to_string(),
+                                    mission: mission.clone(),
+                                    evidence: Vec::new(),
+                                },
+                            );
+                        }
+                    }
+                }
+                GraphLine::Disposition { mission, surface, risk_area, disposition, at_ms, .. } => {
+                    let mapped = match disposition.trim().to_ascii_lowercase().as_str() {
+                        "ruled_out" | "no_issue_found" | "tested" | "reported" | "not_applicable" => Some("tested"),
+                        "deferred" => Some("deferred"),
+                        "needs_follow_up" => Some("needs_follow_up"),
+                        _ => None,
+                    };
+                    let key = format!("disp:{}", risk_area.trim().to_ascii_lowercase());
+                    for nid in resolve_surface(&mut acc, surface) {
+                        if let Some(a) = acc.get_mut(&nid) {
+                            a.last_seen = a.last_seen.max(*at_ms);
+                            a.missions.insert(mission.clone());
+                            if let Some(st) = mapped {
+                                a.cover.insert(key.clone(), st.to_string());
+                            }
+                        }
+                    }
+                }
+                GraphLine::DeadEnd { mission, surface, at_ms, .. } => {
+                    for nid in resolve_surface(&mut acc, surface) {
+                        if let Some(a) = acc.get_mut(&nid) {
+                            a.last_seen = a.last_seen.max(*at_ms);
+                            a.missions.insert(mission.clone());
+                        }
+                    }
+                }
+                GraphLine::Passive { mission, exchange_id, host, path, at_ms, .. } => {
+                    let h = norm_host(host);
+                    if h.is_empty() {
+                        continue;
+                    }
+                    let surf = if path.starts_with('/') {
+                        format!("https://{h}{path}")
+                    } else {
+                        format!("https://{h}/{path}")
+                    };
+                    for nid in resolve_surface(&mut acc, &surf) {
+                        if let Some(a) = acc.get_mut(&nid) {
+                            a.last_seen = a.last_seen.max(*at_ms);
+                            a.missions.insert(mission.clone());
+                            if !exchange_id.trim().is_empty() {
+                                a.evidence.insert(exchange_id.clone());
+                            }
+                        }
+                    }
+                }
+                _ => {}
             }
         }
         let mut out: Vec<(u64, NodeView)> = acc
@@ -1035,6 +1274,11 @@ impl TargetStore {
         Ok(extract_security_findings(&lines))
     }
 
+    /// Alias for [`TargetStore::security_findings`].
+    pub fn findings(&self, target: &str) -> Result<Vec<TargetFinding>, String> {
+        self.security_findings(target)
+    }
+
     /// All persisted host → IP resolution edges for `target` (deduplicated by `(host, ip)`,
     /// latest timestamp first).
     pub fn resolves(&self, target: &str) -> Result<Vec<TargetResolves>, String> {
@@ -1061,8 +1305,14 @@ impl TargetStore {
         Ok(extract_passive(&lines))
     }
 
+    /// Alias for [`TargetStore::passive_signals`].
+    pub fn passive(&self, target: &str) -> Result<Vec<TargetPassive>, String> {
+        self.passive_signals(target)
+    }
+
     /// Case-insensitive normalized 3-axis `(vuln_class, surface, param_or_sink)` duplicate matching
-    /// across findings persisted in `target`'s graph.
+    /// (with `±5`-line sink proximity on `file:line` sinks) across findings persisted in `target`'s
+    /// graph.
     pub fn find_duplicate_findings(
         &self,
         target: &str,
@@ -1075,14 +1325,13 @@ impl TargetStore {
         if want_class.is_empty() || want_surface.is_empty() {
             return Ok(Vec::new());
         }
-        let want_param = normalize_param_or_sink(param_or_sink);
         let findings = self.security_findings(target)?;
         Ok(findings
             .into_iter()
             .filter(|f| {
                 normalize_vuln_class(&f.vuln_class) == want_class
                     && normalize_surface(&f.surface) == want_surface
-                    && normalize_param_or_sink(&f.param_or_sink) == want_param
+                    && param_or_sink_matches(&f.param_or_sink, param_or_sink)
             })
             .collect())
     }
@@ -1363,10 +1612,15 @@ fn summary_with_lines(_name: &str, cfg: &TargetCfg, nodes: &[NodeView], lines: &
             s.push_str(&format!("- {} {}\n", kind_word(n.kind), n.locator));
         }
     }
+    let sec_findings = extract_security_findings(lines);
+    let sec_ids: std::collections::HashSet<(&str, &str)> =
+        sec_findings.iter().map(|sf| (sf.mission.as_str(), sf.id.as_str())).collect();
     let mut findings: Vec<String> = Vec::new();
     for n in &seen {
         for f in &n.findings {
-            if !matches!(f.status.as_str(), "withdrawn" | "refuted") {
+            if !matches!(f.status.as_str(), "withdrawn" | "refuted")
+                && !sec_ids.contains(&(f.mission.as_str(), f.claim.as_str()))
+            {
                 let text: String = f.text.split_whitespace().collect::<Vec<_>>().join(" ");
                 let text: String = text.chars().take(300).collect();
                 findings.push(format!("- {} · {} · mission {}\n", n.locator, text, f.mission));
@@ -1379,7 +1633,6 @@ fn summary_with_lines(_name: &str, cfg: &TargetCfg, nodes: &[NodeView], lines: &
             s.push_str(f);
         }
     }
-    let sec_findings = extract_security_findings(lines);
     if !sec_findings.is_empty() {
         s.push_str(&format!(
             "Recorded security findings ({} of {}):\n",
@@ -1537,7 +1790,15 @@ mod tests {
         let text = "The login at https://User@Login.acme.test:8443/auth?x=1 leaks; api.acme.test and 10.20.0.4:22 too, not example.com or http://other.test/x.";
         assert_eq!(
             claim_hosts(text, &["db.acme.test".into()], Some(&s)),
-            vec!["db.acme.test", "login.acme.test", "other.test", "api.acme.test", "10.20.0.4"]
+            vec!["db.acme.test", "login.acme.test", "api.acme.test", "10.20.0.4"],
+            "with a scope, out-of-scope URLs in prose are ignored"
+        );
+        // Reference / XML namespace / CWE / OIDC / GitHub URLs in prose do not enter claim_hosts when scoped.
+        let vr_prose = "XXE via xmlns=\"http://www.opengis.net/kml/2.2\" (https://cwe.mitre.org/data/definitions/611.html, https://openid.net/specs/openid-connect-core-1_0.html, https://github.com/locationtech/jts/blob/master/foo.java) on api.acme.test.";
+        assert_eq!(
+            claim_hosts(vr_prose, &[], Some(&s)),
+            vec!["api.acme.test"],
+            "reference URLs must not cause false traffic refusals"
         );
         assert_eq!(
             claim_hosts(text, &[], None),
@@ -1844,13 +2105,24 @@ mod tests {
         .unwrap();
 
         assert!(s.verify("acme").unwrap());
-        assert!(s.nodes("acme").unwrap().iter().any(|n| n.locator == map_ep));
+        let nodes = s.nodes("acme").unwrap();
+        assert!(nodes.iter().any(|n| n.locator == map_ep));
+        // Synthesized IP node from GraphLine::Resolves (no explicit NodeSeen for 203.0.113.10).
+        let synth_ip = nodes.iter().find(|n| n.kind == NodeKind::Ip && n.locator == "203.0.113.10").unwrap();
+        assert_eq!(synth_ip.missions, vec!["m-1"]);
+        // Host api.acme.test folded SecurityFinding, Disposition, DeadEnd, and Passive evidence.
+        let api_node = nodes.iter().find(|n| n.locator == "api.acme.test").unwrap();
+        assert_eq!(api_node.status, NodeStatus::Finding);
+        assert!(api_node.findings.iter().any(|f| f.claim == "fn-001"));
+        assert!(api_node.evidence.contains(&"ex-111111111111".to_string()));
         assert_eq!(s.resolves("acme").unwrap().len(), 1);
         assert!(s.edges("acme").unwrap().iter().any(|e| e.kind == "resolves"));
         assert_eq!(s.security_findings("acme").unwrap().len(), 1);
+        assert_eq!(s.findings("acme").unwrap().len(), 1);
         assert_eq!(s.dispositions("acme").unwrap().len(), 2);
         assert_eq!(s.dead_ends("acme").unwrap().len(), 1);
         assert_eq!(s.passive_signals("acme").unwrap().len(), 2);
+        assert_eq!(s.passive("acme").unwrap().len(), 2);
 
         // Cross-mission 3-axis duplicate matching (case-insensitive, normalized CWE + path template + param).
         let dups = s
@@ -1918,5 +2190,104 @@ mod tests {
         let err = s.merge_scope("acme", &["https://bad.example.com".into()], &[]).unwrap_err();
         assert!(err.contains("scope entry") || err.contains("CIDR"), "{err}");
         assert_eq!(s.get("acme").unwrap(), cfg);
+    }
+
+    #[test]
+    fn nodes_fold_endpoint_security_findings_dispositions_dead_ends_passive_and_sink_proximity() {
+        let d = tempfile::tempdir().unwrap();
+        let s = store(&d);
+        let vuln_ep = "GET https://api.acme.test:443/v1/orders/{id}";
+        let clean_ep = "POST https://api.acme.test:443/v1/auth/login";
+        let dead_ep = "GET https://api.acme.test:443/v1/legacy";
+        s.append(
+            "acme",
+            vec![
+                seen(NodeKind::Endpoint, vuln_ep, "m-1", 10),
+                seen(NodeKind::Endpoint, clean_ep, "m-1", 11),
+                seen(NodeKind::Endpoint, dead_ep, "m-1", 12),
+                GraphLine::SecurityFinding {
+                    id: "fn-101".into(),
+                    mission: "m-2".into(),
+                    title: "IDOR on order fetch".into(),
+                    vuln_class: "CWE-639".into(),
+                    surface: "GET https://api.acme.test/v1/orders/999".into(),
+                    param_or_sink: "src/orders/handler.rs:80".into(),
+                    severity: "high".into(),
+                    confidence: "high".into(),
+                    at_ms: 200,
+                    prev: String::new(),
+                },
+                GraphLine::Disposition {
+                    mission: "m-2".into(),
+                    surface: "POST /v1/auth/login".into(),
+                    risk_area: "SQL injection".into(),
+                    disposition: "ruled_out".into(),
+                    note: "sqlx bound query".into(),
+                    at_ms: 210,
+                    prev: String::new(),
+                },
+                GraphLine::DeadEnd {
+                    mission: "m-3".into(),
+                    surface: "https://api.acme.test/v1/legacy".into(),
+                    summary: "410 Gone".into(),
+                    at_ms: 220,
+                    prev: String::new(),
+                },
+                GraphLine::Passive {
+                    mission: "m-3".into(),
+                    exchange_id: "ex-aaaaaaaaaaaa".into(),
+                    host: "api.acme.test".into(),
+                    path: "/v1/orders/77".into(),
+                    signal: crate::event::PassiveSignal {
+                        kind: "cors_misconfig".into(),
+                        severity: "medium".into(),
+                        summary: "Origin echoed".into(),
+                        detail: String::new(),
+                    },
+                    at_ms: 230,
+                    prev: String::new(),
+                },
+            ],
+        )
+        .unwrap();
+
+        let nodes = s.nodes("acme").unwrap();
+        let by = |loc: &str| nodes.iter().find(|n| n.locator == loc).unwrap();
+        let n_vuln = by(vuln_ep);
+        assert_eq!(n_vuln.status, NodeStatus::Finding);
+        assert_eq!(n_vuln.missions, vec!["m-1", "m-2", "m-3"]);
+        assert!(n_vuln.evidence.contains(&"ex-aaaaaaaaaaaa".to_string()));
+        assert_eq!(n_vuln.findings.len(), 1);
+        assert_eq!(n_vuln.findings[0].claim, "fn-101");
+
+        let n_clean = by(clean_ep);
+        assert_eq!(n_clean.status, NodeStatus::Tested);
+        assert_eq!(n_clean.missions, vec!["m-1", "m-2"]);
+
+        let n_dead = by(dead_ep);
+        assert_eq!(n_dead.status, NodeStatus::Untested);
+        assert_eq!(n_dead.missions, vec!["m-1", "m-3"]);
+
+        // ±5-line sink proximity on file:line in find_duplicate_findings
+        let near = s
+            .find_duplicate_findings(
+                "acme",
+                "cwe_0639",
+                "https://api.acme.test/v1/orders/123",
+                "./src/orders/handler.rs:84",
+            )
+            .unwrap();
+        assert_eq!(near.len(), 1);
+        assert_eq!(near[0].id, "fn-101");
+
+        let far = s
+            .find_duplicate_findings(
+                "acme",
+                "CWE-639",
+                "https://api.acme.test/v1/orders/123",
+                "src/orders/handler.rs:86",
+            )
+            .unwrap();
+        assert!(far.is_empty());
     }
 }

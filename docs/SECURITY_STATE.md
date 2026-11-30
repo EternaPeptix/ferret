@@ -108,6 +108,7 @@ compatible with GitHub Code Scanning `upload-sarif` and ASPM tools):
 - CLI inspect: `ferret findings <session|mission> [-a/--all] [--severity <critical|high|medium|low|info>] [--json]`
 - CLI export: `ferret sarif <session|mission> [-o findings.sarif] [--include-secrets] [--repo-name owner/repo --repo-uri ... --commit ... --branch ... --git-ref ...]`
 - HTTP API: `GET /api/missions/{id}/sarif?sanitize=true` (`sanitize` defaults to `true`, scrubbing sensitive headers, active rewrite secrets, and high-confidence credential/token patterns; pass `?sanitize=false` or `--include-secrets` to opt out)
+- Deterministic advisory rendering (`ferret_core::advisory::render_advisory`): renders active or selected `fn-...` findings into GitHub Security Advisory Markdown (`AdvisoryFormat::GhsaMarkdown`) or Apache Software Foundation plain-text email (`AdvisoryFormat::AsfPlain`) with default-on secret scrubbing across prose, URLs, diffs, attested evidence quotes, and bounded `poc_handle` blob excerpts.
 
 SARIF rules are keyed on canonical `CWE-NNN` (with `helpUri`, `security-severity`, and `stride:<leg>`
 tags), physical locations drop unsafe paths and anchor locationless DAST findings to `SECURITY.md`
@@ -203,16 +204,21 @@ relationships durable. Scanner severity, credentials, group membership, and expl
 are not imported as verified facts. Unsupported scanner versions/formats fail visibly rather than
 guessing their meaning.
 
-## Deterministic 3-axis finding deduplication
+## Deterministic 3-axis finding deduplication and sink proximity
 
-Every structured finding (`finding_record`) computes a deterministic SHA-256 `fingerprint` across three
-canonical axes:
-1. normalized vulnerability class (canonical `CWE-NNN` when present, otherwise normalized `vuln_class`);
-2. canonical host / asset locator (stripping credentials and trailing dots); and
-3. normalized endpoint path plus sorted query parameter names (or primary `code_location` when no URL is given).
+Every structured finding (`finding_record` and `finding_update`) computes a deterministic SHA-256
+`fingerprint` across three canonical axes:
+1. normalized vulnerability class (canonical `cwe_<n>` stripping leading zeros when `cwe` is present,
+   otherwise [`security_state::canonical_vuln_class`] over shared curated class tokens);
+2. canonical linked `asset` ID, `"workspace"` when `asset` and `endpoint` are absent, `target` is not a
+   URL, and `code_locations` is non-empty, or normalized `target` host; and
+3. normalized endpoint path plus sorted query parameter names, or the primary sink `code_location`
+   (the last location whose `label` contains `"sink"` case-insensitively, else `code_locations.last()`).
 
-Recording a second active finding with the same fingerprint is rejected so agents refine the existing
-`fn-...` record via `finding_update` instead of creating reworded duplicates. Withdrawn findings do not
+Both `finding_record` and active `finding_update` operations reject collisions against other active
+findings on either the 3-axis fingerprint or `±5`-line (or overlapping `[start_line, end_line]`) sink
+proximity on the same canonical file, vulnerability class, and Axis-2 target, directing agents to
+revise the existing `fn-...` record in place instead of creating duplicates. Withdrawn findings do not
 block recording a newly substantiated finding.
 
 ## HAR 1.2 traffic export and import

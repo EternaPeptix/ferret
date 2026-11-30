@@ -13,7 +13,11 @@
 //! records are rejected so updates preserve transition history in place. Structured findings (`fn-`)
 //! carry CVSS 3.1 base scoring, CWE/CVE identifiers, repo-relative code locations with verified fix
 //! suggestions, counterevidence, calibrated confidence, and attested evidence IDs for SARIF 2.1.0
-//! export. Typed
+//! and advisory export. Both `finding_record` and active `finding_update` operations enforce
+//! deterministic 3-axis fingerprint deduplication (using [`canonical_vuln_class`], `"workspace"`
+//! Axis-2 for non-URL source targets, and [`primary_sink_location`] sink-last Axis-3) plus `±5`-line
+//! (or overlapping-span) sink proximity on the same canonical file, vulnerability class, and Axis-2
+//! target against other active findings. Typed
 //! conditions unblock claim/dead-end references only when every prerequisite is recorded. Crash
 //! signatures retain frame-zero lines, omit caller lines, and exclude timeout/OOM/non-crash outcomes;
 //! each signature retains its last six attempts. Prefix resolution prefers exact IDs/aliases and
@@ -598,13 +602,16 @@ impl FindingInput {
     }
 }
 
-/// Curated vulnerability-class tokens for deterministic 3-axis finding deduplication.
-const FP_VULN_CLASSES: &[(&str, &str)] = &[
+/// Curated vulnerability-class tokens shared across 3-axis finding deduplication, SARIF class
+/// fingerprints, and cross-mission target deduplication (ordered specific -> general).
+pub const CURATED_VULN_CLASSES: &[(&str, &str)] = &[
     ("missing authentication", "missing_authentication"),
     ("missing authorization", "missing_authorization"),
     ("broken access control", "broken_access_control"),
     ("incorrect authorization", "incorrect_authorization"),
     ("default credentials", "default_credentials"),
+    ("default admin", "default_credentials"),
+    ("default password", "default_credentials"),
     ("hardcoded credentials", "hardcoded_credentials"),
     ("hardcoded secret", "hardcoded_secret"),
     ("hardcoded password", "hardcoded_password"),
@@ -620,16 +627,31 @@ const FP_VULN_CLASSES: &[(&str, &str)] = &[
     ("ssti", "template_injection"),
     ("xpath injection", "xpath_injection"),
     ("ldap injection", "ldap_injection"),
+    ("log injection", "log_injection"),
+    ("header injection", "header_injection"),
+    ("crlf injection", "header_injection"),
+    ("csv injection", "csv_injection"),
+    ("prompt injection", "prompt_injection"),
     ("deserialization", "deserialization"),
     ("buffer overflow", "buffer_overflow"),
+    ("heap overflow", "buffer_overflow"),
+    ("stack overflow", "buffer_overflow"),
+    ("integer overflow", "integer_overflow"),
     ("use after free", "use_after_free"),
+    ("use-after-free", "use_after_free"),
+    ("double free", "double_free"),
     ("out of bounds", "out_of_bounds"),
+    ("out-of-bounds", "out_of_bounds"),
+    ("type confusion", "type_confusion"),
+    ("null pointer dereference", "null_deref"),
     ("ssrf", "ssrf"),
     ("server-side request forgery", "ssrf"),
     ("xss", "xss"),
     ("cross-site scripting", "xss"),
     ("csrf", "csrf"),
+    ("cross-site request forgery", "csrf"),
     ("xxe", "xxe"),
+    ("xml external entity", "xxe"),
     ("race condition", "race_condition"),
     ("toctou", "race_condition"),
     ("information disclosure", "information_disclosure"),
@@ -637,8 +659,100 @@ const FP_VULN_CLASSES: &[(&str, &str)] = &[
     ("idor", "idor"),
     ("bola", "bola"),
     ("bfla", "bfla"),
+    ("cross-tenant", "cross_tenant"),
+    ("tenant bypass", "cross_tenant"),
+    ("cross-project", "cross_project"),
+    ("authentication bypass", "auth_bypass"),
+    ("authorization bypass", "auth_bypass"),
     ("auth bypass", "auth_bypass"),
+    ("privilege escalation", "privilege_escalation"),
+    ("rate limiting", "rate_limit"),
+    ("rate limit", "rate_limit"),
+    ("weak cryptography", "weak_cryptography"),
+    ("weak hash", "weak_hash"),
+    ("weak random", "weak_random"),
+    ("insecure random", "weak_random"),
+    ("tls verification", "tls_verification"),
+    ("certificate verification", "tls_verification"),
+    ("regex denial of service", "redos"),
+    ("redos", "redos"),
+    ("denial of service", "denial_of_service"),
+    ("supply chain", "supply_chain"),
 ];
+
+/// Normalize an optional CWE (`"CWE-089"` -> `"cwe_89"`) or match `title` against
+/// [`CURATED_VULN_CLASSES`]. Returns `None` when `cwe` is non-empty without digits or when `title`
+/// matches no curated class.
+pub fn canonical_vuln_class(cwe: Option<&str>, title: &str) -> Option<String> {
+    if let Some(raw) = cwe.map(str::trim).filter(|s| !s.is_empty()) {
+        let digits_raw: String = raw.chars().filter(char::is_ascii_digit).collect();
+        if digits_raw.is_empty() {
+            return None;
+        }
+        let digits = digits_raw.trim_start_matches('0');
+        let digits = if digits.is_empty() { "0" } else { digits };
+        return Some(format!("cwe_{digits}"));
+    }
+    let lower = title.to_ascii_lowercase();
+    CURATED_VULN_CLASSES
+        .iter()
+        .find_map(|(needle, canon)| lower.contains(needle).then(|| (*canon).to_string()))
+}
+
+/// Select the primary sink [`CodeLocation`]: the last location whose `label` (ASCII
+/// case-insensitive) contains `"sink"`, else `code_locations.last()`.
+pub fn primary_sink_location(code_locations: &[CodeLocation]) -> Option<&CodeLocation> {
+    code_locations
+        .iter()
+        .rfind(|loc| loc.label.as_deref().is_some_and(|l| l.to_ascii_lowercase().contains("sink")))
+        .or_else(|| code_locations.last())
+}
+
+fn finding_axis2(
+    asset: Option<&str>,
+    target: &str,
+    endpoint: Option<&str>,
+    code_locations: &[CodeLocation],
+) -> Option<String> {
+    if let Some(aid) = asset.map(str::trim).filter(|s| !s.is_empty()) {
+        return Some(format!("asset:{aid}"));
+    }
+    let t = target.trim();
+    let has_ep = endpoint.map(str::trim).is_some_and(|s| !s.is_empty());
+    if let Ok(u) = url::Url::parse(t) {
+        if let Some(h) = u
+            .host_str()
+            .map(|h| h.trim_end_matches('.').to_ascii_lowercase())
+            .filter(|h| !h.is_empty())
+        {
+            return Some(format!("host:{h}"));
+        }
+        if !has_ep && !code_locations.is_empty() {
+            return Some("workspace".to_string());
+        }
+        return None;
+    }
+    if !has_ep && !code_locations.is_empty() {
+        return Some("workspace".to_string());
+    }
+    if !t.is_empty() && !t.chars().any(char::is_whitespace) {
+        let authority = t.split('/').next().unwrap_or("");
+        let hostport = authority.rsplit_once('@').map_or(authority, |(_, h)| h);
+        let h = if let Some(v6) = hostport.strip_prefix('[') {
+            v6.split_once(']').map_or(v6, |(h, _)| h)
+        } else {
+            hostport.split_once(':').map_or(hostport, |(h, _)| h)
+        };
+        let norm = h.trim_end_matches('.').to_ascii_lowercase();
+        if !norm.is_empty() {
+            return Some(format!("host:{norm}"));
+        }
+    }
+    if !code_locations.is_empty() {
+        return Some("workspace".to_string());
+    }
+    None
+}
 
 pub fn finding_fingerprint_from_parts(
     cwe: Option<&str>,
@@ -648,42 +762,13 @@ pub fn finding_fingerprint_from_parts(
     endpoint: Option<&str>,
     code_locations: &[CodeLocation],
 ) -> Option<String> {
-    // Axis 1: canonical CWE or curated class token from title.
-    let axis1 = if let Some(raw) = cwe.map(str::trim).filter(|s| !s.is_empty()) {
-        let digits: String = raw.chars().filter(char::is_ascii_digit).collect();
-        if digits.is_empty() {
-            return None;
-        }
-        format!("cwe_{digits}")
-    } else {
-        let lower = title.to_ascii_lowercase();
-        let matched = FP_VULN_CLASSES.iter().find_map(|(needle, canon)| lower.contains(needle).then_some(*canon))?;
-        matched.to_string()
-    };
+    // Axis 1: canonical CWE (`CWE-089` -> `cwe_89`) or curated class token from title.
+    let axis1 = canonical_vuln_class(cwe, title)?;
 
-    // Axis 2: canonical asset ID or normalized host from target URL / bare hostname.
-    let axis2 = if let Some(aid) = asset.map(str::trim).filter(|s| !s.is_empty()) {
-        format!("asset:{aid}")
-    } else {
-        let t = target.trim();
-        let host = if let Ok(u) = url::Url::parse(t) {
-            u.host_str().map(|h| h.trim_end_matches('.').to_ascii_lowercase())
-        } else if !t.is_empty() && !t.chars().any(char::is_whitespace) {
-            let authority = t.split('/').next().unwrap_or("");
-            let hostport = authority.rsplit_once('@').map_or(authority, |(_, h)| h);
-            let h = if let Some(v6) = hostport.strip_prefix('[') {
-                v6.split_once(']').map_or(v6, |(h, _)| h)
-            } else {
-                hostport.split_once(':').map_or(hostport, |(h, _)| h)
-            };
-            (!h.is_empty()).then(|| h.trim_end_matches('.').to_ascii_lowercase())
-        } else {
-            None
-        }?;
-        format!("host:{host}")
-    };
+    // Axis 2: canonical asset ID, `"workspace"` for non-URL code-location targets, or normalized host.
+    let axis2 = finding_axis2(asset, target, endpoint, code_locations)?;
 
-    // Axis 3: normalized endpoint path + sorted query param names, else primary code location.
+    // Axis 3: normalized endpoint path + sorted query param names, else sink-last code location.
     let raw_ep = endpoint
         .map(str::trim)
         .filter(|s| !s.is_empty())
@@ -734,7 +819,7 @@ pub fn finding_fingerprint_from_parts(
         None
     }
     .or_else(|| {
-        code_locations.first().and_then(|loc| {
+        primary_sink_location(code_locations).and_then(|loc| {
             let file = validate_relative_posix_path(&loc.file).ok()?;
             Some(format!("loc:{file}:{}", loc.start_line))
         })
@@ -742,6 +827,22 @@ pub fn finding_fingerprint_from_parts(
 
     let digest = crate::sha256_hex(format!("{axis1}\0{axis2}\0{axis3}").as_bytes());
     Some(format!("fp:{}", &digest[..32]))
+}
+
+fn sink_locations_proximate(a: &CodeLocation, b: &CodeLocation) -> Option<(String, u32, u32)> {
+    let fa = validate_relative_posix_path(&a.file).ok()?;
+    let fb = validate_relative_posix_path(&b.file).ok()?;
+    if fa != fb {
+        return None;
+    }
+    let a_end = a.end_line.max(a.start_line);
+    let b_end = b.end_line.max(b.start_line);
+    let overlaps = a.start_line <= b_end && b.start_line <= a_end;
+    if overlaps || a.start_line.abs_diff(b.start_line) <= 5 {
+        Some((fa, a.start_line, b.start_line))
+    } else {
+        None
+    }
 }
 
 /// Input payload for revising or withdrawing an existing structured finding (`finding_update`).
@@ -1929,21 +2030,16 @@ impl SecurityState {
                         existing.status.as_str(),
                     ));
                 }
-                if let Some(fp) = f.fingerprint() {
-                    if let Some(existing) = self
-                        .findings
-                        .values()
-                        .find(|x| x.status == FindingStatus::Active && x.fingerprint.as_deref() == Some(fp.as_str()))
-                    {
-                        return Err(format!(
-                            "Duplicate finding detected by deterministic 3-axis fingerprint (`{fp}`): matches active finding `{}` (`{}`, severity `{}`). Use `finding_update` with `id` `{}` to revise it instead of filing a duplicate.",
-                            existing.id,
-                            existing.title,
-                            existing.severity.as_str(),
-                            existing.id,
-                        ));
-                    }
-                }
+                self.check_active_finding_collision(
+                    &id,
+                    false,
+                    f.cwe.as_deref(),
+                    &f.title,
+                    f.asset.as_deref(),
+                    &f.target,
+                    f.endpoint.as_deref(),
+                    &f.code_locations,
+                )?;
             }
             SecurityOp::FindingUpdate { update: u } => {
                 let Some(existing) = self.findings.get(&u.id) else {
@@ -2043,6 +2139,30 @@ impl SecurityState {
                 if let Some(v) = u.withdrawn_reason.as_deref().filter(|s| !s.is_empty()) {
                     prose(v, "withdrawn_reason", 4096)?;
                 }
+                let next_status = u.status.unwrap_or(existing.status);
+                if next_status == FindingStatus::Active {
+                    let next_title = u.title.as_deref().map(str::trim).unwrap_or(&existing.title);
+                    let next_target = u.target.as_deref().map(str::trim).unwrap_or(&existing.target);
+                    let next_endpoint = match &u.endpoint {
+                        Some(v) => clean_opt(Some(v)),
+                        None => existing.endpoint.clone(),
+                    };
+                    let next_cwe = match &u.cwe {
+                        Some(v) => validate_cwe(v).ok(),
+                        None => existing.cwe.clone(),
+                    };
+                    let next_locs = u.code_locations.as_deref().unwrap_or(&existing.code_locations);
+                    self.check_active_finding_collision(
+                        &existing.id,
+                        true,
+                        next_cwe.as_deref(),
+                        next_title,
+                        existing.asset.as_deref(),
+                        next_target,
+                        next_endpoint.as_deref(),
+                        next_locs,
+                    )?;
+                }
             }
             SecurityOp::CrashRecord { signature, attempt } => {
                 signature.key()?;
@@ -2138,6 +2258,106 @@ impl SecurityState {
             .chain(self.findings.keys())
             .cloned()
             .collect()
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn check_active_finding_collision(
+        &self,
+        target_id: &str,
+        is_update: bool,
+        cwe: Option<&str>,
+        title: &str,
+        asset: Option<&str>,
+        target: &str,
+        endpoint: Option<&str>,
+        code_locations: &[CodeLocation],
+    ) -> Result<(), String> {
+        if let Some(fp) = finding_fingerprint_from_parts(cwe, title, asset, target, endpoint, code_locations) {
+            if let Some(other) = self.findings.values().find(|x| {
+                if x.status != FindingStatus::Active || x.id == target_id {
+                    return false;
+                }
+                if x.fingerprint.as_deref() == Some(fp.as_str()) {
+                    return true;
+                }
+                finding_fingerprint_from_parts(
+                    x.cwe.as_deref(),
+                    &x.title,
+                    x.asset.as_deref(),
+                    &x.target,
+                    x.endpoint.as_deref(),
+                    &x.code_locations,
+                )
+                .as_deref()
+                    == Some(fp.as_str())
+            }) {
+                return if is_update {
+                    Err(format!(
+                        "Updating finding `{target_id}` collides on deterministic 3-axis fingerprint (`{fp}`) with active finding `{}` (`{}`, severity `{}`). Revise `{}` or withdraw `{target_id}` instead.",
+                        other.id,
+                        other.title,
+                        other.severity.as_str(),
+                        other.id,
+                    ))
+                } else {
+                    Err(format!(
+                        "Duplicate finding detected by deterministic 3-axis fingerprint (`{fp}`): matches active finding `{}` (`{}`, severity `{}`). Use `finding_update` with `id` `{}` to revise it instead of filing a duplicate.",
+                        other.id,
+                        other.title,
+                        other.severity.as_str(),
+                        other.id,
+                    ))
+                };
+            }
+        }
+
+        let (Some(axis1), Some(axis2), Some(cand_sink)) = (
+            canonical_vuln_class(cwe, title),
+            finding_axis2(asset, target, endpoint, code_locations),
+            primary_sink_location(code_locations),
+        ) else {
+            return Ok(());
+        };
+        for other in self.findings.values() {
+            if other.status != FindingStatus::Active || other.id == target_id {
+                continue;
+            }
+            let (Some(other_axis1), Some(other_axis2), Some(other_sink)) = (
+                canonical_vuln_class(other.cwe.as_deref(), &other.title),
+                finding_axis2(
+                    other.asset.as_deref(),
+                    &other.target,
+                    other.endpoint.as_deref(),
+                    &other.code_locations,
+                ),
+                primary_sink_location(&other.code_locations),
+            ) else {
+                continue;
+            };
+            if axis1 != other_axis1 || axis2 != other_axis2 {
+                continue;
+            }
+            if let Some((file, cand_line, other_line)) = sink_locations_proximate(cand_sink, other_sink) {
+                return if is_update {
+                    Err(format!(
+                        "Updating finding `{target_id}` collides by sink proximity (`{file}:{cand_line}` within ±5 lines of `{file}:{other_line}`) with active finding `{}` (`{}`, severity `{}`). Revise `{}` or withdraw `{target_id}` instead.",
+                        other.id,
+                        other.title,
+                        other.severity.as_str(),
+                        other.id,
+                    ))
+                } else {
+                    Err(format!(
+                        "Duplicate finding detected by sink proximity (`{file}:{cand_line}` within ±5 lines of `{file}:{other_line}`): matches active finding `{}` (`{}`, severity `{}`). Use `finding_update` with `id` `{}` to revise it instead of filing a duplicate.",
+                        other.id,
+                        other.title,
+                        other.severity.as_str(),
+                        other.id,
+                    ))
+                };
+            }
+        }
+        Ok(())
     }
 
     pub fn apply(&mut self, op: &SecurityOp, n: u64, session: &SessionId) {
@@ -3517,5 +3737,329 @@ mod tests {
             },
         );
         assert!(l.security.has_open_coverage_gaps(&l.evidence));
+    }
+
+    #[test]
+    fn source_dedup_workspace_axis_sink_last_and_sink_proximity_across_record_and_update() {
+        assert_eq!(canonical_vuln_class(Some("CWE-089"), "anything"), Some("cwe_89".into()));
+        assert_eq!(canonical_vuln_class(Some("cwe-89"), "anything"), Some("cwe_89".into()));
+        assert_eq!(canonical_vuln_class(Some("CWE-000"), "anything"), Some("cwe_0".into()));
+        assert_eq!(canonical_vuln_class(Some("bad"), "SQL Injection"), None);
+        assert_eq!(canonical_vuln_class(None, "Heap Buffer Overflow in decoder"), Some("buffer_overflow".into()));
+        assert_eq!(canonical_vuln_class(None, "Use-After-Free on teardown"), Some("use_after_free".into()));
+        assert_eq!(canonical_vuln_class(None, "Out of bounds read in lexer"), Some("out_of_bounds".into()));
+        assert_eq!(canonical_vuln_class(None, "Regex Denial of Service in router"), Some("redos".into()));
+
+        // Workspace Axis-2 unifies whitespace targets and relative file targets; Axis-3 picks labelled sink, else last.
+        let locs_entry_then_sink = vec![
+            CodeLocation {
+                file: "src/api/entry.c".into(),
+                start_line: 10,
+                end_line: 12,
+                snippet: None,
+                label: Some("HTTP entrypoint".into()),
+                fix_before: None,
+                fix_after: None,
+            },
+            CodeLocation {
+                file: "./src/core/parser.c".into(),
+                start_line: 200,
+                end_line: 204,
+                snippet: None,
+                label: Some("Unsafe memcpy SINK".into()),
+                fix_before: None,
+                fix_after: None,
+            },
+            CodeLocation {
+                file: "src/core/cleanup.c".into(),
+                start_line: 310,
+                end_line: 312,
+                snippet: None,
+                label: Some("post-call helper".into()),
+                fix_before: None,
+                fix_after: None,
+            },
+        ];
+        assert_eq!(primary_sink_location(&locs_entry_then_sink).unwrap().start_line, 200);
+
+        let locs_unlabelled = vec![
+            CodeLocation {
+                file: "src/api/other_entry.c".into(),
+                start_line: 55,
+                end_line: 55,
+                snippet: None,
+                label: Some("caller".into()),
+                fix_before: None,
+                fix_after: None,
+            },
+            CodeLocation {
+                file: "src/core/parser.c".into(),
+                start_line: 200,
+                end_line: 201,
+                snippet: None,
+                label: None,
+                fix_before: None,
+                fix_after: None,
+            },
+        ];
+        assert_eq!(primary_sink_location(&locs_unlabelled).unwrap().start_line, 200);
+
+        let fp_ws = finding_fingerprint_from_parts(
+            Some("CWE-0787"),
+            "Heap overflow via HTTP entrypoint",
+            None,
+            "local workspace vllm",
+            None,
+            &locs_entry_then_sink,
+        )
+        .unwrap();
+        let fp_rel = finding_fingerprint_from_parts(
+            Some("CWE-787"),
+            "Buffer overflow via CLI caller",
+            None,
+            "src/core/parser.c",
+            None,
+            &locs_unlabelled,
+        )
+        .unwrap();
+        let fp_dot = finding_fingerprint_from_parts(
+            Some("CWE-787"),
+            "OOB write",
+            None,
+            "./parser.c",
+            None,
+            &locs_unlabelled,
+        )
+        .unwrap();
+        assert_eq!(fp_ws, fp_rel);
+        assert_eq!(fp_rel, fp_dot);
+
+        let mut l = ledger();
+        let make_vr = |title: &str, target: &str, cwe: &str, locs: Vec<CodeLocation>| FindingInput {
+            title: title.into(),
+            description: "desc".into(),
+            impact: "impact".into(),
+            target: target.into(),
+            evidence: vec!["e1".into()],
+            counterevidence: "checked bounds".into(),
+            confidence: FindingConfidence::High,
+            confidence_rationale: None,
+            severity_change_conditions: "none".into(),
+            cvss_breakdown: None,
+            severity: Some(FindingSeverity::High),
+            technical_analysis: None,
+            remediation_steps: None,
+            assumptions: None,
+            poc_description: None,
+            poc_handle: None,
+            fix_effort: None,
+            endpoint: None,
+            method: None,
+            cve: None,
+            cwe: Some(cwe.into()),
+            code_locations: locs,
+            fix_verification: None,
+            http_exchanges: vec![],
+            asset: None,
+            claim: None,
+        };
+
+        let f1 = make_vr("Heap overflow via entrypoint A", "local workspace demo", "CWE-0787", locs_entry_then_sink);
+        let f1_id = f1.id();
+        apply(&mut l, SecurityOp::FindingRecord { finding: Box::new(f1) });
+
+        // Different entrypoint + sink 4 lines away (204 vs 200, abs_diff == 4 <= 5) -> rejected by sink proximity!
+        let near_sink = make_vr(
+            "Heap overflow via entrypoint B",
+            "./src/core/parser.c",
+            "CWE-787",
+            vec![
+                CodeLocation {
+                    file: "src/cli/main.c".into(),
+                    start_line: 15,
+                    end_line: 15,
+                    snippet: None,
+                    label: Some("entrypoint".into()),
+                    fix_before: None,
+                    fix_after: None,
+                },
+                CodeLocation {
+                    file: "src/core/parser.c".into(),
+                    start_line: 205,
+                    end_line: 206,
+                    snippet: None,
+                    label: None,
+                    fix_before: None,
+                    fix_after: None,
+                },
+            ],
+        );
+        let err = l
+            .validate(&LedgerOp::Security(SecurityOp::FindingRecord { finding: Box::new(near_sink) }), false)
+            .unwrap_err();
+        assert!(err.contains("sink proximity") && err.contains(&f1_id), "{err}");
+
+        // Overlapping span [190, 202] vs [200, 204] (even with start_line abs_diff == 10 > 5) -> rejected!
+        let overlap_sink = make_vr(
+            "Heap overflow spanning block",
+            "demo",
+            "CWE-787",
+            vec![CodeLocation {
+                file: "src/core/parser.c".into(),
+                start_line: 190,
+                end_line: 202,
+                snippet: None,
+                label: Some("sink block".into()),
+                fix_before: None,
+                fix_after: None,
+            }],
+        );
+        assert!(l
+            .validate(&LedgerOp::Security(SecurityOp::FindingRecord { finding: Box::new(overlap_sink) }), false)
+            .unwrap_err()
+            .contains("sink proximity"));
+
+        // Sink 20 lines away (line 220) -> distinct finding, accepted!
+        let f2 = make_vr(
+            "Separate overflow in footer parser",
+            "local workspace demo",
+            "CWE-787",
+            vec![CodeLocation {
+                file: "src/core/parser.c".into(),
+                start_line: 220,
+                end_line: 222,
+                snippet: None,
+                label: Some("footer sink".into()),
+                fix_before: None,
+                fix_after: None,
+            }],
+        );
+        let f2_id = f2.id();
+        apply(&mut l, SecurityOp::FindingRecord { finding: Box::new(f2) });
+
+        // Updating f2's code_locations onto line 203 (within ±5 of f1 at 200) MUST be rejected!
+        let bad_update_prox = SecurityOp::FindingUpdate {
+            update: Box::new(FindingUpdateInput {
+                id: f2_id.clone(),
+                update_reason: "move sink".into(),
+                title: None,
+                description: None,
+                impact: None,
+                target: None,
+                evidence: vec![],
+                counterevidence: None,
+                confidence: None,
+                confidence_rationale: None,
+                severity_change_conditions: None,
+                cvss_breakdown: None,
+                severity: None,
+                technical_analysis: None,
+                remediation_steps: None,
+                assumptions: None,
+                poc_description: None,
+                poc_handle: None,
+                fix_effort: None,
+                endpoint: None,
+                method: None,
+                cve: None,
+                cwe: None,
+                code_locations: Some(vec![CodeLocation {
+                    file: "src/core/parser.c".into(),
+                    start_line: 203,
+                    end_line: 203,
+                    snippet: None,
+                    label: Some("sink".into()),
+                    fix_before: None,
+                    fix_after: None,
+                }]),
+                fix_verification: None,
+                http_exchanges: vec![],
+                status: None,
+                withdrawn_reason: None,
+            }),
+        };
+        let upd_err = l.validate(&LedgerOp::Security(bad_update_prox), false).unwrap_err();
+        assert!(upd_err.contains("sink proximity") && upd_err.contains(&f1_id), "{upd_err}");
+
+        // Updating f2's code_locations onto exact line 200 (exact 3-axis fingerprint collision) MUST also be rejected!
+        let bad_update_fp = SecurityOp::FindingUpdate {
+            update: Box::new(FindingUpdateInput {
+                id: f2_id.clone(),
+                update_reason: "move sink exact".into(),
+                title: None,
+                description: None,
+                impact: None,
+                target: None,
+                evidence: vec![],
+                counterevidence: None,
+                confidence: None,
+                confidence_rationale: None,
+                severity_change_conditions: None,
+                cvss_breakdown: None,
+                severity: None,
+                technical_analysis: None,
+                remediation_steps: None,
+                assumptions: None,
+                poc_description: None,
+                poc_handle: None,
+                fix_effort: None,
+                endpoint: None,
+                method: None,
+                cve: None,
+                cwe: None,
+                code_locations: Some(vec![CodeLocation {
+                    file: "src/core/parser.c".into(),
+                    start_line: 200,
+                    end_line: 200,
+                    snippet: None,
+                    label: Some("sink".into()),
+                    fix_before: None,
+                    fix_after: None,
+                }]),
+                fix_verification: None,
+                http_exchanges: vec![],
+                status: None,
+                withdrawn_reason: None,
+            }),
+        };
+        let fp_err = l.validate(&LedgerOp::Security(bad_update_fp), false).unwrap_err();
+        assert!(fp_err.contains("3-axis fingerprint") && fp_err.contains(&f1_id), "{fp_err}");
+
+        // Updating f1 itself (same id) or withdrawing f2 succeeds cleanly.
+        apply(
+            &mut l,
+            SecurityOp::FindingUpdate {
+                update: Box::new(FindingUpdateInput {
+                    id: f1_id,
+                    update_reason: "refine description".into(),
+                    title: None,
+                    description: Some("Refined root cause analysis.".into()),
+                    impact: None,
+                    target: None,
+                    evidence: vec![],
+                    counterevidence: None,
+                    confidence: None,
+                    confidence_rationale: None,
+                    severity_change_conditions: None,
+                    cvss_breakdown: None,
+                    severity: None,
+                    technical_analysis: None,
+                    remediation_steps: None,
+                    assumptions: None,
+                    poc_description: None,
+                    poc_handle: None,
+                    fix_effort: None,
+                    endpoint: None,
+                    method: None,
+                    cve: None,
+                    cwe: None,
+                    code_locations: None,
+                    fix_verification: None,
+                    http_exchanges: vec![],
+                    status: None,
+                    withdrawn_reason: None,
+                }),
+            },
+        );
     }
 }
