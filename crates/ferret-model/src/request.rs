@@ -16,14 +16,17 @@
 //! 4. `"tool_choice"`: omitted for `Auto`; `"required"`, `"none"`, or
 //!    `{"type":"function","function":{"name":…}}` — omitted when `tools` is empty
 //! 5. `"stream": true`, `"stream_options": {"include_usage": true}`
-//! 6. `"max_tokens"` when set
-//! 7. `"seed"` when set
-//! 8. every key of `profile_extra`, then every key of `self.extra`, in their own order. A later
-//!    value replaces an earlier one in place. Keys named in [`RESERVED`] are never taken from either
-//!    map (they are skipped).
+//! 6. every key of `profile_extra`, in its own order
+//! 7. `"max_tokens"` when set (replacing `"max_tokens"` from `profile_extra` in place)
+//! 8. `"seed"` when set (replacing `"seed"` from `profile_extra` in place)
+//! 9. every key of `self.extra`, in its own order
 //!
-//! Tests required: key order; omission rules; reserved keys skipped; `self.extra` overriding
-//! `profile_extra`; two calls give identical strings.
+//! A later value replaces an earlier one in place. Keys named in [`RESERVED`] (`"model"`, `"messages"`,
+//! `"tools"`, `"tool_choice"`, `"n"`, `"stream"`, `"stream_options"`) are never taken from either map
+//! (they are skipped).
+//!
+//! Tests required: key order; omission rules; reserved keys skipped; `max_tokens` and `seed` overriding
+//! `profile_extra` while `self.extra` overrides both; two calls give identical strings.
 
 use base64::Engine;
 use ferret_core::blob::BlobStore;
@@ -74,7 +77,7 @@ impl fmt::Debug for ImageResolver {
 }
 
 /// Body keys that only this module sets.
-pub const RESERVED: &[&str] = &["model", "messages", "tools", "stream", "stream_options"];
+pub const RESERVED: &[&str] = &["model", "messages", "tools", "tool_choice", "n", "stream", "stream_options"];
 
 #[derive(Clone, Debug, PartialEq, Eq, Default)]
 pub enum ToolChoice {
@@ -128,19 +131,23 @@ impl ChatRequest {
         }
         body.insert("stream".into(), Value::Bool(true));
         body.insert("stream_options".into(), json!({ "include_usage": true }));
+        // `insert` on an existing key keeps its position (serde_json has `preserve_order`), so a later
+        // value replaces an earlier one in place: explicit `max_tokens` and `seed` override `profile_extra`,
+        // and `self.extra` overrides both.
+        for (k, v) in profile_extra {
+            if !RESERVED.contains(&k.as_str()) {
+                body.insert(k.clone(), v.clone());
+            }
+        }
         if let Some(n) = self.max_tokens {
             body.insert("max_tokens".into(), json!(n));
         }
         if let Some(n) = self.seed {
             body.insert("seed".into(), json!(n));
         }
-        // `insert` on an existing key keeps its position (serde_json has `preserve_order`), so a later
-        // map replaces an earlier value in place.
-        for extra in [profile_extra, &self.extra] {
-            for (k, v) in extra {
-                if !RESERVED.contains(&k.as_str()) {
-                    body.insert(k.clone(), v.clone());
-                }
+        for (k, v) in &self.extra {
+            if !RESERVED.contains(&k.as_str()) {
+                body.insert(k.clone(), v.clone());
             }
         }
         Value::Object(body)
@@ -253,9 +260,9 @@ mod tests {
                 "tool_choice",
                 "stream",
                 "stream_options",
+                "temperature",
                 "max_tokens",
                 "seed",
-                "temperature",
                 "top_p"
             ]
         );
@@ -298,14 +305,18 @@ mod tests {
 
     #[test]
     fn reserved_keys_skipped() {
-        let profile =
-            map(json!({"model": "x", "messages": [], "tools": [1], "stream": false, "stream_options": {}, "ok": 1}));
+        let profile = map(json!({
+            "model": "x", "messages": [], "tools": [1], "tool_choice": "none", "n": 4,
+            "stream": false, "stream_options": {}, "ok": 1
+        }));
         let mut r = full();
-        r.extra = map(json!({"model": "y", "stream": false, "ok2": 2}));
+        r.extra = map(json!({"model": "y", "tool_choice": "none", "n": 8, "stream": false, "ok2": 2}));
         let body = r.body("m", &profile);
         assert_eq!(body["model"], "m");
         assert_eq!(body["messages"].as_array().map(Vec::len), Some(2));
         assert_eq!(body["tools"].as_array().map(Vec::len), Some(2));
+        assert_eq!(body["tool_choice"], "required");
+        assert!(body.get("n").is_none());
         assert_eq!(body["stream"], true);
         assert_eq!(body["stream_options"], json!({"include_usage": true}));
         assert_eq!(body["ok"], 1);
@@ -314,24 +325,55 @@ mod tests {
 
     #[test]
     fn reserved_keys_skipped_without_tools() {
-        let profile = map(json!({"tools": [1]}));
+        let profile = map(json!({"tools": [1], "tool_choice": "required", "n": 3}));
         let body = ChatRequest::default().body("m", &profile);
         assert!(body.get("tools").is_none());
+        assert!(body.get("tool_choice").is_none());
+        assert!(body.get("n").is_none());
+
+        let auto_tools = ChatRequest { tools: vec![spec("a")], ..Default::default() }.body("m", &profile);
+        assert!(auto_tools.get("tool_choice").is_none());
+        assert!(auto_tools.get("n").is_none());
     }
 
     #[test]
     fn extra_overrides_profile_extra_in_place() {
-        let profile = map(json!({"a": 1, "b": 2, "seed": 1}));
+        let profile = map(json!({"a": 1, "b": 2, "seed": 1, "max_tokens": 50}));
         let mut r = full();
         r.extra = map(json!({"c": 3, "a": 10}));
         let body = r.body("m", &profile);
         assert_eq!(body["a"], 10);
+        // Explicit `max_tokens` and `seed` on `ChatRequest` override `profile_extra` in place.
+        assert_eq!(body["seed"], 7);
+        assert_eq!(body["max_tokens"], 100);
         let k = keys(&body);
-        let tail: Vec<&str> = k.iter().skip(8).map(String::as_str).collect();
-        // `seed` was set earlier and is replaced where it already stood; `a` keeps its profile slot.
-        assert_eq!(body["seed"], 1);
-        assert_eq!(tail, ["a", "b", "c"]);
-        assert_eq!(k[7], "seed");
+        let tail: Vec<&str> = k.iter().skip(6).map(String::as_str).collect();
+        assert_eq!(tail, ["a", "b", "seed", "max_tokens", "c"]);
+    }
+
+    #[test]
+    fn explicit_max_tokens_and_seed_beat_profile_extra_while_self_extra_beats_all() {
+        let profile = map(json!({"max_tokens": 16384, "seed": 42, "temperature": 0.2}));
+        // Unset on request: profile defaults stand.
+        let unset = ChatRequest::default().body("m", &profile);
+        assert_eq!(unset["max_tokens"], 16384);
+        assert_eq!(unset["seed"], 42);
+
+        // Explicit per-vote seed and compaction max_tokens beat profile_extra.
+        let vote = ChatRequest { max_tokens: Some(256), seed: Some(3), ..Default::default() }.body("m", &profile);
+        assert_eq!(vote["max_tokens"], 256);
+        assert_eq!(vote["seed"], 3);
+
+        // Request-specific `extra` overrides everything.
+        let forced = ChatRequest {
+            max_tokens: Some(256),
+            seed: Some(3),
+            extra: map(json!({"seed": 99, "max_tokens": 512})),
+            ..Default::default()
+        }
+        .body("m", &profile);
+        assert_eq!(forced["max_tokens"], 512);
+        assert_eq!(forced["seed"], 99);
     }
 
     #[test]
