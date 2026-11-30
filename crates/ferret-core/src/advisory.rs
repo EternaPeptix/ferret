@@ -182,14 +182,17 @@ fn render_advisory_inner(
             AdvisoryFormat::GhsaMarkdown => {
                 let mut s = String::from("# Security Advisory\n\nNo active security findings recorded.\n");
                 if let Some(mid) = non_empty(opts.mission_id.as_deref()) {
-                    s.push_str(&format!("\nMission: `{}`\n", scrub.text(mid)));
+                    s.push_str(&format!("\nMission: `{}`\n", scrub_text_and_inline_urls(&scrub, mid)));
                 }
                 s
             }
             AdvisoryFormat::AsfPlain => {
                 let mut s = String::from("NO ACTIVE SECURITY FINDINGS RECORDED\n");
                 if let Some(mid) = non_empty(opts.mission_id.as_deref()) {
-                    s.push_str(&format!("  Mission: {}\n", strip_markdown(&scrub.text(mid))));
+                    s.push_str(&format!(
+                        "  Mission: {}\n",
+                        strip_markdown(&scrub_text_and_inline_urls(&scrub, mid))
+                    ));
                 }
                 s
             }
@@ -308,41 +311,50 @@ fn read_poc_excerpt(
 }
 
 /// Scrub both free-text secrets (`Scrubber::text`) and embedded `http(s)://` URL query/userinfo
-/// secrets (`Scrubber::url`) inside prose, PoC scripts, snippets, and quotes.
+/// secrets (`Scrubber::url`) inside prose, PoC scripts, snippets, and quotes without slicing inside
+/// multi-byte UTF-8 code points.
 fn scrub_text_and_inline_urls(scrub: &Scrubber<'_>, raw: &str) -> String {
     let mut url_scrubbed = String::with_capacity(raw.len());
     let mut cursor = 0usize;
-    while let Some(rel) = raw[cursor..].find("://") {
+    while let Some(rel) = raw.get(cursor..).and_then(|s| s.find("://")) {
         let sep_at = cursor + rel;
-        let scheme_start = raw[cursor..sep_at]
-            .rfind(|c: char| !c.is_ascii_alphabetic())
-            .map_or(cursor, |p| cursor + p + 1);
-        let scheme = &raw[scheme_start..sep_at];
+        let prefix = raw.get(cursor..sep_at).unwrap_or("");
+        let scheme_start = prefix
+            .char_indices()
+            .rfind(|(_, c)| !c.is_ascii_alphabetic())
+            .map_or(cursor, |(p, c)| cursor + p + c.len_utf8());
+        let scheme = raw.get(scheme_start..sep_at).unwrap_or("");
         if !scheme.eq_ignore_ascii_case("http") && !scheme.eq_ignore_ascii_case("https") {
             let next = sep_at + 3;
-            url_scrubbed.push_str(&raw[cursor..next]);
+            url_scrubbed.push_str(raw.get(cursor..next).unwrap_or(""));
             cursor = next;
             continue;
         }
-        url_scrubbed.push_str(&raw[cursor..scheme_start]);
-        let after_scheme = &raw[scheme_start..];
+        url_scrubbed.push_str(raw.get(cursor..scheme_start).unwrap_or(""));
+        let after_scheme = raw.get(scheme_start..).unwrap_or("");
         let mut url_end = after_scheme
             .find(|c: char| {
-                c.is_whitespace() || matches!(c, '"' | '\'' | '`' | '(' | ')' | '<' | '>' | '[' | ']')
+                c.is_whitespace()
+                    || matches!(
+                        c,
+                        '"' | '\'' | '`' | '(' | ')' | '<' | '>' | '[' | ']' | '“' | '”' | '‘' | '’' | '—' | '–'
+                    )
             })
             .map_or(raw.len(), |off| scheme_start + off);
         while url_end > sep_at + 3 {
-            let Some(last_ch) = raw[..url_end].chars().next_back() else { break };
+            let Some(last_ch) = raw.get(..url_end).and_then(|s| s.chars().next_back()) else {
+                break;
+            };
             if matches!(last_ch, '.' | ',' | ';') {
                 url_end -= last_ch.len_utf8();
             } else {
                 break;
             }
         }
-        url_scrubbed.push_str(&scrub.url(&raw[scheme_start..url_end]));
+        url_scrubbed.push_str(&scrub.url(raw.get(scheme_start..url_end).unwrap_or("")));
         cursor = url_end;
     }
-    url_scrubbed.push_str(&raw[cursor..]);
+    url_scrubbed.push_str(raw.get(cursor..).unwrap_or(""));
     scrub.text(&url_scrubbed).into_owned()
 }
 
@@ -356,14 +368,14 @@ fn render_ghsa_one(
 ) -> String {
     let mut out = String::new();
     let h_prefix = if single { "#" } else { "##" };
-    let title = scrub.text(&f.title);
+    let title = scrub_text_and_inline_urls(scrub, &f.title);
     out.push_str(&format!("{h_prefix} {}\n\n", one_line(&title)));
 
     if f.status == FindingStatus::Withdrawn {
         let why = f
             .withdrawn_reason
             .as_deref()
-            .map(|r| scrub.text(r).into_owned())
+            .map(|r| scrub_text_and_inline_urls(scrub, r))
             .unwrap_or_else(|| "withdrawn".to_string());
         out.push_str(&format!("> **Status: WITHDRAWN** — {}\n\n", one_line(&why)));
     }
@@ -390,7 +402,7 @@ fn render_ghsa_one(
 
     let mut loc_meta = Vec::new();
     if let Some(proj) = non_empty(opts.project.as_deref()) {
-        loc_meta.push(format!("**Project:** `{}`", one_line(&scrub.text(proj))));
+        loc_meta.push(format!("**Project:** `{}`", one_line(&scrub_text_and_inline_urls(scrub, proj))));
     }
     if !f.target.trim().is_empty() {
         loc_meta.push(format!("**Target:** `{}`", one_line(&scrub.url(&f.target))));
@@ -404,10 +416,10 @@ fn render_ghsa_one(
         }
     }
     if let Some(ver) = non_empty(opts.version.as_deref()) {
-        loc_meta.push(format!("**Tested Version:** `{}`", one_line(&scrub.text(ver))));
+        loc_meta.push(format!("**Tested Version:** `{}`", one_line(&scrub_text_and_inline_urls(scrub, ver))));
     }
     if let Some(mid) = non_empty(opts.mission_id.as_deref()) {
-        loc_meta.push(format!("**Mission:** `{}`", one_line(&scrub.text(mid))));
+        loc_meta.push(format!("**Mission:** `{}`", one_line(&scrub_text_and_inline_urls(scrub, mid))));
     }
     if !loc_meta.is_empty() {
         out.push_str(&loc_meta.join(" | "));
@@ -435,7 +447,7 @@ fn render_ghsa_one(
                 format!("{file}:{}", loc.start_line)
             };
             match non_empty(loc.label.as_deref()) {
-                Some(lbl) => out.push_str(&format!("- `{span}` — {}\n", one_line(&scrub.text(lbl)))),
+                Some(lbl) => out.push_str(&format!("- `{span}` — {}\n", one_line(&scrub_text_and_inline_urls(scrub, lbl)))),
                 None => out.push_str(&format!("- `{span}`\n")),
             }
             if let Some(snip) = non_empty(loc.snippet.as_deref()) {
@@ -491,17 +503,17 @@ fn render_ghsa_one(
     }
 
     out.push_str("### Impact\n\n");
-    out.push_str(scrub.text(&f.impact).trim());
+    out.push_str(scrub_text_and_inline_urls(scrub, &f.impact).trim());
     out.push_str("\n\n");
     out.push_str(&format!(
         "**Severity Conditions:** {}\n\n",
-        scrub.text(&f.severity_change_conditions).trim()
+        scrub_text_and_inline_urls(scrub, &f.severity_change_conditions).trim()
     ));
 
     out.push_str("### Remediation\n\n");
     let mut wrote_fix = false;
     if let Some(rem) = non_empty(f.remediation_steps.as_deref()) {
-        out.push_str(scrub.text(rem).trim());
+        out.push_str(scrub_text_and_inline_urls(scrub, rem).trim());
         out.push_str("\n\n");
         wrote_fix = true;
     }
@@ -510,13 +522,18 @@ fn render_ghsa_one(
         else {
             continue;
         };
-        let diff = format_unified_snippet(file, loc.start_line, &scrub.text(before), &scrub.text(after));
+        let diff = format_unified_snippet(
+            file,
+            loc.start_line,
+            &scrub_text_and_inline_urls(scrub, before),
+            &scrub_text_and_inline_urls(scrub, after),
+        );
         out.push_str(&fenced_block("diff", diff.trim_end()));
         out.push('\n');
         wrote_fix = true;
     }
     if let Some(verif) = non_empty(f.fix_verification.as_deref()) {
-        out.push_str(&format!("**Fix Verification:** {}\n\n", scrub.text(verif).trim()));
+        out.push_str(&format!("**Fix Verification:** {}\n\n", scrub_text_and_inline_urls(scrub, verif).trim()));
         wrote_fix = true;
     }
     if !wrote_fix {
@@ -541,16 +558,16 @@ fn render_asf_one(
 ) -> String {
     let mut out = String::new();
     let recipient = non_empty(opts.recipient.as_deref())
-        .map(|r| strip_markdown(&one_line(&scrub.text(r))))
+        .map(|r| strip_markdown(&one_line(&scrub_text_and_inline_urls(scrub, r))))
         .unwrap_or_else(|| "security@apache.org".to_string());
     let project = non_empty(opts.project.as_deref())
-        .map(|p| strip_markdown(&one_line(&scrub.text(p))))
+        .map(|p| strip_markdown(&one_line(&scrub_text_and_inline_urls(scrub, p))))
         .unwrap_or_else(|| {
             let t = scrub.url(&f.target);
             let stripped = strip_markdown(&one_line(&t));
             if stripped.is_empty() { "Target Project".to_string() } else { stripped }
         });
-    let raw_title = strip_markdown(&one_line(&scrub.text(&f.title)));
+    let raw_title = strip_markdown(&one_line(&scrub_text_and_inline_urls(scrub, &f.title)));
     let subject_body = format!("{project}: {raw_title}");
     let subject_cut = truncate_chars(&subject_body, ASF_SUBJECT_MAX_CHARS);
 
@@ -565,7 +582,7 @@ fn render_asf_one(
         let why = f
             .withdrawn_reason
             .as_deref()
-            .map(|r| strip_markdown(&one_line(&scrub.text(r))))
+            .map(|r| strip_markdown(&one_line(&scrub_text_and_inline_urls(scrub, r))))
             .unwrap_or_else(|| "withdrawn".to_string());
         out.push_str(&format!("STATUS\n  WITHDRAWN ({why})\n\n"));
     }
@@ -597,7 +614,7 @@ fn render_asf_one(
         out.push_str(&format!("  Target: {}\n", strip_markdown(&one_line(&scrub.url(&f.target)))));
     }
     if let Some(ver) = non_empty(opts.version.as_deref()) {
-        out.push_str(&format!("  Version / Commit: {}\n", strip_markdown(&one_line(&scrub.text(ver)))));
+        out.push_str(&format!("  Version / Commit: {}\n", strip_markdown(&one_line(&scrub_text_and_inline_urls(scrub, ver)))));
     }
     if let Some(ep) = non_empty(f.endpoint.as_deref()) {
         let ep_clean = strip_markdown(&one_line(&scrub.url(ep)));
@@ -631,7 +648,7 @@ fn render_asf_one(
             format!("{file}:{}", loc.start_line)
         };
         match non_empty(loc.label.as_deref()) {
-            Some(lbl) => out.push_str(&format!("  Trace: {span} ({})\n", strip_markdown(&one_line(&scrub.text(lbl))))),
+            Some(lbl) => out.push_str(&format!("  Trace: {span} ({})\n", strip_markdown(&one_line(&scrub_text_and_inline_urls(scrub, lbl))))),
             None => out.push_str(&format!("  Trace: {span}\n")),
         }
         if let Some(snip) = non_empty(loc.snippet.as_deref()) {
@@ -668,7 +685,7 @@ fn render_asf_one(
     out.push('\n');
 
     out.push_str("IMPACT\n");
-    out.push_str(&indent_plain(&strip_markdown(&scrub.text(&f.impact)), "  "));
+    out.push_str(&indent_plain(&strip_markdown(&scrub_text_and_inline_urls(scrub, &f.impact)), "  "));
     if let Some(cwe) = non_empty(f.cwe.as_deref()) {
         out.push_str(&format!("  {cwe}.\n"));
     }
@@ -689,19 +706,19 @@ fn render_asf_one(
     out.push('\n');
 
     out.push_str("COUNTEREVIDENCE & CONDITIONS\n");
-    out.push_str(&indent_plain(&strip_markdown(&scrub.text(&f.counterevidence)), "  "));
+    out.push_str(&indent_plain(&strip_markdown(&scrub_text_and_inline_urls(scrub, &f.counterevidence)), "  "));
     if let Some(assump) = non_empty(f.assumptions.as_deref()) {
-        out.push_str(&format!("  Assumptions: {}\n", strip_markdown(&one_line(&scrub.text(assump)))));
+        out.push_str(&format!("  Assumptions: {}\n", strip_markdown(&one_line(&scrub_text_and_inline_urls(scrub, assump)))));
     }
     out.push_str(&format!(
         "  Severity conditions: {}\n\n",
-        strip_markdown(&one_line(&scrub.text(&f.severity_change_conditions)))
+        strip_markdown(&one_line(&scrub_text_and_inline_urls(scrub, &f.severity_change_conditions)))
     ));
 
     out.push_str("SUGGESTED FIX\n");
     let mut wrote_fix = false;
     if let Some(rem) = non_empty(f.remediation_steps.as_deref()) {
-        out.push_str(&indent_plain(&strip_markdown(&scrub.text(rem)), "  "));
+        out.push_str(&indent_plain(&strip_markdown(&scrub_text_and_inline_urls(scrub, rem)), "  "));
         wrote_fix = true;
     }
     for (file, loc) in &safe_locs {
@@ -711,13 +728,13 @@ fn render_asf_one(
         };
         out.push_str(&format!("  File {}:{}\n", file, loc.start_line));
         out.push_str("    Before:\n");
-        out.push_str(&indent_plain(&strip_code_fences(&scrub.text(before)), "      "));
+        out.push_str(&indent_plain(&strip_code_fences(&scrub_text_and_inline_urls(scrub, before)), "      "));
         out.push_str("    After:\n");
-        out.push_str(&indent_plain(&strip_code_fences(&scrub.text(after)), "      "));
+        out.push_str(&indent_plain(&strip_code_fences(&scrub_text_and_inline_urls(scrub, after)), "      "));
         wrote_fix = true;
     }
     if let Some(verif) = non_empty(f.fix_verification.as_deref()) {
-        out.push_str(&format!("  Verification: {}\n", strip_markdown(&one_line(&scrub.text(verif)))));
+        out.push_str(&format!("  Verification: {}\n", strip_markdown(&one_line(&scrub_text_and_inline_urls(scrub, verif)))));
         wrote_fix = true;
     }
     if !wrote_fix {
@@ -746,17 +763,17 @@ fn render_evidence_md(ids: &[String], ev_by_id: &HashMap<&str, &Evidence>, scrub
             .blob
             .as_ref()
             .map(|b| {
-                let h = &b.as_str()[..b.as_str().len().min(16)];
+                let h: String = b.as_str().chars().take(16).collect();
                 match e.input.lines {
                     Some((a, z)) => format!(", `out:{h}` lines {a}–{z}"),
                     None => format!(", `out:{h}`"),
                 }
             })
             .unwrap_or_default();
-        let note = one_line(&scrub.text(&e.input.note));
+        let note = one_line(&scrub_text_and_inline_urls(scrub, &e.input.note));
         out.push_str(&format!("- `{}` (`{grade}` via `{tool}`{handle}): {note}\n", e.id));
         if let Some(q) = non_empty(e.input.quote.as_deref()) {
-            let clean_q = scrub.text(q);
+            let clean_q = scrub_text_and_inline_urls(scrub, q);
             out.push_str(&fenced_block("", clean_q.trim_end()));
         }
     }
@@ -771,10 +788,10 @@ fn render_evidence_plain(ids: &[String], ev_by_id: &HashMap<&str, &Evidence>, sc
         };
         let grade = e.input.grade_or_kind().as_str();
         let tool = e.input.tool.as_deref().unwrap_or("tool");
-        let note = strip_markdown(&one_line(&scrub.text(&e.input.note)));
+        let note = strip_markdown(&one_line(&scrub_text_and_inline_urls(scrub, &e.input.note)));
         out.push_str(&format!("    [{} · {grade} · {tool}] {note}\n", e.id));
         if let Some(q) = non_empty(e.input.quote.as_deref()) {
-            out.push_str(&indent_plain(&strip_code_fences(&scrub.text(q)), "      "));
+            out.push_str(&indent_plain(&strip_code_fences(&scrub_text_and_inline_urls(scrub, q)), "      "));
         }
     }
     out
@@ -899,7 +916,7 @@ fn truncate_utf8(s: &str, max_bytes: usize) -> &str {
     while end > 0 && !s.is_char_boundary(end) {
         end -= 1;
     }
-    &s[..end]
+    s.get(..end).unwrap_or("")
 }
 
 fn truncate_chars(s: &str, max_chars: usize) -> String {
@@ -1291,5 +1308,113 @@ mod tests {
         )
         .unwrap();
         assert!(explicit_withdrawn.contains("WITHDRAWN"));
+    }
+
+    #[test]
+    fn multibyte_utf8_abutting_urls_and_non_ascii_blob_ids_never_panic_and_scrub_every_field() {
+        let dir = tempfile::tempdir().unwrap();
+        let blobs = BlobStore::open(dir.path().join("blobs")).unwrap();
+        let poc_blob = blobs
+            .put_bytes(
+                "—https://u1:pw_emdash@api.example.test/p?api_key=key_emdash\n“http://api.example.test/q?token=tok_smartquote”\n→https://api.example.test/r?secret=sec_arrow—done\n中文https://api.example.test/s?access_token=tok_cjk\n"
+                    .as_bytes(),
+            )
+            .unwrap();
+
+        let mut l = LedgerState::default();
+        l.evidence.push(Evidence {
+            id: "e1".into(),
+            n: 1,
+            input: EvidenceInput {
+                claim: "c1".into(),
+                kind: EvidenceKind::Execution,
+                supports: true,
+                session: SessionId::from("s-lead"),
+                call_id: CallId::from("call-1"),
+                // Deserialized non-ASCII BlobId of > 16 bytes to verify char-boundary-safe handle truncation.
+                blob: Some(crate::ids::BlobId::from("αβγδεζηθικλμνξοπρστ")),
+                lines: Some((1, 2)),
+                quote: Some("Observed —https://u2:pw_quote@api.example.test/cb?api_key=key_quote”".into()),
+                note: "•https://api.example.test/note?token=tok_note".into(),
+                attested: true,
+                tool: Some("http_send".into()),
+                grade: Some(EvidenceGrade::Run),
+            },
+        });
+
+        let finding = FindingInput {
+            title: "Redirect leak —https://api.example.test/login?token=tok_title".into(),
+            description: "Flow: “http://api.example.test/step1?api_key=key_desc” →https://api.example.test/step2?secret=sec_desc".into(),
+            impact: "Exposes —https://u3:pw_impact@api.example.test/admin?access_token=tok_impact".into(),
+            target: "https://api.example.test".into(),
+            evidence: vec!["e1".into()],
+            counterevidence: "Checked —https://api.example.test/guard?api_key=key_counter".into(),
+            confidence: FindingConfidence::Medium,
+            confidence_rationale: Some("Partial trace →https://api.example.test/rat?token=tok_rat".into()),
+            severity_change_conditions: "Unless —https://api.example.test/cond?secret=sec_cond is blocked.".into(),
+            cvss_breakdown: None,
+            severity: Some(FindingSeverity::High),
+            technical_analysis: Some("Sink at “https://api.example.test/tech?api_key=key_tech”.".into()),
+            remediation_steps: Some("Strip query params on →https://api.example.test/rem?token=tok_rem.".into()),
+            assumptions: Some("Reachable via —https://api.example.test/assump?secret=sec_assump.".into()),
+            poc_description: Some("1. Request “http://api.example.test/poc?api_key=key_pocdesc”".into()),
+            poc_handle: Some(poc_blob.handle()),
+            fix_effort: Some(FixEffort::Low),
+            endpoint: Some("/login".into()),
+            method: Some("GET".into()),
+            cve: None,
+            cwe: Some("CWE-601".into()),
+            code_locations: vec![CodeLocation {
+                file: "src/redirect.rs".into(),
+                start_line: 12,
+                end_line: 12,
+                snippet: Some("// —https://api.example.test/snip?api_key=key_snip".into()),
+                label: Some("sink —https://api.example.test/lbl?token=tok_lbl".into()),
+                fix_before: Some("let u = \"—https://api.example.test/fb?api_key=key_fb\";".into()),
+                fix_after: Some("let u = \"→https://api.example.test/fa?token=tok_fa\";".into()),
+            }],
+            fix_verification: Some("Verified —https://api.example.test/verif?secret=sec_verif.".into()),
+            http_exchanges: vec![],
+            asset: None,
+            claim: None,
+        };
+        apply_sec(&mut l, "s-lead", SecurityOp::FindingRecord { finding: Box::new(finding) });
+
+        for format in [AdvisoryFormat::GhsaMarkdown, AdvisoryFormat::AsfPlain] {
+            let out = render_advisory(&l, &blobs, &AdvisoryOptions { format, ..Default::default() }).unwrap();
+            for leaked in [
+                "pw_emdash",
+                "key_emdash",
+                "tok_smartquote",
+                "sec_arrow",
+                "tok_cjk",
+                "pw_quote",
+                "key_quote",
+                "tok_note",
+                "tok_title",
+                "key_desc",
+                "sec_desc",
+                "pw_impact",
+                "tok_impact",
+                "key_counter",
+                "tok_rat",
+                "sec_cond",
+                "key_tech",
+                "tok_rem",
+                "sec_assump",
+                "key_pocdesc",
+                "key_snip",
+                "tok_lbl",
+                "key_fb",
+                "tok_fa",
+                "sec_verif",
+            ] {
+                assert!(
+                    !out.contains(leaked),
+                    "secret `{leaked}` leaked in {:?} with multi-byte prefix:\n{out}",
+                    format
+                );
+            }
+        }
     }
 }
