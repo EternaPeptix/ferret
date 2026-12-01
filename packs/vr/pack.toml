@@ -19,7 +19,7 @@ verifier = "judge"
 tools = [
   "bash", "job_wait", "job_kill", "job_list", "read", "glob", "grep", "out_read", "out_grep", "web_fetch",
   "box_exec", "box_get", "box_reset",
-  "plan", "step", "note", "claim", "claim_update", "evidence", "ledger", "pin", "log_search", "reflect",
+  "plan", "step", "note", "claim", "claim_update", "evidence", "ledger", "pin", "log_search", "reflect", "playbook_read",
   "security_record", "security_query", "security_ingest", "traffic_query", "traffic_diff",
   "http_send", "http_repeat", "http_authz_matrix", "oast_mint", "oast_poll", "codec_calc", "bin_survey", "bin_decompile", "bin_xrefs", "gdb_probe",
   "cve_lookup", "cve_search", "advisory_lookup", "dep_scan",
@@ -39,7 +39,7 @@ termination = "explicit"
 tools = [
   "bash", "job_wait", "job_kill", "job_list", "read", "write", "edit", "glob", "grep", "out_read", "out_grep", "web_fetch",
   "box_exec", "box_get", "box_reset",
-  "note", "claim", "claim_update", "evidence", "ledger", "pin", "log_search", "reflect",
+  "note", "claim", "claim_update", "evidence", "ledger", "pin", "log_search", "reflect", "playbook_read",
   "security_record", "security_query", "security_ingest", "traffic_query", "traffic_diff",
   "http_send", "http_repeat", "http_authz_matrix", "oast_mint", "oast_poll", "codec_calc", "bin_survey", "bin_decompile", "bin_xrefs", "gdb_probe",
   "cve_lookup", "advisory_lookup", "dep_scan",

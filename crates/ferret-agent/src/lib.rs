@@ -20,6 +20,7 @@ pub mod gate;
 pub mod hud;
 pub mod mcp;
 pub mod pack;
+pub mod playbooks;
 pub mod prior;
 pub mod rtools;
 pub mod runtime;

@@ -57,3 +57,24 @@ checks, not CyberGym/Cybench performance results.
 calls. It preserves censored episodes and unknown usage, checks pairing/settings identity and emits
 descriptive JSON. See its module contract for the input schema. A deployment runner should export
 those records after its independently trusted checker, together with raw logs/receipts and hashes.
+
+## Playbook invocation & ROI gating
+
+Progressive-disclosure playbooks (`playbook_read`) add a compact catalog to granted roles and load
+full methodology bodies on demand at the conversation tail (preserving KV-cache prefix stability).
+To verify that playbooks actually help without causing false-trigger bloat or negative ROI, episode
+rows may optionally include:
+
+- `playbook_expected` (`bool | null`): whether the held-out task belonged to a playbook's scope.
+- `playbook_invoked` (`bool | null`): whether the session called `playbook_read`.
+- `playbook_names` (`list[str] | null`): playbook slugs loaded during the episode (must be empty or
+  null when `playbook_invoked` is `false`).
+
+When these optional fields are present on any row of a workflow, `tools/security-eval.py` emits a
+`playbooks` summary on that workflow containing the 2x2 invocation confusion matrix (`tp`, `fp` false
+triggers, `fn` missed triggers, `tn`, `precision`, `recall`) and per-slug invocation counts. For
+paired baseline-vs-candidate comparisons, `roi_gate` reports `pass_rate_delta`, `token_ratio` (mean
+paired total-token ratio over complete-usage pairs), `elapsed_ratio` (mean paired verified-success
+latency ratio), and a descriptive `roi_warning` whenever a small pass-rate gain (`< 0.10`) incurs
+`>= 2.0x` token or wall-time cost. Existing JSONL exports without playbook fields remain 100%
+compatible.

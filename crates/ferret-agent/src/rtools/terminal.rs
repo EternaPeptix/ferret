@@ -281,6 +281,7 @@ use ferret_core::event::{
     ToolClass, ToolSpec, ToolStatus, TurnEndReason, META_OF_BLOB, META_REFUSAL, META_VERIFIED, REFUSAL_CEREMONY,
     REFUSAL_QUOTE, REFUSAL_VERIFIER,
 };
+use ferret_core::file_coverage::{self, SourceCoverageSummary};
 use ferret_core::ids::new_item_id;
 use ferret_core::ledger::{
     ClaimStatus, Evidence, EvidenceInput, EvidenceKind, GoalMetStatus, LedgerOp, LedgerState, ObligationKind,
@@ -534,6 +535,22 @@ pub fn finish_brief_limited(
     blobs: Option<&BlobStore>,
     limits_of: &dyn Fn(&BlobId) -> Vec<String>,
 ) -> Brief {
+    finish_brief_with_coverage(ledger, answer, quotes, not_established, evidence, blobs, limits_of, None)
+}
+
+/// [`finish_brief_limited`] that also includes an informational, harness-tracked workspace
+/// [`SourceCoverageSummary`] so the finish verifier/judge can immediately spot completion bias.
+#[allow(clippy::too_many_arguments)]
+pub fn finish_brief_with_coverage(
+    ledger: &LedgerState,
+    answer: &str,
+    quotes: &[crate::gate::VerifiedQuote],
+    not_established: Option<&str>,
+    evidence: &[String],
+    blobs: Option<&BlobStore>,
+    limits_of: &dyn Fn(&BlobId) -> Vec<String>,
+    source_coverage: Option<&SourceCoverageSummary>,
+) -> Brief {
     let goal = ledger.goal.as_deref().unwrap_or("(no goal recorded)");
     let mut parts = vec![format!("Goal (set by the operator):\n{goal}")];
     // A lead that concluded the goal cannot be met is not asked to prove an impossibility: the verifier is
@@ -682,6 +699,10 @@ pub fn finish_brief_limited(
         .collect();
     if !limited.is_empty() {
         parts.push(format!("Cited outputs that did not cover everything (their limits):\n{}", limited.join("\n")));
+    }
+
+    if let Some(cov) = source_coverage.and_then(gate::format_source_coverage_for_judge) {
+        parts.push(cov);
     }
 
     let question = if unreachable.is_some() {
@@ -1185,10 +1206,14 @@ impl Finish {
                 let why = format!("the role `{}` has no verifier role in its pack", s.role.name);
                 return self.hold_unverified(&why, None);
             };
+            let source_coverage = read_records(&s.log_path)
+                .ok()
+                .map(|report| file_coverage::analyze_workspace_coverage(&ctx.workspace, &report.records))
+                .filter(|summary| summary.total_in_scope > 0);
             let req = SpawnReq {
                 role,
                 mode: SpawnMode::Fresh,
-                brief: finish_brief_limited(
+                brief: finish_brief_with_coverage(
                     &state,
                     answer,
                     verified,
@@ -1196,6 +1221,7 @@ impl Finish {
                     &evidence,
                     Some(&ctx.blobs),
                     &|b| s.output_limits(b),
+                    source_coverage.as_ref(),
                 ),
                 budget: Budget {
                     max_steps: Some(s.agents.child_max_steps),
@@ -5547,5 +5573,38 @@ mod tests {
 
         let ok = r.call("finish", json!({"answer": "confirmed with run-backed supported claim"})).await;
         assert_eq!(ok.status, Status::Ok, "{}", ok.text);
+    }
+
+    #[tokio::test]
+    async fn finish_brief_includes_workspace_source_coverage_for_judge() {
+        let ledger = LedgerState { goal: Some("Audit workspace".into()), ..LedgerState::default() };
+        let summary = SourceCoverageSummary {
+            total_in_scope: 20,
+            files_read: 2,
+            files_matched_or_listed: 5,
+            coverage_pct: 10.0,
+            uninspected_sample: vec!["src/auth.rs".into(), "src/crypto.rs".into()],
+            deterministic_sweep_ran: false,
+            truncated: false,
+        };
+        let brief = finish_brief_with_coverage(
+            &ledger,
+            "Audit done",
+            &[],
+            None,
+            &[],
+            None,
+            &|_| Vec::new(),
+            Some(&summary),
+        );
+        let ctx = brief.context.as_deref().unwrap_or("");
+        assert!(ctx.contains("Workspace source-file coverage (harness-tracked, informational):"), "{ctx}");
+        assert!(ctx.contains("Source files opened via `read`: 2/20 (10.0%)"), "{ctx}");
+        assert!(ctx.contains("Sample uninspected in-scope files (2 shown):"), "{ctx}");
+        assert!(ctx.contains("  - src/auth.rs"), "{ctx}");
+
+        // Without coverage summary, existing finish_brief_limited stays unchanged.
+        let plain = finish_brief_limited(&ledger, "Audit done", &[], None, &[], None, &|_| Vec::new());
+        assert!(!plain.context.as_deref().unwrap_or("").contains("Workspace source-file coverage"));
     }
 }

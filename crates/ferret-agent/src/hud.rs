@@ -109,14 +109,16 @@
 
 use crate::{frontier, texts};
 use ferret_core::event::{
-    Budget, Event, Record, ToolClass, ToolResult, ToolStatus, META_EXIT_CODE, META_PATH, META_SIGNAL,
+    Budget, Event, Record, Termination, ToolClass, ToolResult, ToolStatus, META_EXIT_CODE, META_PATH, META_SIGNAL,
 };
+use ferret_core::file_coverage;
 use ferret_core::ids::CallId;
 use ferret_core::ledger::{BriefOpts, LedgerState, ObligationKind};
 use ferret_core::observe::{self, StaleKind};
 use ferret_core::security_state::{SecurityState, StaleControl};
 use serde_json::Value;
 use std::collections::HashSet;
+use std::path::Path;
 
 pub const MAX_ITEMS: usize = 8;
 pub const MAX_LINE: usize = 240;
@@ -203,6 +205,10 @@ pub fn render(input: &HudInput<'_>) -> String {
                 format!("{n} ledger entries written by a newer ferret are not shown")
             });
         }
+    }
+
+    if let Some(line) = source_coverage_line(input) {
+        sections.push(line);
     }
 
     let unviewed: Vec<String> = observe::unviewed(input.records, input.unviewed_min_lines)
@@ -339,6 +345,46 @@ fn security_sections(sections: &mut Vec<String>, state: &SecurityState, now_ms: 
     if attempts > 0 || !state.crashes.is_empty() {
         sections.push(format!("Security attempts: {} vector groups, {attempts} retained attempts; {} distinct crash signatures, {crash_attempts} retained crash attempts. Query typed state before repeating a vector.", state.vector_attempts.len(), state.crashes.len()));
     }
+}
+
+fn is_security_audit_pack(pack: &str) -> bool {
+    matches!(pack, "vr" | "webapp" | "redteam" | "ctf" | "ctf-generalist")
+}
+
+fn has_active_security_state(state: &SecurityState) -> bool {
+    !state.assets.is_empty()
+        || !state.surface_coverage.is_empty()
+        || !state.findings.is_empty()
+        || !state.credentials.is_empty()
+        || !state.footholds.is_empty()
+        || !state.vector_attempts.is_empty()
+        || !state.crashes.is_empty()
+}
+
+/// Concise factual workspace source-file coverage line for active security/audit sessions.
+/// Never shown for trivial chat sessions, non-security sessions without security state, or empty workspaces.
+fn source_coverage_line(input: &HudInput<'_>) -> Option<String> {
+    let start = input.records.iter().find_map(|r| match &r.event {
+        Event::SessionStart(s) => Some(s),
+        _ => None,
+    })?;
+    if start.termination == Termination::Free || start.role == "chat" {
+        return None;
+    }
+    let workspace = start.workspace.trim();
+    if workspace.is_empty() {
+        return None;
+    }
+    let security_pack = is_security_audit_pack(&start.pack)
+        || start
+            .tools
+            .iter()
+            .any(|t| matches!(t.name.as_str(), "security_record" | "security_query" | "security_ingest"));
+    let security_ledger = input.ledger.is_some_and(|l| has_active_security_state(&l.security));
+    if !security_pack && !security_ledger {
+        return None;
+    }
+    file_coverage::analyze_workspace_coverage(Path::new(workspace), input.records).hud_line()
 }
 
 /// The last `BUDGET_WARN_PCT`% of the step or the minute allowance, whichever is reached first. The
@@ -1486,5 +1532,118 @@ Waiting on the operator (1):\n- q2: Which branch should this target?",
         assert!(out.contains("Recorded security findings (1):"), "{out}");
         assert!(out.contains("confidence: high, refuted"), "{out}");
         assert!(out.contains("Refuted security findings (1):"), "{out}");
+    }
+
+    fn session_start_record(workspace: &str, pack: &str, role: &str, termination: Termination) -> Record {
+        use ferret_core::event::{ModelRef, ReasoningReplay, SessionStart, SCHEMA};
+        use ferret_core::{MissionId, SessionId};
+        rec(
+            0,
+            Event::SessionStart(SessionStart {
+                session: SessionId::from("s-cov"),
+                mission: MissionId::from("m-cov"),
+                parent: None,
+                workspace: workspace.into(),
+                pack: pack.into(),
+                role: role.into(),
+                termination,
+                model: ModelRef { profile: "local".into(), model: "m".into(), context_window: 128_000 },
+                reasoning_replay: ReasoningReplay::All,
+                system_prompt: "sys".into(),
+                tools: Vec::new(),
+                budget: Budget::default(),
+                unattended: false,
+                title: "audit".into(),
+                project_instructions: Vec::new(),
+                mcp: Vec::new(),
+                intercept: false,
+                target: None,
+                creds: None,
+                creds_profiles: Vec::new(),
+                schema: SCHEMA,
+            }),
+        )
+    }
+
+    #[test]
+    fn source_coverage_line_renders_for_security_pack_and_active_security_state() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join("src")).unwrap();
+        for f in ["a.rs", "b.rs", "c.rs", "d.rs"] {
+            std::fs::write(dir.path().join("src").join(f), "fn f() {}\n").unwrap();
+        }
+        let ws = dir.path().to_str().unwrap();
+        let a_path = dir.path().join("src/a.rs");
+        let recs = vec![
+            session_start_record(ws, "vr", "researcher", Termination::Explicit),
+            call(1, "r1", "read", json!({"path": "src/a.rs"}), ToolClass::Read),
+            result(2, "r1", "read", ToolClass::Read, None, false, json!({"path": a_path.to_str().unwrap()})),
+            call(3, "g1", "grep", json!({"pattern": "fn f"}), ToolClass::Nav),
+            rec(
+                4,
+                Event::ToolResult(ToolResult {
+                    exchanges: Vec::new(),
+                    call_id: CallId::from("g1"),
+                    name: "grep".into(),
+                    status: ToolStatus::Ok,
+                    text: "src/b.rs:1:fn f() {}\n".into(),
+                    output: None,
+                    cut: false,
+                    class: ToolClass::Nav,
+                    meta: Default::default(),
+                    duration_ms: 1,
+                    images: Vec::new(),
+                }),
+            ),
+        ];
+
+        let out = render(&input(&recs));
+        assert!(out.contains("Source files read: 1/4 (25.0%)"), "{out}");
+        assert!(!out.contains("context") && !out.contains("token"), "must never leak context gauges: {out}");
+
+        // Non-security pack still shows the line when security state is active in the ledger.
+        let mut core_recs = recs.clone();
+        core_recs[0] = session_start_record(ws, "core", "lead", Termination::Explicit);
+        assert!(!render(&input(&core_recs)).contains("Source files read:"));
+
+        let mut ledger = LedgerState::default();
+        ledger.security.assets.insert(
+            "as-1".into(),
+            ferret_core::security_state::Asset {
+                id: "as-1".into(),
+                kind: ferret_core::security_state::AssetKind::Host,
+                locator: "local".into(),
+                evidence: vec![],
+                mandatory: false,
+                parent: None,
+                coverage: ferret_core::security_state::CoverageDisposition::Untested,
+                n: 1,
+            },
+        );
+        let mut with_sec = input(&core_recs);
+        with_sec.ledger = Some(&ledger);
+        assert!(render(&with_sec).contains("Source files read: 1/4 (25.0%)"));
+    }
+
+    #[test]
+    fn source_coverage_line_omitted_for_chat_and_empty_workspaces() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("main.rs"), "fn main() {}\n").unwrap();
+        let ws = dir.path().to_str().unwrap();
+
+        let chat_recs = vec![session_start_record(ws, "vr", "chat", Termination::Free)];
+        assert!(!render(&input(&chat_recs)).contains("Source files read:"));
+
+        let free_recs = vec![session_start_record(ws, "vr", "researcher", Termination::Free)];
+        assert!(!render(&input(&free_recs)).contains("Source files read:"));
+
+        let empty_dir = tempfile::tempdir().unwrap();
+        let empty_recs = vec![session_start_record(
+            empty_dir.path().to_str().unwrap(),
+            "vr",
+            "researcher",
+            Termination::Explicit,
+        )];
+        assert!(!render(&input(&empty_recs)).contains("Source files read:"));
     }
 }

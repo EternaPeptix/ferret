@@ -13,6 +13,7 @@ from __future__ import annotations
 import argparse
 from dataclasses import asdict, dataclass
 import json
+import os
 from pathlib import Path
 import re
 import shlex
@@ -24,6 +25,88 @@ from typing import Iterable, Sequence
 TARGET_NAME_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,63}$")
 SAFE_GIT_REF_RE = re.compile(r"^[A-Za-z0-9._/@^~:-]+$")
 SESSION_ID_RE = re.compile(r"\b(s-[A-Za-z0-9_-]+)\b")
+
+IGNORED_DIR_NAMES: frozenset[str] = frozenset({
+    ".git",
+    ".hg",
+    ".svn",
+    ".ferret",
+    "target",
+    "node_modules",
+    "__pycache__",
+    ".venv",
+    "venv",
+    ".mypy_cache",
+    ".pytest_cache",
+    ".ruff_cache",
+    ".tox",
+    ".next",
+    ".nuxt",
+    ".cache",
+    ".idea",
+    ".vscode",
+    "dist",
+    "build",
+    "coverage",
+    ".turbo",
+})
+
+SOURCE_EXTENSIONS: frozenset[str] = frozenset({
+    ".rs",
+    ".py",
+    ".pyi",
+    ".js",
+    ".jsx",
+    ".mjs",
+    ".cjs",
+    ".ts",
+    ".tsx",
+    ".go",
+    ".c",
+    ".h",
+    ".cc",
+    ".cpp",
+    ".cxx",
+    ".hh",
+    ".hpp",
+    ".sh",
+    ".bash",
+    ".zsh",
+    ".sql",
+    ".toml",
+    ".yaml",
+    ".yml",
+    ".html",
+    ".htm",
+    ".xml",
+    ".proto",
+    ".graphql",
+    ".gql",
+    ".tf",
+    ".hcl",
+})
+
+SOURCE_FILENAMES: frozenset[str] = frozenset({
+    "Dockerfile",
+    "Containerfile",
+    "Makefile",
+    "GNUmakefile",
+    "Justfile",
+    "Jenkinsfile",
+    "CMakeLists.txt",
+})
+
+LOCK_FILENAMES: frozenset[str] = frozenset({
+    "cargo.lock",
+    "package-lock.json",
+    "yarn.lock",
+    "pnpm-lock.yaml",
+    "poetry.lock",
+    "gemfile.lock",
+    "composer.lock",
+    "go.sum",
+    "flake.lock",
+})
 
 
 @dataclass(frozen=True)
@@ -188,6 +271,88 @@ def normalize_rel_path(path: str) -> str:
     return cleaned
 
 
+def is_source_file(path: Path) -> bool:
+    name = path.name
+    lower = name.lower()
+    if lower in LOCK_FILENAMES or lower.endswith((".lock", ".min.js", ".min.mjs", ".min.css")):
+        return False
+    if name in SOURCE_FILENAMES:
+        return True
+    return path.suffix.lower() in SOURCE_EXTENSIONS
+
+
+def enumerate_surface_files(workspace: Path, surface: AuditSurface) -> list[str]:
+    """Enumerate sorted canonical workspace-relative source files for `surface` without following symlinks."""
+    if not workspace.is_dir():
+        return []
+    canon_root = workspace.resolve()
+    found: set[str] = set()
+
+    for prefix in surface.prefixes:
+        clean_prefix = normalize_rel_path(prefix).rstrip("/")
+        if not clean_prefix:
+            continue
+        base = canon_root / clean_prefix
+        if not base.exists() or base.is_symlink():
+            continue
+        try:
+            canon_base = base.resolve()
+            canon_base.relative_to(canon_root)
+        except (OSError, ValueError):
+            continue
+        if canon_base.is_file():
+            if is_source_file(canon_base):
+                found.add(canon_base.relative_to(canon_root).as_posix())
+            continue
+        for root, dirs, files in os.walk(canon_base, topdown=True, followlinks=False):
+            root_path = Path(root)
+            dirs[:] = sorted(
+                d for d in dirs if d not in IGNORED_DIR_NAMES and not (root_path / d).is_symlink()
+            )
+            for fname in sorted(files):
+                fpath = root_path / fname
+                if fpath.is_symlink() or not is_source_file(fpath):
+                    continue
+                try:
+                    canon_file = fpath.resolve()
+                    rel = canon_file.relative_to(canon_root).as_posix()
+                except (OSError, ValueError):
+                    continue
+                found.add(rel)
+
+    for rel_key in surface.key_files:
+        clean_key = normalize_rel_path(rel_key)
+        candidate = canon_root / clean_key
+        if candidate.is_symlink() or not candidate.is_file() or not is_source_file(candidate):
+            continue
+        try:
+            rel = candidate.resolve().relative_to(canon_root).as_posix()
+        except (OSError, ValueError):
+            continue
+        found.add(rel)
+
+    return sorted(found)
+
+
+def compute_surface_scope_files(
+    workspace: Path,
+    surfaces: Sequence[AuditSurface],
+    matched_files: dict[str, list[str]] | None = None,
+) -> dict[str, list[str]]:
+    """Compute exact per-surface in-scope source files from `workspace` (falling back to key files when absent)."""
+    out: dict[str, list[str]] = {}
+    has_ws = workspace.is_dir()
+    for surface in surfaces:
+        if has_ws:
+            out[surface.name] = enumerate_surface_files(workspace, surface)
+        else:
+            fallback = set(surface.key_files)
+            if matched_files and surface.name in matched_files:
+                fallback.update(matched_files[surface.name])
+            out[surface.name] = sorted(fallback)
+    return out
+
+
 def select_surfaces_for_files(
     changed_files: Iterable[str],
     allowed_names: Sequence[str] | None = None,
@@ -260,24 +425,55 @@ def build_audit_prompt(
     surfaces: Sequence[AuditSurface],
     matched_files: dict[str, list[str]],
     diff_base: str | None = None,
+    surface_files: dict[str, list[str]] | None = None,
 ) -> str:
+    resolved_files: dict[str, list[str]] = {}
+    for s in surfaces:
+        if surface_files is not None and s.name in surface_files:
+            resolved_files[s.name] = list(surface_files[s.name])
+        else:
+            resolved_files[s.name] = sorted(set(s.key_files) | set(matched_files.get(s.name) or []))
+    total_in_scope = sum(len(resolved_files[s.name]) for s in surfaces)
+
     lines: list[str] = [
         "Self-hardening security audit of the Ferret workspace (authorized local code audit; do not attempt outbound network access).",
         "Goal: find real, concrete security flaws (auth/CSRF bypass, sandbox/container escape, scope bypass, path traversal, prompt-delimiter injection, or secret leakage) with reproducible Rust test or PoC evidence, and record structured findings (`finding_record`) and per-(surface, risk_area) coverage (`coverage_record`, anchoring `ruled_out` entries to concrete `control` and `location`).",
+        f"Scope denominator: {total_in_scope} in-scope source file(s) across {len(surfaces)} audit surface(s). Track inspection progress against this exact denominator and do not conclude early after sampling only a few files.",
     ]
     if diff_base:
         lines.append(f"Diff trigger: changes since git ref `{diff_base}`.")
     lines.append("")
+    lines.append("Mandatory deterministic first-pass sweep (run BEFORE manual file-by-file diving):")
+    lines.append(
+        "1. Run a deterministic ripgrep/AST sink enumeration pass across every in-scope surface directory "
+        "(`grep`, `rg`, or a local AST/regex sweep script) covering high-risk security sinks for the risk areas below "
+        "(e.g., `unsafe`, `Command::new`, `canonicalize`, `symlink`, `OpenOptions`, `redact`, `allow`, `deny`, "
+        "`Authorization`, `Origin`, `Host`, `deserialize`, `exec`, `eval`)."
+    )
+    lines.append(
+        "2. Persist the enumerated candidate inventory into mission state via `security_ingest` (for structured "
+        "scanner/spec outputs) or a structured `note` / `plan` checklist before manually diving into individual files."
+    )
+    lines.append(
+        "3. Work systematically through the narrow-goal file list below against the exact scope denominator and "
+        "record per-(surface, risk_area) dispositions (`coverage_record` / `coverage_update`) before calling `finish`."
+    )
+    lines.append("")
     lines.append("Audit surfaces in scope:")
     for s in surfaces:
-        lines.append(f"- {s.name}: {s.title}")
+        in_scope = resolved_files[s.name]
+        lines.append(f"- {s.name} ({len(in_scope)} in-scope source files): {s.title}")
         lines.append(f"  Focus: {s.focus}")
         lines.append(f"  Risk areas: {', '.join(s.risk_areas)}")
         changed = matched_files.get(s.name) or []
         if changed:
             shown = changed[:20]
             more = f" (+{len(changed) - len(shown)} more)" if len(changed) > len(shown) else ""
-            lines.append(f"  Changed files: {', '.join(shown)}{more}")
+            lines.append(f"  Changed files ({len(changed)}): {', '.join(shown)}{more}")
+        if in_scope:
+            shown_scope = in_scope[:40]
+            more_scope = f" (+{len(in_scope) - len(shown_scope)} more)" if len(in_scope) > len(shown_scope) else ""
+            lines.append(f"  In-scope files ({len(in_scope)}): {', '.join(shown_scope)}{more_scope}")
         else:
             lines.append(f"  Key files: {', '.join(s.key_files)}")
     lines.append("")
@@ -310,10 +506,16 @@ def build_plan(
         raise ValueError("pack must be non-empty")
 
     surface_names = [s.name for s in surfaces]
+    surface_files = compute_surface_scope_files(workspace, surfaces, matched_files)
+    total_in_scope_files = sum(len(surface_files[s.name]) for s in surfaces)
     notes = f"Ferret self-hardening audit ({', '.join(surface_names)})" if surface_names else "Ferret self-hardening audit"
     target_cmd = [ferret_bin, "target", "add", target, "--notes", notes]
 
-    prompt = build_audit_prompt(surfaces, matched_files, diff_base=diff_base) if surfaces else ""
+    prompt = (
+        build_audit_prompt(surfaces, matched_files, diff_base=diff_base, surface_files=surface_files)
+        if surfaces
+        else ""
+    )
 
     if mode == "watch":
         audit_cmd = [
@@ -362,6 +564,7 @@ def build_plan(
         "diff_base": diff_base,
         "commit": commit,
         "sarif_out": str(sarif_out),
+        "total_in_scope_files": total_in_scope_files,
         "surfaces": [
             {
                 "name": s.name,
@@ -369,6 +572,8 @@ def build_plan(
                 "key_files": list(s.key_files),
                 "risk_areas": list(s.risk_areas),
                 "changed_files": matched_files.get(s.name, []),
+                "in_scope_files": surface_files[s.name],
+                "in_scope_file_count": len(surface_files[s.name]),
             }
             for s in surfaces
         ],
@@ -470,10 +675,13 @@ def execute_plan(plan: dict, runner=subprocess.run) -> dict:
     }
 
 
-def format_surfaces_text(surfaces: Sequence[AuditSurface]) -> str:
+def format_surfaces_text(surfaces: Sequence[AuditSurface], workspace: Path | None = None) -> str:
     lines: list[str] = []
     for s in surfaces:
-        lines.append(f"{s.name}  {s.title}")
+        count_suffix = ""
+        if workspace is not None and workspace.is_dir():
+            count_suffix = f" ({len(enumerate_surface_files(workspace, s))} in-scope files)"
+        lines.append(f"{s.name}{count_suffix}  {s.title}")
         lines.append(f"  key files: {', '.join(s.key_files)}")
         lines.append(f"  risk areas: {', '.join(s.risk_areas)}")
     return "\n".join(lines) + "\n"
@@ -491,7 +699,9 @@ def format_plan_text(plan: dict) -> str:
         return "\n".join(lines) + "\n"
     names = ", ".join(s["name"] for s in plan["surfaces"])
     lines.append(f"surfaces: {names}")
+    lines.append(f"in-scope source files: {plan.get('total_in_scope_files', 0)} total")
     for s in plan["surfaces"]:
+        lines.append(f"  {s['name']}: {s.get('in_scope_file_count', 0)} in-scope files")
         if s["changed_files"]:
             lines.append(f"  {s['name']} changed: {', '.join(s['changed_files'])}")
     lines.append("")
@@ -591,10 +801,18 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     if args.list_surfaces:
         selected = resolve_named_surfaces(args.surface) if args.surface else list(SURFACES)
+        workspace = args.workspace.resolve()
         if args.json:
-            sys.stdout.write(json.dumps([asdict(s) for s in selected], indent=2) + "\n")
+            payload = []
+            for s in selected:
+                item = asdict(s)
+                files = enumerate_surface_files(workspace, s)
+                item["in_scope_files"] = files
+                item["in_scope_file_count"] = len(files)
+                payload.append(item)
+            sys.stdout.write(json.dumps(payload, indent=2) + "\n")
         else:
-            sys.stdout.write(format_surfaces_text(selected))
+            sys.stdout.write(format_surfaces_text(selected, workspace=workspace))
         return 0
 
     try:

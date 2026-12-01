@@ -81,15 +81,22 @@ pub enum ConfigError {
 
 /// `[context]`: when the window is compacted (CONTRACTS-COMPACTION K2, K8).
 ///
-/// `compact_at_tokens` is the request size at which a session compacts; `0` means 40% of the profile's
-/// context window, never above 400 000 (100 000 when the window is not known). The keys of the re-weave
-/// (`target_tokens`, `floor_tokens`, `keep_recent_steps`, `stub_tail_lines`) are still accepted and ignored,
-/// with a startup warning ([`ContextCfg::warnings`]); `target_tokens` is read as `compact_at_tokens` when
-/// that is absent.
-#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+/// `compact_at_tokens` is the hard request size at which a session compacts (`"size"`); `0` means 40% of
+/// the profile's context window, never above 400 000 (100 000 when the window is not known).
+/// `boundary_compact_pct` (default `75`, `0` disables, `<= 100`) sets the soft-zone floor as a percentage
+/// of `compact_at`: when a request sits in `[compact_at * boundary_compact_pct / 100, compact_at)` and the
+/// just-completed step crossed a clean structural sub-task boundary, the harness compacts early with reason
+/// `"boundary"` without exposing any context gauge to the model. The keys of the re-weave (`target_tokens`,
+/// `floor_tokens`, `keep_recent_steps`, `stub_tail_lines`) are still accepted and ignored, with a startup
+/// warning ([`ContextCfg::warnings`]); `target_tokens` is read as `compact_at_tokens` when that is absent.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct ContextCfg {
     pub compact_at_tokens: u64,
+    /// Percentage of `compact_at` (`0..=100`) at which soft-zone boundary-aware compaction arms.
+    /// `0` disables boundary-aware compaction; default `75`.
+    #[serde(default = "default_boundary_compact_pct")]
+    pub boundary_compact_pct: u8,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub target_tokens: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -98,6 +105,26 @@ pub struct ContextCfg {
     pub keep_recent_steps: Option<u32>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub stub_tail_lines: Option<u32>,
+}
+
+/// Default soft-zone threshold as a percentage of `compact_at` for boundary-aware compaction.
+pub const DEFAULT_BOUNDARY_COMPACT_PCT: u8 = 75;
+
+fn default_boundary_compact_pct() -> u8 {
+    DEFAULT_BOUNDARY_COMPACT_PCT
+}
+
+impl Default for ContextCfg {
+    fn default() -> Self {
+        Self {
+            compact_at_tokens: 0,
+            boundary_compact_pct: DEFAULT_BOUNDARY_COMPACT_PCT,
+            target_tokens: None,
+            floor_tokens: None,
+            keep_recent_steps: None,
+            stub_tail_lines: None,
+        }
+    }
 }
 
 /// Most a default `compact_at` can be.
@@ -120,6 +147,28 @@ impl ContextCfg {
             Some(w) => size.min(w / 5 * 4).max(1_000),
             None => size,
         }
+    }
+
+    /// Soft-zone floor in tokens (`compact_at * boundary_compact_pct / 100`), or `None` when
+    /// boundary-aware compaction is disabled (`boundary_compact_pct == 0`).
+    pub fn boundary_compact_at(&self, window: Option<u64>) -> Option<u64> {
+        if self.boundary_compact_pct == 0 {
+            return None;
+        }
+        let compact_at = self.compact_at(window);
+        let pct = u64::from(self.boundary_compact_pct.min(100));
+        Some(compact_at.saturating_mul(pct) / 100)
+    }
+
+    /// Validate `[context]` invariants that the types cannot express.
+    pub fn check(&self) -> Result<(), String> {
+        if self.boundary_compact_pct > 100 {
+            return Err(format!(
+                "context.boundary_compact_pct must be between 0 and 100 (0 disables boundary compaction), got {}.",
+                self.boundary_compact_pct
+            ));
+        }
+        Ok(())
     }
 
     /// One sentence for the old keys that are set and ignored.
@@ -1774,6 +1823,7 @@ impl Config {
                 self.daemon.bind
             )));
         }
+        self.context.check().map_err(ConfigError::Invalid)?;
         self.boxed.check().map_err(ConfigError::Invalid)?;
         self.mcp.check().map_err(ConfigError::Invalid)?;
         self.mail.check().map_err(ConfigError::Invalid)?;
@@ -2364,6 +2414,52 @@ allow = ["*.example.test"]
         c.models.insert("a".into(), ModelProfile::default());
         c.default_model = "b".into();
         assert!(c.check().is_err());
+    }
+
+    #[test]
+    fn context_boundary_compact_pct_defaults_disables_and_validates() {
+        // Default struct & empty config default to 75.
+        let def = ContextCfg::default();
+        assert_eq!(def.boundary_compact_pct, DEFAULT_BOUNDARY_COMPACT_PCT);
+        assert_eq!(def.boundary_compact_pct, 75);
+        assert_eq!(def.boundary_compact_at(Some(1_000_000)), Some(300_000));
+        assert_eq!(def.boundary_compact_at(None), Some(75_000));
+        def.check().unwrap();
+
+        let empty = Config::parse("").unwrap();
+        assert_eq!(empty.context.boundary_compact_pct, 75);
+        empty.check().unwrap();
+
+        // Backward-compatible deserialization: `[context]` omitting `boundary_compact_pct` defaults to 75.
+        let legacy = Config::parse("[context]\ncompact_at_tokens = 20000\n").unwrap();
+        legacy.check().unwrap();
+        assert_eq!(legacy.context.boundary_compact_pct, 75);
+        assert_eq!(legacy.context.boundary_compact_at(None), Some(15_000));
+
+        // JSON deserialization omitting the field also uses the serde field default of 75.
+        let from_json: ContextCfg = serde_json::from_str(r#"{"compact_at_tokens": 40000}"#).unwrap();
+        assert_eq!(from_json.boundary_compact_pct, 75);
+        assert_eq!(from_json.boundary_compact_at(None), Some(30_000));
+
+        // 0 disables soft-zone boundary compaction.
+        let disabled = Config::parse("[context]\ncompact_at_tokens = 20000\nboundary_compact_pct = 0\n").unwrap();
+        disabled.check().unwrap();
+        assert_eq!(disabled.context.boundary_compact_pct, 0);
+        assert_eq!(disabled.context.boundary_compact_at(None), None);
+        assert_eq!(disabled.context.boundary_compact_at(Some(1_000_000)), None);
+
+        // 100 is accepted (empty soft zone below hard `compact_at`).
+        let hundred = Config::parse("[context]\ncompact_at_tokens = 20000\nboundary_compact_pct = 100\n").unwrap();
+        hundred.check().unwrap();
+        assert_eq!(hundred.context.boundary_compact_at(None), Some(20_000));
+
+        // > 100 is rejected by `Config::check` and `ContextCfg::check`.
+        let over = Config::parse("[context]\nboundary_compact_pct = 101\n").unwrap();
+        let err = over.check().unwrap_err().to_string();
+        assert!(err.contains("boundary_compact_pct"), "{err}");
+
+        let max_u8 = Config::parse("[context]\nboundary_compact_pct = 255\n").unwrap();
+        assert!(max_u8.check().is_err());
     }
 
     #[test]

@@ -40,6 +40,14 @@ python3 -B tools/self-harden.py --dry-run --mode watch --diff-base HEAD~1
 
 If `--diff-base` finds no modified files in any security surface, the plan marks `"skipped": true` and `--run` exits cleanly without spawning a mission.
 
+## Source-file coverage & deterministic first-pass sweep
+
+To counter completion bias on multi-file crates (declaring "Done" after reading only a handful of files), both the planner and the Ferret harness track exact source-file denominators:
+
+- **Exact scope denominators (`self-harden.py`):** `--list-surfaces`, `--dry-run`, and `--json` enumerate every in-scope source file per surface (skipping `.git`, `target`, `node_modules`, `.ferret`, `__pycache__`, lockfiles, and symlinks) and embed the exact per-surface count, total denominator, and narrow-goal file list into the mission prompt (`total_in_scope_files`, `in_scope_file_count`, `in_scope_files`).
+- **Mandatory deterministic first-pass sweep:** Planned mission prompts instruct the auditor to run a deterministic ripgrep/AST sink sweep across every in-scope directory and persist the candidate inventory via `security_ingest` or a structured `note`/`plan` checklist *before* manually diving into individual files.
+- **Harness-tracked coverage telemetry (`ferret_core::file_coverage`):** During active security/audit sessions, `<harness-state>` renders a single factual line (`Source files read: X/Y (Z.Z%)`, counting only canonical in-workspace `read` opens separately from `grep`/`glob` discovery touches, with zero context-length or gauge leakage). At `finish`, the read-only verifier/judge receives the informational `SourceCoverageSummary` (including `files_read`, `files_matched_or_listed`, whether a deterministic sweep ran, and up to 10 sample uninspected files when coverage is low).
+
 ## Running an audit wave (`--run`)
 
 Prerequisites:

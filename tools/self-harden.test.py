@@ -214,6 +214,70 @@ class SelfHardenTests(unittest.TestCase):
             self.assertFalse(plan["skipped"])
             self.assertEqual([s["name"] for s in plan["surfaces"]], ["ferret-tools"])
             self.assertEqual(plan["surfaces"][0]["changed_files"], ["crates/ferret-tools/src/sandbox.rs"])
+            self.assertEqual(plan["surfaces"][0]["in_scope_files"], ["crates/ferret-tools/src/sandbox.rs"])
+            self.assertEqual(plan["surfaces"][0]["in_scope_file_count"], 1)
+            self.assertEqual(plan["total_in_scope_files"], 1)
+
+    def test_enumerate_surface_files_counts_real_repo_and_excludes_ignored_and_symlinks(self):
+        repo_root = Path(__file__).resolve().parent.parent
+        for surface in MODULE.SURFACES:
+            files = MODULE.enumerate_surface_files(repo_root, surface)
+            self.assertGreaterEqual(len(files), len(surface.key_files))
+            for key_file in surface.key_files:
+                self.assertIn(key_file, files)
+            for rel in files:
+                self.assertFalse(rel.startswith(("target/", ".git/", ".ferret/")))
+
+        with tempfile.TemporaryDirectory() as outside_tmp, tempfile.TemporaryDirectory() as ws_tmp:
+            outside = Path(outside_tmp)
+            secret = outside / "secret.rs"
+            secret.write_text("const SECRET: &str = \"x\";\n")
+
+            ws = Path(ws_tmp)
+            (ws / "crates/ferret-net/src").mkdir(parents=True)
+            (ws / "crates/ferret-net/src/proxy.rs").write_text("pub fn p() {}\n")
+            (ws / "crates/ferret-net/src/policy.rs").write_text("pub fn q() {}\n")
+            (ws / "crates/ferret-net/target/debug").mkdir(parents=True)
+            (ws / "crates/ferret-net/target/debug/gen.rs").write_text("fn g() {}\n")
+            (ws / "crates/ferret-net/Cargo.lock").write_text("# lock\n")
+            (ws / "crates/ferret-net/src/escape.rs").symlink_to(secret)
+
+            net = MODULE.SURFACES_BY_NAME["ferret-net"]
+            found = MODULE.enumerate_surface_files(ws, net)
+            self.assertEqual(
+                found,
+                ["crates/ferret-net/src/policy.rs", "crates/ferret-net/src/proxy.rs"],
+            )
+
+    def test_plan_prompt_includes_exact_denominator_and_mandatory_first_pass_sweep(self):
+        repo_root = Path(__file__).resolve().parent.parent
+        net = MODULE.resolve_named_surfaces(["ferret-net"])
+        expected_files = MODULE.enumerate_surface_files(repo_root, net[0])
+        plan = MODULE.build_plan(
+            workspace=repo_root,
+            target="ferret-self-harden",
+            pack="vr",
+            mode="run",
+            surfaces=net,
+            matched_files={},
+            sarif_out=repo_root / "target/self-harden/findings.sarif",
+        )
+        self.assertEqual(plan["total_in_scope_files"], len(expected_files))
+        self.assertEqual(plan["surfaces"][0]["in_scope_file_count"], len(expected_files))
+        self.assertEqual(plan["surfaces"][0]["in_scope_files"], expected_files)
+
+        prompt = plan["prompt"]
+        self.assertIn(f"Scope denominator: {len(expected_files)} in-scope source file(s)", prompt)
+        self.assertIn(f"In-scope files ({len(expected_files)}):", prompt)
+        self.assertIn("Mandatory deterministic first-pass sweep (run BEFORE manual file-by-file diving):", prompt)
+        self.assertIn("security_ingest", prompt)
+        self.assertIn("`note`", prompt)
+        for rel in expected_files:
+            self.assertIn(rel, prompt)
+
+        text_preview = MODULE.format_plan_text(plan)
+        self.assertIn(f"in-scope source files: {len(expected_files)} total", text_preview)
+        self.assertIn(f"ferret-net: {len(expected_files)} in-scope files", text_preview)
 
 
 if __name__ == "__main__":

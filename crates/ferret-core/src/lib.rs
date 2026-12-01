@@ -28,6 +28,7 @@ pub mod config;
 pub mod creds;
 pub mod estimate;
 pub mod event;
+pub mod file_coverage;
 pub mod har;
 pub mod ids;
 pub mod image;

@@ -33,6 +33,7 @@ pub mod continuation;
 pub mod ledger;
 pub mod mail;
 pub mod misc;
+pub mod playbooks;
 pub mod scope;
 pub mod security;
 pub mod terminal;
@@ -659,6 +660,7 @@ pub fn tool(name: &str, shared: &Arc<Shared>) -> Option<Arc<dyn ferret_tools::To
         "traffic_diff" => Arc::new(traffic_tools::TrafficDiff(s)),
         "pin" => Arc::new(misc::Pin(s)),
         "log_search" => Arc::new(misc::LogSearch(s)),
+        "playbook_read" => Arc::new(playbooks::PlaybookRead(s)),
         "finish" => Arc::new(terminal::Finish(s)),
         "verdict" => Arc::new(terminal::Verdict(s)),
         "ask_user" => Arc::new(terminal::AskUser(s)),
@@ -762,6 +764,7 @@ pub const NAMES: &[&str] = &[
     "security_ingest",
     "pin",
     "log_search",
+    "playbook_read",
     "finish",
     "verdict",
     "ask_user",

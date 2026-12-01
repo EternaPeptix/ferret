@@ -249,7 +249,12 @@
 //!    epoch, the estimate. At or above `compact_at` (`deps.context.compact_at(window)`: `[context]
 //!    compact_at_tokens`, 0 = 40% of the window, never above 400 000, never above four fifths of a
 //!    known window) or forced by the flag from point 2, run the procedure below with reason `size` (or
-//!    `operator`).
+//!    `operator`). Below `compact_at` and at or above `compact_at * boundary_compact_pct / 100` (when
+//!    `[context] boundary_compact_pct > 0`, default `75`, and outside budget wrap-up), if the
+//!    just-completed step crossed a clean structural sub-task boundary (plan step `done`/`dropped`,
+//!    claim settled to `supported`/`refuted`/`withdrawn`, `security_record` finding/coverage finalized,
+//!    or an awaited child / attempt batch settled), compact cleanly with reason `boundary` (normal K3
+//!    tail, zero context gauge exposed to the model).
 //! 6. **Request.** `PrefixGuard::check(w.epoch, &w.messages)`: on `Break`
 //!    append `cache_break{req_id, first_diff_message, detail}` and carry on. Render the HUD
 //!    (`hud::render`, over own records, with `jobs.list()` entries that are running, `orch.children(session)`
@@ -393,14 +398,17 @@ use ferret_core::event::{
     Author, Budget, ChildCompleted, ChildOutcome, ChildSettled, Compaction, Event, EvidenceGrade, FinishReason, Forked,
     InboxItem, InboxKind, ModelRef, ModelRequest, ModelResponse, ModelSwitched, NoteKind, Purpose, ReasoningReplay,
     Record, Seq, SessionOutcome, SessionStart, StoredAction, Termination, Timing, ToolCall, ToolCallRequest, ToolClass,
-    ToolSpec, ToolStatus, Trigger, TurnEndReason, Usage, META_DEFERRED_OBSERVATION, META_EXIT_CODE, META_JOB,
-    META_SIGNAL,
+    ToolResult, ToolSpec, ToolStatus, Trigger, TurnEndReason, Usage, META_DEFERRED_OBSERVATION, META_EXIT_CODE,
+    META_JOB, META_SIGNAL,
 };
 use ferret_core::ids::{new_item_id, new_request_id, CallId, SessionId};
-use ferret_core::ledger::{LedgerOp, LedgerState};
+use ferret_core::ledger::{ClaimStatus, LedgerOp, LedgerState, StepStatus};
 use ferret_core::log::{fork_file, Durability, SessionLog};
 use ferret_core::message::Message;
 use ferret_core::prefix::{stable_hash, PrefixCheck, PrefixGuard};
+use ferret_core::security_state::{
+    CoverageDisposition, FindingStatus, SecurityOp, SurfaceOutcome, VerificationStatus,
+};
 use ferret_core::weave::{hud_message, weave, Weave, Woven};
 use ferret_core::{now_ms, BlobRef};
 use ferret_model::assemble::{Completion, StreamEvent};
@@ -2130,6 +2138,90 @@ pub(crate) fn measured_now(records: &[Record], w: &Weave, estimator: &TokenEstim
 fn scaled(x: u64, num: u64, den: u64) -> u64 {
     let v = u128::from(x).saturating_mul(u128::from(num)) / u128::from(den.max(1));
     u64::try_from(v).unwrap_or(u64::MAX)
+}
+
+/// True when a model-authored [`LedgerOp`] marks a clean structural sub-task boundary for soft-zone
+/// compaction: a plan step moved to `done`/`dropped`, a claim settled to `supported`/`refuted`/
+/// `withdrawn`, or a `security_record` finding/coverage disposition finalized.
+fn is_boundary_ledger_op(op: &LedgerOp) -> bool {
+    match op {
+        LedgerOp::PlanUpdate { status: StepStatus::Done | StepStatus::Dropped, .. } => true,
+        LedgerOp::ClaimUpdate {
+            status: ClaimStatus::Supported | ClaimStatus::Refuted | ClaimStatus::Withdrawn,
+            ..
+        } => true,
+        LedgerOp::Security(sec) => is_boundary_security_op(sec),
+        _ => false,
+    }
+}
+
+/// True when a [`SecurityOp`] finalizes a finding or surface/asset coverage disposition.
+fn is_boundary_security_op(op: &SecurityOp) -> bool {
+    match op {
+        SecurityOp::Batch { operations } => operations.iter().any(is_boundary_security_op),
+        SecurityOp::FindingRecord { .. } => true,
+        SecurityOp::FindingVerify { status: VerificationStatus::Verified | VerificationStatus::Refuted, .. } => true,
+        SecurityOp::FindingUpdate { update } => update.status == Some(FindingStatus::Withdrawn),
+        SecurityOp::CoverageSet {
+            disposition: CoverageDisposition::Tested { .. } | CoverageDisposition::Deferred { .. },
+            ..
+        } => true,
+        SecurityOp::CoverageRecord { outcome, .. } | SecurityOp::CoverageUpdate { outcome, .. } => {
+            !matches!(outcome, SurfaceOutcome::NeedsFollowUp)
+        }
+        _ => false,
+    }
+}
+
+/// Fallback boundary check over an `Event::Ledger` summary when the mission journal is unavailable.
+fn is_boundary_ledger_summary(summary: &str) -> bool {
+    (summary.starts_with("plan step ") && (summary.contains(" -> done") || summary.contains(" -> dropped")))
+        || (summary.starts_with("claim ")
+            && (summary.contains(" -> supported")
+                || summary.contains(" -> refuted")
+                || summary.contains(" -> withdrawn")))
+}
+
+/// True when a `ToolResult` in the just-completed step represents a settled awaited child or attempt
+/// batch (`attempt`, `agent_fanout`, or non-background `agent_spawn`), excluding invalid calls,
+/// pre-spawn refusals, background spawns, and interrupted waits.
+fn is_settled_batch_tool_result(t: &ToolResult, step_records: &[Record]) -> bool {
+    if t.status == ToolStatus::Invalid {
+        return false;
+    }
+    let first_line = t.text.lines().next().unwrap_or_default();
+    match t.name.as_str() {
+        "attempt" => {
+            t.status == ToolStatus::Ok
+                || (t.status == ToolStatus::Error
+                    && first_line.contains(" attempts: ")
+                    && !first_line.contains("Interrupted while"))
+        }
+        "agent_fanout" => {
+            t.status == ToolStatus::Ok
+                || (t.status == ToolStatus::Error
+                    && first_line.contains(" agents: ")
+                    && !first_line.contains("Interrupted while"))
+        }
+        "agent_spawn" => {
+            let background = step_records.iter().any(|r| {
+                matches!(
+                    &r.event,
+                    Event::ToolCall(tc)
+                        if tc.call_id == t.call_id
+                            && tc.args.get("background").and_then(Value::as_bool) == Some(true)
+                )
+            });
+            if background || first_line.contains(" started") {
+                return false;
+            }
+            t.status == ToolStatus::Ok
+                || (t.status == ToolStatus::Error
+                    && first_line.contains(" \u{b7} agent ")
+                    && !t.text.contains("Interrupted while waiting for agent"))
+        }
+        _ => false,
+    }
 }
 
 /// The lines of running jobs' output files, counted on from where the previous count stopped, so
@@ -4691,21 +4783,118 @@ Name them when you start a new mission instead."
     }
 
     /// Before a step's request: compact when the operator asked (`force`), the request has reached
-    /// `compact_at`, or a lead session has reached `agents.lead_fold_every_settlements` child settlements
-    /// since the last compaction. True when a `compaction` record was appended.
+    /// `compact_at`, a lead session has reached `agents.lead_fold_every_settlements` child settlements
+    /// since the last compaction, or the request sits in the soft zone
+    /// `[compact_at * boundary_compact_pct / 100, compact_at)` right after a clean structural sub-task
+    /// boundary. True when a `compaction` record was appended.
     async fn compact_if_due(&mut self, woven: &Woven, force: bool, token: &CancellationToken) -> R<bool> {
         if force {
             return self.compact(woven, "operator", None, token).await;
         }
         let est = self.estimate(&woven.weave);
         let size = self.measured_size(&woven.weave).unwrap_or(est);
-        if size >= self.compact_at() {
+        let compact_at = self.compact_at();
+        if size >= compact_at {
             return self.compact(woven, "size", None, token).await;
         }
         if self.settlement_fold_due() {
             return self.compact(woven, texts::SETTLEMENT_FOLD_REASON, None, token).await;
         }
+        if self.boundary_compact_due(size, compact_at).await {
+            return self.compact(woven, texts::BOUNDARY_COMPACT_REASON, None, token).await;
+        }
         Ok(false)
+    }
+
+    /// True when soft-zone boundary-aware compaction should fire before the next step request:
+    /// - `context.boundary_compact_pct > 0`,
+    /// - `size` is in `[compact_at * boundary_compact_pct / 100, compact_at)`,
+    /// - the session is not in budget wrap-up, and
+    /// - the just-completed step (in the current epoch) crossed a clean structural sub-task boundary.
+    ///
+    /// Never exposes any token count or context fullness gauge to the model.
+    async fn boundary_compact_due(&self, size: u64, compact_at: u64) -> bool {
+        if self.st.budget_note_step.is_some() {
+            return false;
+        }
+        let Some(soft_at) = self.deps.context.boundary_compact_at(self.deps.context_window) else {
+            return false;
+        };
+        if !(soft_at..compact_at).contains(&size) {
+            return false;
+        }
+        self.last_step_crossed_boundary().await
+    }
+
+    /// True when the just-completed step (after the latest compaction, if any) crossed a clean
+    /// structural sub-task boundary:
+    /// - a `plan`/`step` item moved to `done` or `dropped`,
+    /// - a `claim`/`claim_update` settled to `supported`, `refuted`, or `withdrawn`,
+    /// - a `security_record` finding or coverage disposition finalized, or
+    /// - an awaited child / `attempt` / `agent_fanout` batch settled (including async `ChildSettled`
+    ///   once no children remain running).
+    async fn last_step_crossed_boundary(&self) -> bool {
+        let last_compaction_seq = self
+            .records
+            .iter()
+            .rev()
+            .find_map(|r| matches!(r.event, Event::Compaction(_)).then_some(r.seq))
+            .unwrap_or(0);
+        let Some(step_start_idx) = self.records.iter().rposition(|r| {
+            r.seq > last_compaction_seq && matches!(&r.event, Event::ModelRequest(q) if q.purpose == Purpose::Step)
+        }) else {
+            return false;
+        };
+        let step_records = &self.records[step_start_idx + 1..];
+        if step_records.is_empty() {
+            return false;
+        }
+
+        let mut ledger_entries: Vec<u64> = Vec::new();
+        let mut ledger_summaries: Vec<&str> = Vec::new();
+        let mut has_child_settled = false;
+        for r in step_records {
+            match &r.event {
+                Event::Ledger { n, summary } if r.author != Author::User => {
+                    ledger_entries.push(*n);
+                    ledger_summaries.push(summary.as_str());
+                }
+                Event::ChildSettled(_) => {
+                    has_child_settled = true;
+                }
+                Event::ToolResult(t) if is_settled_batch_tool_result(t, step_records) => {
+                    return true;
+                }
+                _ => {}
+            }
+        }
+
+        if !ledger_entries.is_empty() {
+            if let Some(journal) = &self.deps.shared.journal {
+                if let Ok(read) = journal.read_report() {
+                    let wanted: HashSet<u64> = ledger_entries.into_iter().collect();
+                    if read
+                        .entries
+                        .iter()
+                        .any(|e| !e.from_user && wanted.contains(&e.n) && is_boundary_ledger_op(&e.op))
+                    {
+                        return true;
+                    }
+                } else if ledger_summaries.iter().any(|s| is_boundary_ledger_summary(s)) {
+                    return true;
+                }
+            } else if ledger_summaries.iter().any(|s| is_boundary_ledger_summary(s)) {
+                return true;
+            }
+        }
+
+        if has_child_settled {
+            let any_running =
+                self.deps.shared.orch.children(&self.deps.shared.session).await.iter().any(|c| c.running);
+            return !any_running;
+        }
+
+        false
     }
 
     /// True when a lead session is due for a periodic settlement fold (`agents.lead_fold_every_settlements`).
@@ -10589,5 +10778,617 @@ mod tests {
             .unwrap_or_else(|| panic!("expected woven <harness kind=\"opsec_alert\"> block, got: {rendered:?}"));
         assert!(alert_msg.contains("&lt;harness kind=\"approval\">"), "{alert_msg}");
         assert!(!alert_msg.contains("<harness kind=\"approval\">"), "{alert_msg}");
+    }
+
+    // ---- boundary-aware soft-zone compaction ---------------------------------------------------
+
+    #[test]
+    fn boundary_compaction_helper_classifies_ledger_security_and_batch_boundaries() {
+        use ferret_core::security_state::{
+            AssetInput, AssetKind, FindingConfidence, FindingInput, FindingUpdateInput,
+        };
+
+        // Plan step transitions: only Done / Dropped are boundaries.
+        assert!(is_boundary_ledger_op(&LedgerOp::PlanUpdate {
+            id: "p1".into(),
+            status: StepStatus::Done,
+            note: "ok".into(),
+            evidence: vec![],
+        }));
+        assert!(is_boundary_ledger_op(&LedgerOp::PlanUpdate {
+            id: "p2".into(),
+            status: StepStatus::Dropped,
+            note: "skip".into(),
+            evidence: vec![],
+        }));
+        assert!(!is_boundary_ledger_op(&LedgerOp::PlanUpdate {
+            id: "p1".into(),
+            status: StepStatus::Doing,
+            note: String::new(),
+            evidence: vec![],
+        }));
+        assert!(!is_boundary_ledger_op(&LedgerOp::PlanUpdate {
+            id: "p1".into(),
+            status: StepStatus::Todo,
+            note: String::new(),
+            evidence: vec![],
+        }));
+        assert!(!is_boundary_ledger_op(&LedgerOp::PlanSet { steps: vec!["a".into()] }));
+        assert!(!is_boundary_ledger_op(&LedgerOp::PlanAdd { text: "b".into() }));
+
+        // Claim transitions: Supported / Refuted / Withdrawn are boundaries; Open / ClaimAdd are not.
+        for status in [ClaimStatus::Supported, ClaimStatus::Refuted, ClaimStatus::Withdrawn] {
+            assert!(is_boundary_ledger_op(&LedgerOp::ClaimUpdate {
+                id: "c1".into(),
+                status,
+                note: "settled".into(),
+            }));
+        }
+        assert!(!is_boundary_ledger_op(&LedgerOp::ClaimUpdate {
+            id: "c1".into(),
+            status: ClaimStatus::Open,
+            note: String::new(),
+        }));
+        assert!(!is_boundary_ledger_op(&LedgerOp::ClaimAdd {
+            text: "open".into(),
+            assets: vec![],
+            branches_from: vec![],
+            challenges: vec![],
+        }));
+
+        // Security ops: finalized findings and coverage dispositions are boundaries; recon/open ops are not.
+        let finding = FindingInput {
+            title: "SQLi".into(),
+            description: "desc".into(),
+            impact: "imp".into(),
+            target: "https://t.example/login".into(),
+            evidence: vec!["e1".into()],
+            counterevidence: "none".into(),
+            confidence: FindingConfidence::High,
+            confidence_rationale: None,
+            severity_change_conditions: "none".into(),
+            cvss_breakdown: None,
+            severity: None,
+            technical_analysis: None,
+            remediation_steps: None,
+            assumptions: None,
+            poc_description: None,
+            poc_handle: None,
+            fix_effort: None,
+            endpoint: None,
+            method: None,
+            cve: None,
+            cwe: None,
+            code_locations: vec![],
+            fix_verification: None,
+            http_exchanges: vec![],
+            asset: None,
+            claim: None,
+        };
+        assert!(is_boundary_security_op(&SecurityOp::FindingRecord { finding: Box::new(finding) }));
+        assert!(is_boundary_security_op(&SecurityOp::FindingVerify {
+            id: "fn-1".into(),
+            status: VerificationStatus::Verified,
+            verifier: None,
+            note: String::new(),
+            ts_ms: None,
+        }));
+        assert!(is_boundary_security_op(&SecurityOp::FindingVerify {
+            id: "fn-1".into(),
+            status: VerificationStatus::Refuted,
+            verifier: None,
+            note: String::new(),
+            ts_ms: None,
+        }));
+        assert!(!is_boundary_security_op(&SecurityOp::FindingVerify {
+            id: "fn-1".into(),
+            status: VerificationStatus::Unverified,
+            verifier: None,
+            note: String::new(),
+            ts_ms: None,
+        }));
+        assert!(is_boundary_security_op(&SecurityOp::FindingUpdate {
+            update: Box::new(FindingUpdateInput {
+                id: "fn-1".into(),
+                update_reason: "false positive".into(),
+                title: None,
+                description: None,
+                impact: None,
+                target: None,
+                evidence: vec![],
+                counterevidence: None,
+                confidence: None,
+                confidence_rationale: None,
+                severity_change_conditions: None,
+                cvss_breakdown: None,
+                severity: None,
+                technical_analysis: None,
+                remediation_steps: None,
+                assumptions: None,
+                poc_description: None,
+                poc_handle: None,
+                fix_effort: None,
+                endpoint: None,
+                method: None,
+                cve: None,
+                cwe: None,
+                code_locations: None,
+                fix_verification: None,
+                http_exchanges: vec![],
+                status: Some(FindingStatus::Withdrawn),
+                withdrawn_reason: Some("retracted".into()),
+            }),
+        }));
+        assert!(!is_boundary_security_op(&SecurityOp::FindingUpdate {
+            update: Box::new(FindingUpdateInput {
+                id: "fn-1".into(),
+                update_reason: "polish".into(),
+                title: Some("refined".into()),
+                description: None,
+                impact: None,
+                target: None,
+                evidence: vec![],
+                counterevidence: None,
+                confidence: None,
+                confidence_rationale: None,
+                severity_change_conditions: None,
+                cvss_breakdown: None,
+                severity: None,
+                technical_analysis: None,
+                remediation_steps: None,
+                assumptions: None,
+                poc_description: None,
+                poc_handle: None,
+                fix_effort: None,
+                endpoint: None,
+                method: None,
+                cve: None,
+                cwe: None,
+                code_locations: None,
+                fix_verification: None,
+                http_exchanges: vec![],
+                status: None,
+                withdrawn_reason: None,
+            }),
+        }));
+        assert!(is_boundary_security_op(&SecurityOp::CoverageSet {
+            asset: "as-1".into(),
+            disposition: CoverageDisposition::Tested { evidence: vec!["e1".into()] },
+        }));
+        assert!(is_boundary_security_op(&SecurityOp::CoverageSet {
+            asset: "as-1".into(),
+            disposition: CoverageDisposition::Deferred { reason: "out of scope".into() },
+        }));
+        assert!(!is_boundary_security_op(&SecurityOp::CoverageSet {
+            asset: "as-1".into(),
+            disposition: CoverageDisposition::Untested,
+        }));
+        for outcome in [
+            SurfaceOutcome::Reported,
+            SurfaceOutcome::NoIssueFound,
+            SurfaceOutcome::RuledOut,
+            SurfaceOutcome::NotApplicable,
+        ] {
+            assert!(is_boundary_security_op(&SecurityOp::CoverageRecord {
+                surface: "/login".into(),
+                risk_area: "sqli".into(),
+                outcome,
+                control: None,
+                location: None,
+                reason: None,
+                evidence: vec![],
+                asset: None,
+                control_sha256: None,
+                control_commit: None,
+            }));
+        }
+        assert!(!is_boundary_security_op(&SecurityOp::CoverageRecord {
+            surface: "/login".into(),
+            risk_area: "sqli".into(),
+            outcome: SurfaceOutcome::NeedsFollowUp,
+            control: None,
+            location: None,
+            reason: None,
+            evidence: vec![],
+            asset: None,
+            control_sha256: None,
+            control_commit: None,
+        }));
+        let upsert = SecurityOp::AssetUpsert {
+            asset: AssetInput {
+                kind: AssetKind::Host,
+                locator: "app.example".into(),
+                evidence: vec![],
+                mandatory: true,
+                parent: None,
+            },
+        };
+        assert!(!is_boundary_security_op(&upsert));
+        assert!(is_boundary_security_op(&SecurityOp::Batch {
+            operations: vec![
+                upsert,
+                SecurityOp::CoverageSet {
+                    asset: "as-1".into(),
+                    disposition: CoverageDisposition::Deferred { reason: "done".into() },
+                },
+            ],
+        }));
+
+        // Fallback summary check.
+        assert!(is_boundary_ledger_summary("plan step p1 -> done: verified"));
+        assert!(is_boundary_ledger_summary("plan step p2 -> dropped: unneeded"));
+        assert!(!is_boundary_ledger_summary("plan step p1 -> doing"));
+        assert!(is_boundary_ledger_summary("claim c1 -> supported"));
+        assert!(is_boundary_ledger_summary("claim c1 -> refuted: nope"));
+        assert!(is_boundary_ledger_summary("claim c1 -> withdrawn: duplicate"));
+        assert!(!is_boundary_ledger_summary("claim added: c1"));
+
+        // Settled awaited child / attempt batch tool results.
+        let mk_res = |call_id: &str, name: &str, status: ToolStatus, text: &str| ToolResult {
+            exchanges: vec![],
+            call_id: CallId::from(call_id),
+            name: name.into(),
+            status,
+            text: text.into(),
+            output: None,
+            cut: false,
+            class: ToolClass::State,
+            meta: Map::new(),
+            duration_ms: 10,
+            images: vec![],
+        };
+        let mk_call_rec = |call_id: &str, name: &str, args: Value| Record {
+            seq: 1,
+            ts_ms: 1,
+            author: Author::Model,
+            prev: String::new(),
+            event: Event::ToolCall(ToolCall {
+                call_id: CallId::from(call_id),
+                req_id: "r1".into(),
+                name: name.into(),
+                args,
+                class: ToolClass::State,
+            }),
+        };
+        assert!(is_settled_batch_tool_result(
+            &mk_res("c1", "attempt", ToolStatus::Ok, "[attempt · 2 attempts: 1 passed the check · 1.0s]\n..."),
+            &[],
+        ));
+        assert!(is_settled_batch_tool_result(
+            &mk_res("c1", "attempt", ToolStatus::Error, "[attempt · 2 attempts: 0 passed the check · 1.0s]\n..."),
+            &[],
+        ));
+        assert!(!is_settled_batch_tool_result(
+            &mk_res("c1", "attempt", ToolStatus::Error, "[attempt · Interrupted while waiting for 2 attempts]\n..."),
+            &[],
+        ));
+        assert!(!is_settled_batch_tool_result(
+            &mk_res("c1", "attempt", ToolStatus::Invalid, "[attempt · invalid]\nbad args"),
+            &[],
+        ));
+        assert!(is_settled_batch_tool_result(
+            &mk_res("c2", "agent_fanout", ToolStatus::Ok, "[agent_fanout · 2 agents: 2 returned · 1.0s]\n..."),
+            &[],
+        ));
+        assert!(!is_settled_batch_tool_result(
+            &mk_res(
+                "c2",
+                "agent_fanout",
+                ToolStatus::Error,
+                "[agent_fanout · Interrupted while waiting for 2 agents; 1 stopped]\n..."
+            ),
+            &[],
+        ));
+        let fg_spawn = vec![mk_call_rec("c3", "agent_spawn", json!({"question": "check"}))];
+        let bg_spawn = vec![mk_call_rec("c4", "agent_spawn", json!({"question": "check", "background": true}))];
+        assert!(is_settled_batch_tool_result(
+            &mk_res("c3", "agent_spawn", ToolStatus::Ok, "[agent_spawn · agent s-1 returned · 1.0s]\n..."),
+            &fg_spawn,
+        ));
+        assert!(!is_settled_batch_tool_result(
+            &mk_res("c4", "agent_spawn", ToolStatus::Ok, "[agent_spawn · agent s-2 started · 0.1s]\n..."),
+            &bg_spawn,
+        ));
+        assert!(!is_settled_batch_tool_result(
+            &mk_res("c5", "bash", ToolStatus::Ok, "[bash · exit 0 · 0.1s]\nhi"),
+            &[],
+        ));
+    }
+
+    fn reply_with_prompt_tokens(reply: Reply, prompt_tokens: u64) -> Action {
+        reply.with_usage(Usage { prompt_tokens, cached_tokens: 0, completion_tokens: 16, reasoning_tokens: 0 }).into()
+    }
+
+    fn lead_role_without_conclude() -> crate::pack::RoleDef {
+        let mut role = core_role("lead");
+        role.tools.retain(|t| t != "conclude" && t != "request_scope");
+        role
+    }
+
+    #[tokio::test]
+    async fn boundary_compaction_disabled_or_below_soft_zone_does_not_fire() {
+        // (a) Disabled (`boundary_compact_pct = 0`): never fires in soft zone even on plan step done.
+        let script_disabled = with_note(
+            vec![
+                reply_with_prompt_tokens(Reply::tool("plan", r#"{"steps":["task one"]}"#), 16_000),
+                reply_with_prompt_tokens(
+                    Reply::tool("step", r#"{"id":"p1","status":"done","note":"finished task one"}"#),
+                    17_000,
+                ),
+                Reply::tool("finish", r#"{"answer":"all done"}"#).into(),
+            ],
+            Some("## Goal\nBOUNDARY_NOTE"),
+        );
+        let agents = AgentsCfg { verify_finish: false, ..AgentsCfg::default() };
+        let mut fx = Fx::build_with(lead_role_without_conclude(), "lead", false, true, agents.clone(), script_disabled)
+            .await;
+        fx.context = ContextCfg { compact_at_tokens: 20_000, boundary_compact_pct: 0, ..ContextCfg::default() };
+        let session = fx.create();
+        run_with(session, vec![user("do tasks")]).await;
+        let rs = fx.sink.records();
+        assert!(compactions(&rs).is_empty(), "boundary_compact_pct=0 must disable boundary compaction");
+        assert_eq!(turn_ends(&rs), vec![TurnEndReason::Finished]);
+
+        // (b) Below soft zone (`10_000 < 20_000 * 75 / 100 = 15_000`): never fires even on plan step done.
+        let script_below = with_note(
+            vec![
+                reply_with_prompt_tokens(Reply::tool("plan", r#"{"steps":["task one"]}"#), 9_000),
+                reply_with_prompt_tokens(
+                    Reply::tool("step", r#"{"id":"p1","status":"done","note":"finished task one"}"#),
+                    10_000,
+                ),
+                Reply::tool("finish", r#"{"answer":"all done"}"#).into(),
+            ],
+            Some("## Goal\nBOUNDARY_NOTE"),
+        );
+        let mut fx2 =
+            Fx::build_with(lead_role_without_conclude(), "lead", false, true, agents, script_below).await;
+        fx2.context = ctx(20_000); // default boundary_compact_pct == 75 -> soft zone [15_000, 20_000)
+        assert_eq!(fx2.context.boundary_compact_pct, 75);
+        let session2 = fx2.create();
+        run_with(session2, vec![user("do tasks")]).await;
+        let rs2 = fx2.sink.records();
+        assert!(compactions(&rs2).is_empty(), "below soft zone must not trigger boundary compaction");
+        assert_eq!(turn_ends(&rs2), vec![TurnEndReason::Finished]);
+    }
+
+    #[tokio::test]
+    async fn boundary_compaction_skips_mid_subtask_then_fires_on_plan_done_preserving_prefix_and_scorecard() {
+        // Default boundary_compact_pct = 75, compact_at_tokens = 20_000 -> soft zone [15_000, 20_000).
+        // Steps 1..3 are inside the soft zone but mid-subtask (plan set, step -> doing, bash): must NOT compact.
+        // Step 4 moves p1 -> done (clean structural boundary): MUST compact with reason "boundary" before step 5.
+        // Step 5 (in epoch 1, below soft zone) moves p2 -> done: must NOT double-compact.
+        let script = with_note(
+            vec![
+                reply_with_prompt_tokens(Reply::tool("plan", r#"{"steps":["task one","task two"]}"#), 16_000),
+                reply_with_prompt_tokens(Reply::tool("step", r#"{"id":"p1","status":"doing"}"#), 16_500),
+                reply_with_prompt_tokens(bash("echo working on task one"), 17_000),
+                reply_with_prompt_tokens(
+                    Reply::tool("step", r#"{"id":"p1","status":"done","note":"verified task one"}"#),
+                    17_500,
+                ),
+                Reply::tool("step", r#"{"id":"p2","status":"done","note":"verified task two"}"#).into(),
+                Reply::tool("finish", r#"{"answer":"done after boundary compaction"}"#).into(),
+            ],
+            Some("## Goal\nBOUNDARY_NOTE_PLAN_DONE"),
+        );
+        let agents = AgentsCfg { verify_finish: false, ..AgentsCfg::default() };
+        let mut fx =
+            Fx::build_with(lead_role_without_conclude(), "lead", false, true, agents, script).await;
+        fx.context = ctx(20_000);
+        let session = fx.create();
+        run_with(session, vec![user("execute plan")]).await;
+
+        let rs = fx.sink.records();
+        let cs = compactions(&rs);
+        assert_eq!(cs.len(), 1, "expected exactly one boundary compaction, got {cs:?}");
+        assert_eq!(cs[0].reason, texts::BOUNDARY_COMPACT_REASON);
+        assert_eq!(cs[0].epoch, 1);
+        assert!(cs[0].note.as_deref().is_some_and(|n| n.contains("BOUNDARY_NOTE_PLAN_DONE")));
+        assert_eq!(turn_ends(&rs), vec![TurnEndReason::Finished]);
+
+        // Verify steps 1..=4 all ran at epoch 0 (mid-subtask calls in soft zone did not compact),
+        // and steps 5..=6 ran at epoch 1 after the boundary compaction (with no second compaction).
+        let step_epochs: Vec<(u32, u32)> = rs
+            .iter()
+            .filter_map(|r| match &r.event {
+                Event::ModelRequest(q) if q.purpose == Purpose::Step => Some((q.step, q.epoch)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(step_epochs, vec![(1, 0), (2, 0), (3, 0), (4, 0), (5, 1), (6, 1)]);
+
+        // PrefixGuard and scorecard invariants.
+        assert_no_cache_break(&rs);
+        let card = ferret_core::scorecard::score(&rs);
+        assert_eq!(card.fresh_starts, 0, "boundary compaction must not be counted as fresh_start");
+
+        // Zero-context-gauge invariant: no request or rendered compaction item exposes context fullness.
+        let reqs = fx.server.requests();
+        for body in &reqs {
+            let text = all_text(body);
+            assert!(!text.contains("boundary_compact_pct"), "must not expose config gauge: {text}");
+            assert!(!text.contains("soft zone"), "must not expose soft zone gauge: {text}");
+            assert!(!text.contains("75%"), "must not expose percentage gauge: {text}");
+        }
+        let after_compact = reqs
+            .iter()
+            .find(|b| !is_note_request(b) && all_text(b).contains("Context was compacted at step"))
+            .expect("post-boundary step must carry compaction item");
+        let rendered = all_text(after_compact);
+        assert!(rendered.contains("(boundary)"), "{rendered}");
+        assert!(rendered.contains("BOUNDARY_NOTE_PLAN_DONE"), "{rendered}");
+    }
+
+    #[tokio::test]
+    async fn boundary_compaction_fires_on_claim_settled_and_security_record_finalized() {
+        let agents = AgentsCfg { verify_finish: false, ..AgentsCfg::default() };
+
+        // 1) Claim settled (`claim` open -> no compact; `claim_update` refuted -> boundary compact).
+        let claim_script = with_note(
+            vec![
+                reply_with_prompt_tokens(Reply::tool("claim", r#"{"text":"endpoint has XSS"}"#), 16_000),
+                reply_with_prompt_tokens(
+                    Reply::tool("claim_update", r#"{"id":"c1","status":"refuted","note":"output is HTML-escaped"}"#),
+                    17_000,
+                ),
+                Reply::tool("finish", r#"{"answer":"claim settled"}"#).into(),
+            ],
+            Some("## Goal\nBOUNDARY_NOTE_CLAIM"),
+        );
+        let mut fx_claim =
+            Fx::build_with(lead_role_without_conclude(), "lead", false, true, agents.clone(), claim_script).await;
+        fx_claim.context = ctx(20_000);
+        run_with(fx_claim.create(), vec![user("test xss")]).await;
+        let rs_claim = fx_claim.sink.records();
+        let cs_claim = compactions(&rs_claim);
+        assert_eq!(cs_claim.len(), 1, "expected 1 boundary compaction on claim settle: {cs_claim:?}");
+        assert_eq!(cs_claim[0].reason, texts::BOUNDARY_COMPACT_REASON);
+        let claim_epochs: Vec<(u32, u32)> = rs_claim
+            .iter()
+            .filter_map(|r| match &r.event {
+                Event::ModelRequest(q) if q.purpose == Purpose::Step => Some((q.step, q.epoch)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(claim_epochs, vec![(1, 0), (2, 0), (3, 1)]);
+        assert_no_cache_break(&rs_claim);
+        assert_eq!(ferret_core::scorecard::score(&rs_claim).fresh_starts, 0);
+
+        // 2) Security record coverage finalized (`asset_upsert` -> no compact; `coverage_record` -> boundary compact).
+        let mut sec_role = lead_role_without_conclude();
+        if !sec_role.tools.iter().any(|t| t == "security_record") {
+            sec_role.tools.push("security_record".into());
+        }
+        let sec_script = with_note(
+            vec![
+                reply_with_prompt_tokens(
+                    Reply::tool(
+                        "security_record",
+                        r#"{"operation":{"action":"asset_upsert","asset":{"kind":"endpoint","locator":"https://app.example/search"}}}"#,
+                    ),
+                    16_000,
+                ),
+                reply_with_prompt_tokens(
+                    Reply::tool(
+                        "security_record",
+                        r#"{"operation":{"action":"coverage_record","surface":"https://app.example/search","risk_area":"xss","outcome":"not_applicable","reason":"static JSON API"}}"#,
+                    ),
+                    17_000,
+                ),
+                Reply::tool("finish", r#"{"answer":"coverage finalized"}"#).into(),
+            ],
+            Some("## Goal\nBOUNDARY_NOTE_SECURITY"),
+        );
+        let mut fx_sec = Fx::build_with(sec_role, "lead", false, true, agents, sec_script).await;
+        fx_sec.context = ctx(20_000);
+        run_with(fx_sec.create(), vec![user("audit search endpoint")]).await;
+        let rs_sec = fx_sec.sink.records();
+        let cs_sec = compactions(&rs_sec);
+        assert_eq!(cs_sec.len(), 1, "expected 1 boundary compaction on coverage finalized: {cs_sec:?}");
+        assert_eq!(cs_sec[0].reason, texts::BOUNDARY_COMPACT_REASON);
+        let sec_epochs: Vec<(u32, u32)> = rs_sec
+            .iter()
+            .filter_map(|r| match &r.event {
+                Event::ModelRequest(q) if q.purpose == Purpose::Step => Some((q.step, q.epoch)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(sec_epochs, vec![(1, 0), (2, 0), (3, 1)]);
+        assert_no_cache_break(&rs_sec);
+        assert_eq!(ferret_core::scorecard::score(&rs_sec).fresh_starts, 0);
+    }
+
+    #[tokio::test]
+    async fn boundary_compaction_fires_when_awaited_child_batch_settles_not_mid_wave() {
+        let step = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let step_c = step.clone();
+        let script = Script::new(move |body, _| {
+            if is_note_request(body) {
+                return Reply::text("## Goal\nBOUNDARY_NOTE_CHILDREN").into();
+            }
+            match step_c.fetch_add(1, std::sync::atomic::Ordering::SeqCst) {
+                0 => reply_with_prompt_tokens(Reply::tool("wait", "{}"), 16_000),
+                1 => reply_with_prompt_tokens(Reply::tool("wait", "{}"), 16_500),
+                _ => Reply::tool("finish", r#"{"answer":"batch done"}"#).into(),
+            }
+        });
+        let agents = AgentsCfg { verify_finish: false, lead_fold_every_settlements: 0, ..AgentsCfg::default() };
+        let mut fx =
+            Fx::build_with(lead_role_without_conclude(), "lead", false, true, agents, script).await;
+        fx.context = ctx(20_000);
+        fx.orch.running_child("s-kid1", "worker");
+        fx.orch.running_child("s-kid2", "worker");
+        let session = fx.create();
+        let (tx, task) = spawn_run(session);
+
+        tx.send(user("coordinate workers")).unwrap();
+        wait_until(&fx.sink, "first wait", |rs| count(rs, "turn_end") == 1).await;
+
+        let make_settlement = |id: &str, report: &str| Settlement {
+            child: SessionId::from(id),
+            role: "worker".into(),
+            outcome: ChildOutcome::Returned,
+            report: report.into(),
+            full: None,
+            payload: Value::Null,
+            steps: 2,
+            usage: Usage::default(),
+        };
+
+        // First child settles while s-kid2 is still running -> mid-wave, must NOT compact yet.
+        for c in fx.orch.children.lock().unwrap().iter_mut() {
+            if c.id.as_str() == "s-kid1" {
+                c.running = false;
+            }
+        }
+        tx.send(Input::ChildSettled(make_settlement("s-kid1", "child 1 done"))).unwrap();
+        wait_until(&fx.sink, "second wait", |rs| count(rs, "turn_end") == 2).await;
+        assert!(compactions(&fx.sink.records()).is_empty(), "must not compact while sibling child is still running");
+
+        // Second child settles -> entire awaited batch is now settled in soft zone -> fires "boundary".
+        for c in fx.orch.children.lock().unwrap().iter_mut() {
+            if c.id.as_str() == "s-kid2" {
+                c.running = false;
+            }
+        }
+        tx.send(Input::ChildSettled(make_settlement("s-kid2", "child 2 done"))).unwrap();
+        wait_until(&fx.sink, "finished after boundary compact", |rs| count(rs, "turn_end") == 3).await;
+
+        let rs = fx.sink.records();
+        let cs = compactions(&rs);
+        assert_eq!(cs.len(), 1, "expected 1 boundary compaction after batch settled: {cs:?}");
+        assert_eq!(cs[0].reason, texts::BOUNDARY_COMPACT_REASON);
+        assert_no_cache_break(&rs);
+        assert_eq!(ferret_core::scorecard::score(&rs).fresh_starts, 0);
+        finish_task(tx, task).await;
+    }
+
+    #[tokio::test]
+    async fn boundary_compaction_hard_compact_at_backstop_still_fires_size() {
+        // Default boundary_compact_pct = 75, compact_at_tokens = 20_000.
+        // Without hitting a structural boundary, crossing 20_000 still fires the hard "size" backstop.
+        let script = with_note(
+            vec![
+                reply_with_prompt_tokens(bash("echo step 1"), 16_000),
+                reply_with_prompt_tokens(bash("echo step 2"), 20_500),
+                Reply::tool("finish", r#"{"answer":"done after hard size compaction"}"#).into(),
+            ],
+            Some("## Goal\nHARD_BACKSTOP_NOTE"),
+        );
+        let agents = AgentsCfg { verify_finish: false, ..AgentsCfg::default() };
+        let mut fx =
+            Fx::build_with(lead_role_without_conclude(), "lead", false, true, agents, script).await;
+        fx.context = ctx(20_000);
+        let session = fx.create();
+        run_with(session, vec![user("run commands")]).await;
+
+        let rs = fx.sink.records();
+        let cs = compactions(&rs);
+        assert_eq!(cs.len(), 1, "expected 1 hard size compaction: {cs:?}");
+        assert_eq!(cs[0].reason, "size");
+        assert_eq!(cs[0].epoch, 1);
+        assert_no_cache_break(&rs);
+        assert_eq!(ferret_core::scorecard::score(&rs).fresh_starts, 0);
     }
 }

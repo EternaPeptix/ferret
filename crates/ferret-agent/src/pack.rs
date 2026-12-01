@@ -86,11 +86,13 @@
 //! identical for identical inputs; the shipped `packs/vr/workspace/AGENTS.md` (a file the loader never
 //! reads) names only tools that a role of `vr` has.
 
+use crate::playbooks::{self, Playbook};
 use crate::texts;
 use ferret_core::event::{ProjectInstruction, Termination};
 use serde::Deserialize;
 use std::collections::BTreeMap;
 use std::path::{Component, Path};
+use std::sync::Arc;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RoleDef {
@@ -135,6 +137,8 @@ pub struct RoleDef {
     pub require_traffic: bool,
     /// Copied from the pack's `intercept` key at load: missions of this pack decrypt HTTPS by default.
     pub intercept: bool,
+    /// Shared read-only map of this pack's progressive-disclosure methodology playbooks.
+    pub playbooks: Arc<BTreeMap<String, Playbook>>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -155,6 +159,8 @@ pub struct Pack {
     /// Missions of this pack intercept HTTPS unless started without it (CONTRACTS-TRAFFIC-TARGETS I1).
     pub intercept: bool,
     pub roles: BTreeMap<String, RoleDef>,
+    /// Optional progressive-disclosure playbooks loaded from `playbooks/*.md` (keyed by canonical slug).
+    pub playbooks: BTreeMap<String, Playbook>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -305,6 +311,16 @@ const WEBAPP_FILES: [(&str, &str); 6] = [
     ("roles/exploit_worker.md", include_str!("../../../packs/webapp/roles/exploit_worker.md")),
     ("roles/triage_judge.md", include_str!("../../../packs/webapp/roles/triage_judge.md")),
 ];
+const WEBAPP_PLAYBOOKS: [(&str, &str); 2] = [
+    (
+        "playbooks/self-xss-and-client-escalation.md",
+        include_str!("../../../packs/webapp/playbooks/self-xss-and-client-escalation.md"),
+    ),
+    (
+        "playbooks/waf-parser-differential.md",
+        include_str!("../../../packs/webapp/playbooks/waf-parser-differential.md"),
+    ),
+];
 
 const VR_TOML: &str = include_str!("../../../packs/vr/pack.toml");
 const VR_PREAMBLE: &str = include_str!("../../../packs/vr/harness.md");
@@ -314,6 +330,16 @@ const VR_FILES: [(&str, &str); 5] = [
     ("roles/scout.md", include_str!("../../../packs/vr/roles/scout.md")),
     ("roles/judge.md", include_str!("../../../packs/vr/roles/judge.md")),
     ("roles/chat.md", include_str!("../../../packs/vr/roles/chat.md")),
+];
+const VR_PLAYBOOKS: [(&str, &str); 2] = [
+    (
+        "playbooks/client-parser-escalation.md",
+        include_str!("../../../packs/vr/playbooks/client-parser-escalation.md"),
+    ),
+    (
+        "playbooks/deterministic-sink-sweep.md",
+        include_str!("../../../packs/vr/playbooks/deterministic-sink-sweep.md"),
+    ),
 ];
 
 const CTF_TOML: &str = include_str!("../../../packs/ctf/pack.toml");
@@ -495,6 +521,7 @@ fn parse_pack(
     toml_text: &str,
     builtin_preamble: &str,
     read: &dyn Fn(&str) -> Result<String, String>,
+    playbooks: BTreeMap<String, Playbook>,
 ) -> Result<Pack, String> {
     let raw: RawPack = toml::from_str(toml_text).map_err(|e| format!("pack {label}: pack.toml is invalid: {e}"))?;
     let name = raw.name.ok_or_else(|| format!("pack {label}: pack.toml is missing the required key `name`"))?;
@@ -525,6 +552,7 @@ fn parse_pack(
             text.to_string()
         }
     };
+    let shared_playbooks = Arc::new(playbooks.clone());
     let mut roles = BTreeMap::new();
     for (rname, r) in &raw.roles {
         if !valid_role_name(rname) {
@@ -615,6 +643,7 @@ fn parse_pack(
                 hidden_tools: r.hidden_tools.clone(),
                 require_traffic: r.require_traffic,
                 intercept: raw.intercept,
+                playbooks: shared_playbooks.clone(),
             },
         );
     }
@@ -638,10 +667,17 @@ fn parse_pack(
         target_concurrency,
         intercept: raw.intercept,
         roles,
+        playbooks,
     })
 }
 
-fn builtin_embedded(label: &str, toml: &str, preamble: &str, files: &[(&str, &str)]) -> Result<Pack, String> {
+fn builtin_embedded(
+    label: &str,
+    toml: &str,
+    preamble: &str,
+    files: &[(&str, &str)],
+    embedded_playbooks: &[(&str, &str)],
+) -> Result<Pack, String> {
     let read = |rel: &str| -> Result<String, String> {
         let rel = rel.strip_prefix("./").unwrap_or(rel);
         files
@@ -650,21 +686,28 @@ fn builtin_embedded(label: &str, toml: &str, preamble: &str, files: &[(&str, &st
             .map(|(_, t)| (*t).to_string())
             .ok_or_else(|| format!("pack {label}: file {rel} is not embedded in the binary"))
     };
-    parse_pack(label, toml, preamble, &read)
+    let playbooks = playbooks::parse_embedded_playbooks(label, embedded_playbooks)?;
+    parse_pack(label, toml, preamble, &read, playbooks)
 }
 
 impl Packs {
     pub fn builtin() -> Result<Packs, String> {
         let mut packs = BTreeMap::new();
-        for (label, toml, preamble, files) in [
-            ("<built-in core>", CORE_TOML, CORE_PREAMBLE, &CORE_FILES[..]),
-            ("<built-in ctf>", CTF_TOML, CTF_PREAMBLE, &CTF_FILES[..]),
-            ("<built-in ctf-generalist>", CTF_GENERALIST_TOML, CTF_GENERALIST_PREAMBLE, &CTF_GENERALIST_FILES[..]),
-            ("<built-in redteam>", REDTEAM_TOML, REDTEAM_PREAMBLE, &REDTEAM_FILES[..]),
-            ("<built-in vr>", VR_TOML, VR_PREAMBLE, &VR_FILES[..]),
-            ("<built-in webapp>", WEBAPP_TOML, WEBAPP_PREAMBLE, &WEBAPP_FILES[..]),
+        for (label, toml, preamble, files, pb_files) in [
+            ("<built-in core>", CORE_TOML, CORE_PREAMBLE, &CORE_FILES[..], &[][..]),
+            ("<built-in ctf>", CTF_TOML, CTF_PREAMBLE, &CTF_FILES[..], &[][..]),
+            (
+                "<built-in ctf-generalist>",
+                CTF_GENERALIST_TOML,
+                CTF_GENERALIST_PREAMBLE,
+                &CTF_GENERALIST_FILES[..],
+                &[][..],
+            ),
+            ("<built-in redteam>", REDTEAM_TOML, REDTEAM_PREAMBLE, &REDTEAM_FILES[..], &[][..]),
+            ("<built-in vr>", VR_TOML, VR_PREAMBLE, &VR_FILES[..], &VR_PLAYBOOKS[..]),
+            ("<built-in webapp>", WEBAPP_TOML, WEBAPP_PREAMBLE, &WEBAPP_FILES[..], &WEBAPP_PLAYBOOKS[..]),
         ] {
-            let pack = builtin_embedded(label, toml, preamble, files)?;
+            let pack = builtin_embedded(label, toml, preamble, files, pb_files)?;
             packs.insert(pack.name.clone(), pack);
         }
         Ok(Packs { packs })
@@ -783,18 +826,27 @@ pub fn load_pack(dir: &Path) -> Result<Pack, String> {
         std::fs::read_to_string(&real)
             .map_err(|e| format!("pack {label}: file {rel} cannot be read as UTF-8 text: {e}"))
     };
-    parse_pack(&label, &text, CORE_PREAMBLE, &read)
+    let playbooks = playbooks::load_playbooks_dir(&label, dir, &root)?;
+    parse_pack(&label, &text, CORE_PREAMBLE, &read, playbooks)
 }
 
 pub fn system_prompt(role: &RoleDef, preamble: &str, env: &PromptEnv) -> String {
     let prior = if role.solvable { format!("{}\n\n", texts::SOLVABLE_PRIOR) } else { String::new() };
+    let has_playbook_read = role.tools.iter().any(|t| t == "playbook_read")
+        && !role.hidden_tools.iter().any(|t| t == "playbook_read");
+    let playbooks = if has_playbook_read {
+        let catalog = playbooks::render_catalog(&role.playbooks);
+        if catalog.is_empty() { String::new() } else { format!("{catalog}\n\n") }
+    } else {
+        String::new()
+    };
     let target = match &env.target {
         Some((name, summary)) => format!("\n\n# Target {name}\n{}", summary.trim_end()),
         None => String::new(),
     };
     let project = project_instructions_section(&env.project_instructions);
     format!(
-        "{}\n\n{}\n\n{prior}# Environment\nWorkspace: {}\nPlatform: {}\nSandbox: {}\nNetwork: {}{target}{project}",
+        "{}\n\n{}\n\n{prior}{playbooks}# Environment\nWorkspace: {}\nPlatform: {}\nSandbox: {}\nNetwork: {}{target}{project}",
         preamble.trim_end(),
         role.prompt.trim_end(),
         env.workspace,
@@ -1445,8 +1497,16 @@ mod tests {
                 for h in &role.hidden_tools {
                     assert!(role.tools.contains(h), "{}/{} hides `{h}`, which it does not list", pack.name, role.name);
                 }
-                let mut texts: Vec<(String, String)> =
-                    vec![("harness.md".into(), pack.preamble.clone()), ("role prompt".into(), role.prompt.clone())];
+                let mut texts: Vec<(String, String)> = vec![
+                    ("harness.md".into(), pack.preamble.clone()),
+                    ("role prompt".into(), role.prompt.clone()),
+                    ("system prompt".into(), system_prompt(role, &pack.preamble, &env())),
+                ];
+                if role.tools.iter().any(|t| t == "playbook_read") && !role.hidden_tools.iter().any(|t| t == "playbook_read") {
+                    for pb in role.playbooks.values() {
+                        texts.push((format!("playbook `{}`", pb.name), playbooks::format_playbook(pb)));
+                    }
+                }
                 for dialect in [ferret_core::config::Dialect::Trained, ferret_core::config::Dialect::Ferret] {
                     for spec in shown_specs(role, dialect) {
                         texts.push((
@@ -1727,16 +1787,17 @@ mod tests {
         assert!(!gen.roles["flag_judge"].tools.iter().any(|t| t == "security_record"));
 
         let vr = packs.get("vr").unwrap();
-        assert_eq!(vr.roles["researcher"].tools.len(), 57);
-        assert_eq!(shown_count(&vr.roles["researcher"]), 47);
-        assert_eq!(vr.roles["scout"].tools.len(), 45);
-        assert_eq!(shown_count(&vr.roles["scout"]), 38);
+        assert_eq!(vr.roles["researcher"].tools.len(), 58);
+        assert_eq!(shown_count(&vr.roles["researcher"]), 48);
+        assert_eq!(vr.roles["scout"].tools.len(), 46);
+        assert_eq!(shown_count(&vr.roles["scout"]), 39);
         assert_eq!(vr.roles["judge"].tools.len(), 19);
         assert_eq!(shown_count(&vr.roles["judge"]), 16);
         assert_eq!(vr.roles["chat"].tools.len(), 16);
         assert_eq!(shown_count(&vr.roles["chat"]), 12);
         for role_name in ["researcher", "scout"] {
             for tool in [
+                "playbook_read",
                 "security_record",
                 "security_query",
                 "security_ingest",
@@ -1774,18 +1835,18 @@ mod tests {
         assert!(webapp.command_guard);
         assert!(webapp.intercept);
         assert!(!webapp.solvable);
-        assert_eq!(webapp.roles["lead"].tools.len(), 56);
-        assert_eq!(shown_count(&webapp.roles["lead"]), 46);
+        assert_eq!(webapp.roles["lead"].tools.len(), 57);
+        assert_eq!(shown_count(&webapp.roles["lead"]), 47);
         assert!(webapp.roles["lead"].verify_finish && webapp.roles["lead"].require_traffic);
         assert_eq!(webapp.roles["lead"].verifier.as_deref(), Some("triage_judge"));
-        assert_eq!(webapp.roles["recon_mapper"].tools.len(), 37);
-        assert_eq!(shown_count(&webapp.roles["recon_mapper"]), 30);
+        assert_eq!(webapp.roles["recon_mapper"].tools.len(), 38);
+        assert_eq!(shown_count(&webapp.roles["recon_mapper"]), 31);
         assert_eq!(webapp.roles["recon_mapper"].max_steps, Some(25));
-        assert_eq!(webapp.roles["authz_tester"].tools.len(), 31);
-        assert_eq!(shown_count(&webapp.roles["authz_tester"]), 24);
+        assert_eq!(webapp.roles["authz_tester"].tools.len(), 32);
+        assert_eq!(shown_count(&webapp.roles["authz_tester"]), 25);
         assert_eq!(webapp.roles["authz_tester"].max_steps, Some(30));
-        assert_eq!(webapp.roles["exploit_worker"].tools.len(), 37);
-        assert_eq!(shown_count(&webapp.roles["exploit_worker"]), 30);
+        assert_eq!(webapp.roles["exploit_worker"].tools.len(), 38);
+        assert_eq!(shown_count(&webapp.roles["exploit_worker"]), 31);
         assert_eq!(webapp.roles["exploit_worker"].max_steps, Some(35));
         let tj = &webapp.roles["triage_judge"];
         assert_eq!(tj.tools.len(), 12);
@@ -1831,5 +1892,85 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn builtin_and_shipped_packs_embed_playbooks_and_gate_catalog_by_role_grant() {
+        let builtin = Packs::builtin().unwrap();
+        let disk = Packs::load(&Path::new(env!("CARGO_MANIFEST_DIR")).join("../../packs")).unwrap();
+
+        for (label, packs) in [("builtin", &builtin), ("disk", &disk)] {
+            let vr = packs.get("vr").unwrap();
+            assert_eq!(
+                vr.playbooks.keys().cloned().collect::<Vec<_>>(),
+                vec!["client-parser-escalation", "deterministic-sink-sweep"],
+                "{label} vr playbooks"
+            );
+            let webapp = packs.get("webapp").unwrap();
+            assert_eq!(
+                webapp.playbooks.keys().cloned().collect::<Vec<_>>(),
+                vec!["self-xss-and-client-escalation", "waf-parser-differential"],
+                "{label} webapp playbooks"
+            );
+            assert!(packs.get("core").unwrap().playbooks.is_empty());
+
+            // Granted roles receive a compact static `# Playbooks` catalog (never full bodies).
+            for (pname, rname, slug) in [
+                ("vr", "researcher", "client-parser-escalation"),
+                ("vr", "scout", "deterministic-sink-sweep"),
+                ("webapp", "lead", "waf-parser-differential"),
+                ("webapp", "recon_mapper", "waf-parser-differential"),
+                ("webapp", "authz_tester", "self-xss-and-client-escalation"),
+                ("webapp", "exploit_worker", "self-xss-and-client-escalation"),
+            ] {
+                let pack = packs.get(pname).unwrap();
+                let role = &pack.roles[rname];
+                assert!(role.tools.iter().any(|t| t == "playbook_read"), "{label} {pname}/{rname}");
+                let sys = system_prompt(role, &pack.preamble, &env());
+                assert!(sys.contains("# Playbooks\n"), "{label} {pname}/{rname}");
+                assert!(sys.contains(&format!("- {slug}: ")), "{label} {pname}/{rname}");
+                assert!(!sys.contains("## When to use"), "catalog must stay compact, not inline bodies");
+                assert_eq!(sys, system_prompt(role, &pack.preamble, &env()));
+            }
+
+            // Read-only judges and chat are NOT granted `playbook_read` and incur zero prompt overhead.
+            for (pname, rname) in [("vr", "judge"), ("vr", "chat"), ("webapp", "triage_judge")] {
+                let pack = packs.get(pname).unwrap();
+                let role = &pack.roles[rname];
+                assert!(!role.tools.iter().any(|t| t == "playbook_read"), "{label} {pname}/{rname}");
+                let sys = system_prompt(role, &pack.preamble, &env());
+                assert!(!sys.contains("# Playbooks"), "{label} {pname}/{rname}");
+                assert!(!sys.contains("`playbook_read`"), "{label} {pname}/{rname}");
+            }
+        }
+    }
+
+    #[test]
+    fn directory_pack_playbooks_load_and_respect_hidden_tool_guard() {
+        let d = mk("name = \"mine\"\ndefault_role = \"a\"\n[roles.a]\nprompt = \"a.md\"\ntools = [\"bash\", \"playbook_read\"]\n[roles.b]\nprompt = \"b.md\"\ntools = [\"read\"]\n[roles.c]\nprompt = \"b.md\"\ntools = [\"read\", \"playbook_read\"]\nhidden_tools = [\"playbook_read\"]\n");
+        let pb_dir = d.path().join("mine/playbooks");
+        fs::create_dir(&pb_dir).unwrap();
+        fs::write(
+            pb_dir.join("alpha.md"),
+            "---\nname: alpha-check\ndescription: Verify alpha boundary.\ntags: [demo]\n---\nRun alpha check.\n",
+        )
+        .unwrap();
+
+        let packs = Packs::load(d.path()).unwrap();
+        let pack = packs.get("mine").unwrap();
+        assert_eq!(pack.playbooks.len(), 1);
+        assert_eq!(pack.playbooks["alpha-check"].body, "Run alpha check.");
+
+        let sys_a = system_prompt(&pack.roles["a"], &pack.preamble, &env());
+        assert!(sys_a.contains("# Playbooks\n") && sys_a.contains("- alpha-check: Verify alpha boundary."));
+        assert!(!sys_a.contains("Run alpha check."));
+
+        // Role without `playbook_read` gets no catalog.
+        let sys_b = system_prompt(&pack.roles["b"], &pack.preamble, &env());
+        assert!(!sys_b.contains("# Playbooks"));
+
+        // Role that hides `playbook_read` gets no catalog (never mentions hidden tool).
+        let sys_c = system_prompt(&pack.roles["c"], &pack.preamble, &env());
+        assert!(!sys_c.contains("# Playbooks") && !sys_c.contains("`playbook_read`"));
     }
 }

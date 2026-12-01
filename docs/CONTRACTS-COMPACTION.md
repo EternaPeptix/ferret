@@ -34,7 +34,7 @@ K1. Record. New `Event::Compaction(Compaction)`, additive (old logs load unchang
 pub struct Compaction {
     pub epoch: u32,            // previous epoch + 1 (re-weaves count as epochs)
     pub upto_seq: Seq,         // records <= upto_seq leave the window
-    pub reason: String,        // "size" | "refused" | "stall" | "operator" | "fresh_start"
+    pub reason: String,        // "size" | "boundary" | "refused" | "stall" | "operator" | "fresh_start" | "settlement_fold"
     pub before_tokens: u64,    // request size that triggered it (measured, else estimated)
     pub after_tokens_est: u64, // estimate of the first request after it
     pub note: Option<String>,  // the model's note; None when the note request failed
@@ -50,6 +50,18 @@ K2. When. Before each model request of a step:
 - `size`: the request size (as `measured_size`, else the estimate) is at or above `compact_at`.
   `compact_at` is `[context] compact_at_tokens`, default 0 meaning 40% of the profile's context
   window, but never above 400_000 (a smaller first request is cheaper to prefill after a cache loss).
+- `boundary`: when `[context] boundary_compact_pct` (default `75`, `0` disables, `<= 100`) is
+  non-zero and the request size is in `[compact_at * boundary_compact_pct / 100, compact_at)`, the
+  harness checks whether the just-completed step (in the current epoch, outside budget wrap-up)
+  crossed a clean structural sub-task boundary: a `plan`/`step` item moved to `done`/`dropped`, a
+  `claim`/`claim_update` settled to `supported`/`refuted`/`withdrawn`, a `security_record` finding
+  or coverage disposition finalized (`finding_record`, `finding_verify` to `verified`/`refuted`,
+  `finding_update` to `withdrawn`, `coverage_set` to `tested`/`deferred`, or
+  `coverage_record`/`coverage_update` to a finalized outcome other than `needs_follow_up`), or an
+  awaited child / `attempt` / `agent_fanout` batch settled (including async `ChildSettled` once no
+  children remain running). When it did, the harness compacts cleanly between sub-tasks with the
+  normal K3 tail policy and without ever exposing any token/context fullness gauge to the model.
+  Hard `compact_at` (`size`) remains the backstop.
 - `refused`: the server refused the request for its size or content (today's `Fold::Refused` and
   `Fold::Overflow` cases). Tail is empty (K3) and the note request uses the headers-only window (K4).
 - `stall`: the same step request has hit `stall_timeout_s` 3 times and its prompt is at least

@@ -1094,6 +1094,9 @@ pub const FRESH_START_REASON: &str = "fresh_start";
 /// `Compaction::reason` of a periodic lead fold after a wave of child settlements.
 pub const SETTLEMENT_FOLD_REASON: &str = "settlement_fold";
 
+/// `Compaction::reason` of a soft-zone compaction triggered at a clean structural sub-task boundary.
+pub const BOUNDARY_COMPACT_REASON: &str = "boundary";
+
 /// Added to the note request of a periodic settlement fold.
 pub const COMPACT_SETTLEMENT_FOLD_NOTE: &str = "A wave of child sessions has settled. Fold their reports and earlier coordination chatter into attested ledger state, remaining open leads, and the immediate next directions; do not re-run settled branches unless you have a concrete doubt to re-test.";
 

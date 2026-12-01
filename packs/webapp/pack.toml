@@ -20,7 +20,7 @@ verifier = "triage_judge"
 tools = [
   "bash", "job_wait", "job_kill", "job_list", "read", "write", "edit", "glob", "grep", "out_read", "out_grep", "web_fetch",
   "box_exec", "box_get", "box_reset",
-  "plan", "step", "note", "claim", "claim_update", "evidence", "ledger", "pin", "log_search", "reflect",
+  "plan", "step", "note", "claim", "claim_update", "evidence", "ledger", "pin", "log_search", "reflect", "playbook_read",
   "security_record", "security_query", "security_ingest", "traffic_query", "traffic_diff",
   "http_send", "http_repeat", "http_authz_matrix", "oast_mint", "oast_poll", "inbox_read", "codec_calc",
   "cve_lookup", "cve_search", "advisory_lookup", "dep_scan",
@@ -40,7 +40,7 @@ max_steps = 25
 tools = [
   "bash", "job_wait", "job_kill", "job_list", "read", "write", "edit", "glob", "grep", "out_read", "out_grep", "web_fetch",
   "box_exec", "box_get", "box_reset",
-  "note", "claim", "claim_update", "evidence", "ledger", "pin", "log_search", "reflect",
+  "note", "claim", "claim_update", "evidence", "ledger", "pin", "log_search", "reflect", "playbook_read",
   "security_record", "security_query", "security_ingest", "traffic_query", "traffic_diff",
   "http_send", "codec_calc", "cve_lookup", "advisory_lookup", "dep_scan",
   "finish", "report_blocker", "wait", "hand_off",
@@ -57,7 +57,7 @@ termination = "explicit"
 max_steps = 30
 tools = [
   "bash", "job_wait", "job_kill", "job_list", "read", "write", "edit", "glob", "grep", "out_read", "out_grep",
-  "note", "claim", "claim_update", "evidence", "ledger", "pin", "log_search", "reflect",
+  "note", "claim", "claim_update", "evidence", "ledger", "pin", "log_search", "reflect", "playbook_read",
   "security_record", "security_query", "traffic_query", "traffic_diff",
   "http_send", "http_repeat", "http_authz_matrix", "codec_calc",
   "finish", "report_blocker", "wait", "hand_off",
@@ -75,7 +75,7 @@ max_steps = 35
 tools = [
   "bash", "job_wait", "job_kill", "job_list", "read", "write", "edit", "glob", "grep", "out_read", "out_grep", "web_fetch",
   "box_exec", "box_get", "box_reset",
-  "note", "claim", "claim_update", "evidence", "ledger", "pin", "log_search", "reflect",
+  "note", "claim", "claim_update", "evidence", "ledger", "pin", "log_search", "reflect", "playbook_read",
   "security_record", "security_query", "traffic_query", "traffic_diff",
   "http_send", "http_repeat", "oast_mint", "oast_poll", "inbox_read", "codec_calc",
   "finish", "report_blocker", "wait", "hand_off",

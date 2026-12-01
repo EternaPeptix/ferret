@@ -44,6 +44,12 @@ text_tool_calls = "any"                 # calls a model writes into its text, ta
 # (Deprecated re-weave keys target_tokens, floor_tokens, keep_recent_steps, stub_tail_lines still load with a
 # startup warning; use compact_at_tokens instead.)
 compact_at_tokens = 0
+# Soft-zone threshold as a percentage of `compact_at` (0..=100; 0 disables, default 75). When a request sits
+# in `[compact_at * boundary_compact_pct / 100, compact_at)` and the just-completed step crossed a clean
+# structural sub-task boundary (plan step done/dropped, claim settled, security finding/coverage finalized, or
+# awaited child/attempt batch settled), the harness compacts early with reason `"boundary"` without exposing
+# any context fullness gauge to the model. Hard `compact_at_tokens` (`"size"`) remains the backstop.
+boundary_compact_pct = 75
 
 [admit]
 # How much of a tool output the model sees inline. The whole output is always stored and can be paged.
