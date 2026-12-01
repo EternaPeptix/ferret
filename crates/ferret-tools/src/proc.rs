@@ -1150,6 +1150,10 @@ impl Running {
             if (ended && !self.group_alive()) || Instant::now() >= limit {
                 break;
             }
+            // Re-send SIGKILL in case a descendant forked right as the previous SIGKILL landed.
+            if !self.signal_local(libc::SIGKILL) {
+                return Ended::TrackingFailed(UNINSPECTABLE.to_string());
+            }
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
         match self.poll() {
@@ -1157,6 +1161,21 @@ impl Running {
             _ => Ended::TrackingFailed(
                 "the process group has not stopped after KILL; its effects may still continue".to_string(),
             ),
+        }
+    }
+
+    /// Reap any detached/orphan process(es) remaining in this command's process group after the
+    /// leader has exited. Sends `SIGKILL` to `-pgid` (and invokes `remote_stop` when present) and
+    /// waits for the group to disappear. Returns the number of live member PIDs observed before
+    /// reaping (`0` when the group was already empty).
+    pub async fn reap_strays(&mut self) -> Result<usize, String> {
+        if !self.group_alive() {
+            return Ok(0);
+        }
+        let count = group_pids(self.pid).len().max(1);
+        match self.kill().await {
+            Ended::TrackingFailed(reason) => Err(reason),
+            _ => Ok(count),
         }
     }
 
@@ -2146,5 +2165,30 @@ mod tests {
         }
         r.terminate(Duration::from_secs(2)).await;
         assert_gone(&pids).await;
+    }
+
+    #[tokio::test]
+    async fn reap_strays_sigkills_detached_children_after_leader_exit_and_returns_zero_when_clean() {
+        let f = fx();
+        let pidfile = f.pidfile();
+        let script = format!("(trap '' TERM; sleep 300) & echo $! > {}; echo done; exit 0", pidfile.display());
+        let mut r = f.start(&script);
+        let _cleanup = GroupCleanup::for_running(&r);
+        let pids = read_pids(&pidfile, 1).await;
+        leader_exited(&mut r).await;
+        assert_eq!(r.poll(), Some(Ended::Exit(0)));
+        assert!(r.group_alive(), "detached child should still be alive before reap_strays");
+
+        let reaped = r.reap_strays().await.expect("reap_strays");
+        assert!(reaped >= 1, "expected >= 1 reaped stray, got {reaped}");
+        assert_gone(&pids).await;
+        assert!(!r.group_alive());
+        assert_eq!(r.poll(), Some(Ended::Exit(0)), "leader exit status preserved");
+        assert_eq!(r.reap_strays().await.expect("second reap_strays"), 0);
+
+        // Clean command with no strays returns 0.
+        let mut clean = f.start("echo ok");
+        assert_eq!(finish(&mut clean).await, Ended::Exit(0));
+        assert_eq!(clean.reap_strays().await.expect("clean reap_strays"), 0);
     }
 }

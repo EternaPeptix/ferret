@@ -45,6 +45,22 @@ class SelfHardenTests(unittest.TestCase):
             ["crates/ferret-daemon/src/auth.rs", "crates/ferret-daemon/src/signal_guests.rs"],
         )
 
+    def test_ferret_tools_surface_covers_counter_exploitation_boundaries(self):
+        tools_surface = MODULE.SURFACES_BY_NAME["ferret-tools"]
+        required_files = [
+            "crates/ferret-tools/src/capabilities.rs",
+            "crates/ferret-tools/src/sandbox.rs",
+            "crates/ferret-tools/src/proc.rs",
+            "crates/ferret-tools/src/bash.rs",
+        ]
+        for rel in required_files:
+            self.assertIn(rel, tools_surface.key_files)
+        surfaces, matched = MODULE.select_surfaces_for_files(required_files)
+        self.assertEqual([s.name for s in surfaces], ["ferret-tools"])
+        self.assertEqual(matched["ferret-tools"], sorted(required_files))
+        for risk in ("offline_mode_network_bypass", "python_shadowing_or_implicit_code_exec", "orphan_process_persistence", "command_guard_bypass"):
+            self.assertIn(risk, tools_surface.risk_areas)
+
     def test_select_surfaces_for_unrelated_files_returns_empty(self):
         surfaces, matched = MODULE.select_surfaces_for_files(["docs/RUN.md", "ui/style.css"])
         self.assertEqual(surfaces, [])

@@ -692,7 +692,16 @@ pub fn exec_args_with_bridge(
 ) -> Vec<String> {
     let mut a = strings(["exec", "--user", BOX_USER, "--workdir"]);
     a.push(cwd.to_string());
-    a.extend(strings(["--env", "HOME=/tmp", "--env", "TERM=dumb"]));
+    a.extend(strings([
+        "--env",
+        "HOME=/tmp",
+        "--env",
+        "TERM=dumb",
+        "--env",
+        "PYTHONSAFEPATH=1",
+        "--env",
+        "PYTHONDONTWRITEBYTECODE=1",
+    ]));
     if let Some(b) = bridge {
         for (k, v) in b.exec_env() {
             a.push("--env".into());
@@ -3266,6 +3275,10 @@ mod tests {
             "HOME=/tmp",
             "--env",
             "TERM=dumb",
+            "--env",
+            "PYTHONSAFEPATH=1",
+            "--env",
+            "PYTHONDONTWRITEBYTECODE=1",
             "ferret-m-1",
             "/bin/bash",
             "-c",

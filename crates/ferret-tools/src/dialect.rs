@@ -316,6 +316,7 @@ fn rows(tool: &str) -> Option<Vec<(&'static str, Src)>> {
                 ),
             ),
             ("run_in_background", Internal("background")),
+            ("offline", Internal("offline")),
             ("cwd", Internal("cwd")),
             ("idle_timeout_s", Internal("idle_timeout_s")),
             ("wake_on", Internal("wake_on")),

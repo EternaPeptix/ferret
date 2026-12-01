@@ -395,6 +395,24 @@ pub fn agent_message(text: &str) -> String {
     format!("Message from the agent that assigned this work:\n{text}")
 }
 
+/// Cross-worker OPSEC advisory broadcast to active sibling workers when another worker hits a
+/// high-signal counter-exploitation / honeypot trap indicator.
+/// `detail` should already be secret-scrubbed; untrusted content is also passed through
+/// `tagsafe::sanitize_untrusted_output` and `tagsafe::quote_lines`.
+pub fn opsec_alert(trigger: &str, source_session: &str, detail: &str) -> String {
+    let trigger = ferret_core::tagsafe::sanitize_untrusted_output(trigger.trim());
+    let source = ferret_core::tagsafe::sanitize_untrusted_output(source_session.trim());
+    let detail = ferret_core::tagsafe::sanitize_untrusted_output(detail.trim());
+    let detail_block = if detail.is_empty() {
+        String::new()
+    } else {
+        format!("\nDetail:\n{}", ferret_core::tagsafe::quote_lines(&detail))
+    };
+    format!(
+        "OPSEC alert ({trigger}) from sibling worker {source}: target artifacts may be booby-trapped or contain a counter-exploitation trap.{detail_block}\nAction: inspect downloaded repos, archives, serialized blobs, and target-hosted scripts statically first; if execution is strictly necessary, isolate it with `bash {{offline: true}}` or a disposable `[box]`."
+    )
+}
+
 /// The question an `ask_for` records and shows the operator. `label` is the kind's wording ("more budget").
 pub fn ask_for_question(label: &str, what: &str, why: &str) -> String {
     format!("{}{what} — why: {why}", ask_for_question_prefix(label))

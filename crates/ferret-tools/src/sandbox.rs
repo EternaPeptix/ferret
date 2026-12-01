@@ -293,7 +293,8 @@
 //! name and value test alone (without `secret_env` and `env_pass`), for the daemon's start warning. Bubblewrap additionally
 //! always removes LD_*, DYLD_*, BASH_FUNC_*, BASH_ENV, ENV, SHELLOPTS and BASHOPTS before its trusted
 //! host launcher; tools can set needed library variables inside the confined script. Added: `TERM=dumb`,
-//! `NO_COLOR=1`, `PAGER=cat`, `GIT_PAGER=cat`, `GIT_TERMINAL_PROMPT=0`, `TMPDIR=<session temp dir>`.
+//! `NO_COLOR=1`, `PAGER=cat`, `GIT_PAGER=cat`, `GIT_TERMINAL_PROMPT=0`, `PYTHONSAFEPATH=1`,
+//! `PYTHONDONTWRITEBYTECODE=1`, `TMPDIR=<session temp dir>`.
 //!
 //! ## `describe()`
 //! Two or three plain sentences for the system prompt: where commands may write, what they may not
@@ -544,6 +545,9 @@ pub struct Sandbox {
     /// Commands cannot reach the system services that fetch a URL for a process (`trustd`, `ocspd`,
     /// `nsurlsessiond`, `WebKit`). Enabled in `deny_all` and `allowlist` network modes.
     network_deny_all: bool,
+    /// Strictly zero-network mode (`bash { offline: true }`): denies all network operations including
+    /// loopback proxy ports, bind/inbound sockets, unix sockets, and out-of-band fetch services.
+    offline: bool,
     unix_sockets: Vec<PathBuf>,
     env_pass: Vec<String>,
     secret_env: Vec<String>,
@@ -1798,6 +1802,7 @@ impl Sandbox {
             loopback_all: cfg.loopback_all,
             daemon_port: cfg.daemon_port,
             network_deny_all: cfg.network_deny_all,
+            offline: false,
             unix_sockets,
             env_pass: cfg.env_pass.clone(),
             secret_env: cfg.secret_env.clone(),
@@ -1841,6 +1846,34 @@ impl Sandbox {
             ferret_core::config::NetworkMode::DenyAll | ferret_core::config::NetworkMode::Allowlist
         );
         self
+    }
+
+    /// Derive a strictly zero-network sandbox from `self` for `bash { offline: true }`.
+    ///
+    /// Fails closed when `self.mode == SandboxMode::None`: offline isolation requires an active OS
+    /// sandbox (`seatbelt` or `bubblewrap`). In Seatbelt mode, all outbound/inbound/bind/loopback/proxy
+    /// and unix-socket network allowances are removed and Apple URL-fetching services are denied.
+    /// In Bubblewrap mode, `--unshare-all` plus seccomp socket/connect denials already enforce zero
+    /// network access.
+    pub fn offline(&self) -> Result<Sandbox, String> {
+        if self.mode == SandboxMode::None {
+            return Err(
+                "Offline mode (`offline: true`) requires an active OS sandbox (`seatbelt` or `bubblewrap`), but `[sandbox] mode` is `\"none\"`. Enable an OS sandbox to isolate commands with zero network access; nothing was executed."
+                    .to_string(),
+            );
+        }
+        let mut s = self.clone();
+        s.offline = true;
+        s.loopback_ports.clear();
+        s.loopback_all = false;
+        s.unix_sockets.clear();
+        s.network_deny_all = true;
+        Ok(s)
+    }
+
+    /// Whether this sandbox was derived with [`Sandbox::offline`] (strictly zero-network).
+    pub fn is_offline(&self) -> bool {
+        self.offline
     }
 
     /// Harness-owned staging lives outside all sessions, whose mutable temp trees are excluded from
@@ -2076,31 +2109,33 @@ impl Sandbox {
             );
         }
         out.push_str("(deny network*)\n");
-        if self.loopback_all && self.daemon_port.is_some() {
-            // A later deny of one port is not reliable after an allow of `(remote ip "localhost:*")`: probed on
-            // macOS 27, about two ports in five are still connectable. After an allow written for TCP and UDP it
-            // holds for every port tried.
-            out.push_str("(allow network-outbound (remote tcp \"localhost:*\") (remote udp \"localhost:*\"))\n");
-        } else if self.loopback_all {
-            out.push_str("(allow network-outbound (remote ip \"localhost:*\"))\n");
-        } else {
-            for p in &self.loopback_ports {
-                out.push_str(&format!("(allow network-outbound (remote ip \"localhost:{p}\"))\n"));
+        if !self.offline {
+            if self.loopback_all && self.daemon_port.is_some() {
+                // A later deny of one port is not reliable after an allow of `(remote ip "localhost:*")`: probed on
+                // macOS 27, about two ports in five are still connectable. After an allow written for TCP and UDP it
+                // holds for every port tried.
+                out.push_str("(allow network-outbound (remote tcp \"localhost:*\") (remote udp \"localhost:*\"))\n");
+            } else if self.loopback_all {
+                out.push_str("(allow network-outbound (remote ip \"localhost:*\"))\n");
+            } else {
+                for p in &self.loopback_ports {
+                    out.push_str(&format!("(allow network-outbound (remote ip \"localhost:{p}\"))\n"));
+                }
             }
+            for s in self.unix_sockets.iter().filter_map(|p| sbpl(p).ok()) {
+                out.push_str(&format!("(allow network-outbound (remote unix-socket (path-literal \"{s}\")))\n"));
+            }
+            // After the allows, and written `*:<port>`: Seatbelt counts the host's own addresses as loopback, so the
+            // deny names every address.
+            if let Some(port) = self.daemon_port {
+                out.push_str(&format!("(deny network-outbound (remote ip \"*:{port}\"))\n"));
+            }
+            out.push_str("(allow network-bind (local ip \"localhost:*\"))\n");
+            out.push_str("(allow network-inbound (local ip \"localhost:*\"))\n");
         }
-        for s in self.unix_sockets.iter().filter_map(|p| sbpl(p).ok()) {
-            out.push_str(&format!("(allow network-outbound (remote unix-socket (path-literal \"{s}\")))\n"));
-        }
-        // After the allows, and written `*:<port>`: Seatbelt counts the host's own addresses as loopback, so the
-        // deny names every address.
-        if let Some(port) = self.daemon_port {
-            out.push_str(&format!("(deny network-outbound (remote ip \"*:{port}\"))\n"));
-        }
-        out.push_str("(allow network-bind (local ip \"localhost:*\"))\n");
-        out.push_str("(allow network-inbound (local ip \"localhost:*\"))\n");
         // Certificate evaluation fetches the issuer a certificate names through these services, outside the
         // sandbox; without them it fails closed. Background URL sessions and WebKit fetch a URL the same way.
-        if self.network_deny_all {
+        if self.network_deny_all || self.offline {
             out.push_str(
                 "(deny mach-lookup (global-name \"com.apple.trustd.agent\") (global-name \"com.apple.trustd\") \
                  (global-name \"com.apple.ocspd\") (global-name \"com.apple.nsurlsessiond\") \
@@ -2380,9 +2415,15 @@ impl Sandbox {
             })
             .map(|(k, v)| (k.clone(), v.clone()))
             .collect();
-        for (k, v) in
-            [("TERM", "dumb"), ("NO_COLOR", "1"), ("PAGER", "cat"), ("GIT_PAGER", "cat"), ("GIT_TERMINAL_PROMPT", "0")]
-        {
+        for (k, v) in [
+            ("TERM", "dumb"),
+            ("NO_COLOR", "1"),
+            ("PAGER", "cat"),
+            ("GIT_PAGER", "cat"),
+            ("GIT_TERMINAL_PROMPT", "0"),
+            ("PYTHONSAFEPATH", "1"),
+            ("PYTHONDONTWRITEBYTECODE", "1"),
+        ] {
             out.insert(k.to_string(), v.to_string());
         }
         out.insert("TMPDIR".to_string(), self.tmp_dir.display().to_string());
@@ -3221,6 +3262,8 @@ mod tests {
                 "PAGER",
                 "PATH",
                 "PWD",
+                "PYTHONDONTWRITEBYTECODE",
+                "PYTHONSAFEPATH",
                 "TERM",
                 "TMPDIR"
             ]
@@ -3234,6 +3277,8 @@ mod tests {
         assert_eq!(env["PAGER"], "cat");
         assert_eq!(env["GIT_TERMINAL_PROMPT"], "0");
         assert_eq!(env["NO_COLOR"], "1");
+        assert_eq!(env["PYTHONSAFEPATH"], "1");
+        assert_eq!(env["PYTHONDONTWRITEBYTECODE"], "1");
         assert_eq!(env["TMPDIR"], s(&f.tmp));
     }
 
@@ -6624,5 +6669,78 @@ mod tests {
         assert!(allowlist.profile().expect("allowlist profile").contains(FETCH_SERVICES));
         assert!(deny_all.profile().expect("deny_all profile").contains(FETCH_SERVICES));
         assert!(!open.profile().expect("open profile").contains(FETCH_SERVICES));
+    }
+
+    #[test]
+    fn offline_sandbox_fails_closed_for_none_and_strips_all_network_rules_in_seatbelt() {
+        let f = fx();
+        let none_sb = build(&f, &cfg(SandboxMode::None), Some(18080));
+        let err = none_sb.offline().expect_err("none mode must fail closed for offline");
+        assert!(err.contains("mode") && err.contains("none"), "{err}");
+
+        let sb_cfg = SandboxCfg {
+            mode: SandboxMode::Seatbelt,
+            loopback_all: true,
+            loopback_ports: vec![19000],
+            ..cfg(SandboxMode::Seatbelt)
+        };
+        let online = build(&f, &sb_cfg, Some(18080));
+        let online_p = online.profile().expect("online profile");
+        assert!(online_p.contains("allow network-outbound"), "{online_p}");
+
+        let offline = online.offline().expect("offline seatbelt");
+        assert!(offline.is_offline());
+        assert!(offline.loopback_ports().is_empty());
+        let p = offline.profile().expect("offline profile");
+        assert!(p.contains("(deny network*)"), "{p}");
+        assert!(!p.contains("allow network-outbound"), "{p}");
+        assert!(!p.contains("allow network-bind"), "{p}");
+        assert!(!p.contains("allow network-inbound"), "{p}");
+        assert!(!p.contains("18080") && !p.contains("19000"), "{p}");
+        assert!(p.contains(FETCH_SERVICES), "{p}");
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn offline_seatbelt_blocks_even_loopback_proxy_port() {
+        if !Path::new(SANDBOX_EXEC).exists() {
+            return;
+        }
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+        let port = listener.local_addr().expect("addr").port();
+        let f = fx();
+        let online = build(&f, &cfg(SandboxMode::Seatbelt), Some(port));
+        let offline = online.offline().expect("offline");
+
+        let probe = format!(
+            "python3 -c 'import socket; s=socket.create_connection((\"127.0.0.1\", {port}), timeout=1); s.close(); print(\"CON\" + \"NECTED\")'"
+        );
+        if !Path::new("/usr/bin/python3").exists() {
+            return;
+        }
+        let (ok_online, out_online) = run(&online, &f.ws, &probe);
+        assert!(ok_online && out_online.contains("CONNECTED"), "online should reach proxy port {port}: {out_online}");
+
+        let (ok_offline, out_offline) = run(&offline, &f.ws, &probe);
+        assert!(
+            !ok_offline && !out_offline.contains("CONNECTED") && out_offline.contains("Operation not permitted"),
+            "offline must block even loopback proxy port {port}: {out_offline}"
+        );
+        drop(listener);
+    }
+
+    #[test]
+    fn env_overrides_host_python_shadowing_vars() {
+        let f = fx();
+        let sb = build(&f, &cfg(SandboxMode::Seatbelt), None);
+        let parent: BTreeMap<String, String> = [
+            ("PYTHONSAFEPATH".into(), "0".into()),
+            ("PYTHONDONTWRITEBYTECODE".into(), "0".into()),
+        ]
+        .into_iter()
+        .collect();
+        let env = sb.env(&parent);
+        assert_eq!(env.get("PYTHONSAFEPATH").map(String::as_str), Some("1"));
+        assert_eq!(env.get("PYTHONDONTWRITEBYTECODE").map(String::as_str), Some("1"));
     }
 }

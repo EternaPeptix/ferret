@@ -65,13 +65,15 @@ SURFACES: tuple[AuditSurface, ...] = (
     ),
     AuditSurface(
         name="ferret-tools",
-        title="OS sandbox (Seatbelt & Bubblewrap), box container controller, and execution guards",
+        title="OS sandbox (Seatbelt & Bubblewrap), box container controller, process reaping, and execution guards",
         prefixes=("crates/ferret-tools/",),
         key_files=(
+            "crates/ferret-tools/src/capabilities.rs",
             "crates/ferret-tools/src/sandbox.rs",
+            "crates/ferret-tools/src/proc.rs",
+            "crates/ferret-tools/src/bash.rs",
             "crates/ferret-tools/src/boxctl.rs",
             "crates/ferret-tools/src/boxfs.rs",
-            "crates/ferret-tools/src/bash.rs",
             "crates/ferret-tools/src/files.rs",
             "crates/ferret-tools/src/fstools.rs",
             "crates/ferret-tools/src/http.rs",
@@ -81,15 +83,21 @@ SURFACES: tuple[AuditSurface, ...] = (
         ),
         risk_areas=(
             "sandbox_escape",
+            "offline_mode_network_bypass",
+            "python_shadowing_or_implicit_code_exec",
+            "orphan_process_persistence",
             "credential_store_exposure",
             "container_firewall_or_seccomp_bypass",
             "path_traversal_or_symlink_escape",
             "command_guard_bypass",
         ),
         focus=(
-            "Audit macOS Seatbelt and Linux Bubblewrap confinement profiles, pinned descriptor "
-            "mounts, credential-store hiding, Docker boxctl iptables/seccomp isolation, command "
-            "guards, file tool symlink/path checks, and tool-output secret redaction."
+            "Audit macOS Seatbelt and Linux Bubblewrap confinement profiles (including zero-network "
+            "`bash {offline: true}` isolation and fail-closed enforcement), `PYTHONSAFEPATH=1`/"
+            "`PYTHONDONTWRITEBYTECODE=1` injection across sandbox and `[box]`, foreground PGID "
+            "orphan-process reaping (`proc.rs`), offensive `command_guard` artifact-execution hygiene "
+            "(`capabilities.rs`), pinned descriptor mounts, credential-store hiding, Docker boxctl "
+            "iptables/seccomp isolation, file tool symlink/path checks, and tool-output secret redaction."
         ),
     ),
     AuditSurface(

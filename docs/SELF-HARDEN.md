@@ -9,7 +9,7 @@ The runner defines four internal security boundaries:
 | Surface | Primary paths | Security focus |
 | --- | --- | --- |
 | `ferret-net` | `crates/ferret-net/src/{proxy,policy,capture,inject,rewrite,tls,analyze}.rs` | Egress proxy parsing, host/IP/CIDR scope and exclude enforcement, private-IP denial, credential injection isolation, live rewrite framing, post-redaction capture |
-| `ferret-tools` | `crates/ferret-tools/src/{sandbox,boxctl,boxfs,bash,files,fstools,http,mcp,oast,mail}.rs` | Seatbelt & Bubblewrap confinement, pinned descriptor mounts, credential-store hiding, Docker `boxctl` firewall/seccomp isolation, command and path traversal guards |
+| `ferret-tools` | `crates/ferret-tools/src/{capabilities,sandbox,proc,bash,boxctl,boxfs,files,fstools,http,mcp,oast,mail}.rs` | Seatbelt & Bubblewrap confinement (including zero-network `bash {offline: true}`), `PYTHONSAFEPATH=1`/`PYTHONDONTWRITEBYTECODE=1` injection, foreground PGID orphan reaping (`proc.rs`), offensive `command_guard` artifact-execution rules (`capabilities.rs`), pinned descriptor mounts, credential-store hiding, Docker `boxctl` firewall/seccomp isolation, path traversal guards |
 | `ferret-core` | `crates/ferret-core/src/{tagsafe,sanitize,creds,journal,ledger,security_state,sarif,target,config}.rs` | Prompt-boundary `tagsafe` escaping, default-on secret scrubbing, `0600`/`O_NOFOLLOW` key loading, sealed journal folding, guard-staleness path containment, `EvidenceGrade::Run` boundaries |
 | `ferret-daemon` | `crates/ferret-daemon/src/{auth,api,fsview,upload,signal,signal_guests,serve,watch}.rs` | Loopback `Host`/`Origin` CSRF gates, bearer/login-code auth & rate limiting, `/healthz` proof-of-possession, workspace file/upload confinement, Signal allowlists & isolated guest chat |
 
@@ -58,6 +58,16 @@ Or run continuously on git changes and guard-staleness invalidations with `ferre
 ferret target add ferret-self-harden --notes "Ferret self-hardening audit"
 ferret watch --target ferret-self-harden -w /path/to/loom --pack vr --every 6h --on-git-change --max-waves 4
 ```
+
+## Counter-exploitation boundary checks
+
+When auditing `ferret-tools` (`--surface ferret-tools`) or running diff-triggered waves against changes in `crates/ferret-tools/src/{capabilities,sandbox,proc,bash}.rs`, verify these invariants in particular:
+
+- **`bash {offline: true}` (`Sandbox::offline`):** denies every network destination (including the session's loopback egress proxy port), strips proxy env vars, and fails closed when `[sandbox] mode = "none"` or on remote `box_exec`.
+- **Python safe-path & bytecode hardening:** `PYTHONSAFEPATH=1` and `PYTHONDONTWRITEBYTECODE=1` are injected in both local sandboxed commands and `[box]` `box_exec` runs.
+- **Foreground PGID orphan reaping (`Running::reap_strays`):** detached children in a foreground command's PGID are reaped with `SIGKILL` (`META_STRAY_REAPED` / `META_STRAY_REAPED_COUNT`) without affecting `background: true` jobs.
+- **Offensive `command_guard` hygiene (`capabilities::check_script`):** blocks `unsafe_deserialization`, `unsafe_yaml`, `git_dumper`, and `pipe_to_shell` (`META_OPSEC_GUARD` / `META_OPSEC_REASON`) only on offensive packs (never `core`), while allowing read-only search commands.
+- **Cross-worker `opsec_alert` circuit breaker (`NoteKind::OpsecAlert`):** deduplicated, secret-scrubbed, `tagsafe`-escaped `<harness kind="opsec_alert">` broadcast to active sibling workers on OPSEC guard blocks, stray reaping, or 3 denied out-of-scope egress connections, appended trailing to preserve prompt prefix caching.
 
 ## Reviewing results
 

@@ -227,6 +227,32 @@ Environment variables whose names look like secrets (in any case: containing `KE
 variable whose value holds a URL with a password in it) are not passed to commands unless listed in
 `env_pass`.
 
+### Counter-exploitation & hostile-artifact defenses
+
+When auditing untrusted targets or downloaded artifacts, Ferret applies five layered counter-exploitation
+defenses:
+
+- **Zero-network `bash {offline: true}` (alias `no_network`):** strips all proxy environment variables
+  (`HTTP_PROXY`/`HTTPS_PROXY`/`ALL_PROXY`/`NO_PROXY`/`FTP_PROXY`/`SOCKS_PROXY`/`FERRET_PROXY*`) and denies
+  every network socket — including the session's own loopback egress proxy port — under Seatbelt or
+  Bubblewrap, failing closed if `[sandbox] mode = "none"`. Use it when unpacking archives, inspecting dumped
+  `.git` repos, or disassembling target artifacts so even in-scope callbacks cannot fire.
+- **Python safe-path & no-bytecode env:** `PYTHONSAFEPATH=1` and `PYTHONDONTWRITEBYTECODE=1` are injected
+  into both local sandboxed commands and `[box]` `box_exec` runs to prevent CWD/`__pycache__` shadowing.
+- **Foreground PGID orphan reaping:** any detached child remaining in a foreground `bash` command's process
+  group on exit is forcibly reaped (`SIGKILL` to `-pgid`), reporting `stray_reaped` (`META_STRAY_REAPED`)
+  and `stray_reaped_count` (`META_STRAY_REAPED_COUNT`) without affecting `background: true` jobs.
+- **Offensive `command_guard` hygiene:** offensive packs (`vr`, `webapp`, `redteam`, `ctf`; never `core`)
+  block `unsafe_deserialization` (`pickle`/`marshal`/`shelve`), `unsafe_yaml` (`yaml.load` without a safe
+  loader), `git_dumper`, and `pipe_to_shell` (`curl`/`wget` piped to a shell/interpreter or `eval`),
+  directing the agent to safe static tools (`python3 -m pickletools`, `yaml.safe_load`, manual fetch +
+  `bash {offline: true}`) and tagging `opsec_guard` / `opsec_reason` metadata.
+- **Cross-worker `opsec_alert` circuit breaker:** when a worker triggers an OPSEC `command_guard` block,
+  a foreground stray-process reap, or 3 denied out-of-scope egress proxy connections, the runtime broadcasts
+  a deduplicated, secret-scrubbed, `tagsafe`-escaped `<harness kind="opsec_alert">` (`NoteKind::OpsecAlert`)
+  advisory to active sibling workers (without mutating prior turns' prompt prefix) and records a
+  `LedgerOp::Decision` for the lead.
+
 ## Using MCP servers
 
 An MCP server gives the model more tools. Each tool shows up as `mcp__{server}__{tool}` and its result is

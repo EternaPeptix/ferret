@@ -146,6 +146,17 @@ pub const META_COMPLETE: &str = "complete";
 pub const META_LIMITS: &str = "limits";
 /// Meta `net_denied`: how many proxy connections were denied during a `bash`/`box_exec` call.
 pub const META_NET_DENIED: &str = "net_denied";
+/// Meta `stray_reaped`: `true` when foreground command teardown had to SIGKILL detached orphan
+/// process(es) remaining in the command's PGID after its leader exited.
+pub const META_STRAY_REAPED: &str = "stray_reaped";
+/// Meta `stray_reaped_count`: count of live stray process(es) observed in the PGID before reaping.
+pub const META_STRAY_REAPED_COUNT: &str = "stray_reaped_count";
+/// Meta `opsec_guard`: rule identifier when offensive `command_guard` blocked an ArtexPot-class
+/// hostile-artifact execution pattern (`"unsafe_deserialization"`, `"unsafe_yaml"`, `"git_dumper"`,
+/// `"pipe_to_shell"`). Absent on ordinary hygiene blocks (`tail -f`, `sqlmap`, etc.).
+pub const META_OPSEC_GUARD: &str = "opsec_guard";
+/// Meta `opsec_reason`: concise human-readable reason for an `opsec_guard` block.
+pub const META_OPSEC_REASON: &str = "opsec_reason";
 
 /// Add `word` to the `limits` of `meta` (once) and mark the result `complete: false`.
 pub fn add_limit(meta: &mut Map<String, Value>, word: &str) {

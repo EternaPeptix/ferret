@@ -494,8 +494,8 @@ impl Tool for PtyExec {
         }
         if ctx.capabilities.command_guard {
             if let Some(c) = command {
-                if let Err(e) = crate::capabilities::guard_script(c) {
-                    return ToolOutput::denied(e);
+                if let Err(block) = crate::capabilities::check_script(c) {
+                    return block.into_tool_output();
                 }
             }
         }

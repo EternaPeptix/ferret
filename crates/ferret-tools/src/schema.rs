@@ -241,6 +241,7 @@ pub fn normalize_for_tool(tool: &str, value: &mut Value) -> Vec<String> {
         "bash" => {
             alias_key(map, "command", &["cmd"], &mut notes);
             alias_key(map, "timeout_s", &["timeout"], &mut notes);
+            alias_key(map, "offline", &["no_network"], &mut notes);
             if is_absent_or_null(map, "timeout_s") {
                 if let Some(secs) = map.get("timeout_ms").and_then(ms_to_ceil_secs) {
                     map.remove("timeout_ms");
