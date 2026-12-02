@@ -251,6 +251,7 @@
             <button id="f-browse" type="button" class="btn" aria-haspopup="dialog">Browse…</button>
           </div>
           <p id="f-workspace-note" class="dim field-note" hidden></p>
+          <p id="f-workspace-git" class="field-note" role="status" hidden></p>
         </div>
         <ul id="f-attach-chips" class="attach-chips" aria-label="Attached files" hidden></ul>
         <label>Message <textarea id="f-message" rows="6" required placeholder="What should the lead do, and what does done look like? For example: find why the recovery test is flaky, fix it, and show it passing 20 times in a row." aria-describedby="f-message-note"></textarea></label>
@@ -268,6 +269,7 @@
         </div>
         <p id="f-pack-note" class="dim field-note" hidden></p>
         <p id="f-role-note" class="dim field-note" hidden></p>
+        <div id="f-role-caps" class="role-caps" hidden></div>
         <p id="f-pack-warn" class="warn field-note" role="status" hidden></p>
         <div id="f-target-field" class="field" hidden>
           <label for="f-target">Target</label>
@@ -283,6 +285,16 @@
         <details id="f-more" class="form-more">
           <summary>More options</summary>
           <label>Title (optional) <input id="f-title" type="text" placeholder="The first line of the message when empty"></label>
+          <div class="form-row">
+            <label>Max steps (optional) <input id="f-max-steps" type="number" min="1" step="1" inputmode="numeric" placeholder="Unlimited"></label>
+            <label>Max minutes (optional) <input id="f-max-minutes" type="number" min="1" step="1" inputmode="numeric" placeholder="Unlimited"></label>
+            <label>HTTPS intercept <select id="f-intercept">
+              <option value="">As the pack says</option>
+              <option value="on">Decrypt HTTPS (on)</option>
+              <option value="off">Passthrough (off)</option>
+            </select></label>
+          </div>
+          <div id="f-role-models" class="f-role-models" hidden></div>
           <label>Recall earlier missions (optional) <input id="f-prior" type="text" placeholder="Mission ids, for example m-3f2a m-91bc" aria-describedby="f-prior-note" spellcheck="false" autocapitalize="off" autocorrect="off"></label>
           <p id="f-prior-note" class="dim field-note">The new lead starts with a note of what those missions recorded. Up to 8.</p>
           <div id="f-prior-picks" class="prior-picks" hidden></div>
@@ -350,6 +362,7 @@
         <h3 id="picker-recent-title">Recent workspaces</h3>
         <ul id="picker-recent" class="picker-recent-list" aria-labelledby="picker-recent-title"></ul>
       </div>
+      <p id="picker-git" class="picker-git" role="status" hidden></p>
       <p id="picker-status" class="dim picker-status" role="status" aria-live="polite"></p>
       <ul id="picker-list" class="dir-list" aria-label="Folders"></ul>
     </div>

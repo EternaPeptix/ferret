@@ -1,5 +1,8 @@
 //! What the monitor knows about a model profile: its family, alignment and data recipient
 //! (`docs/MONITOR.md` section 2.6). Pure; the eligibility rules that use it are `ferret_agent::monitor::lineage`.
+//! This is the **model lineage**. The ledger's **research lineage** (the `surface`, `parent_claim`, `failed_assumption`
+//! and `remaining_gap` of a dead end and the `branches_from` and `challenges` of a claim, `ferret_core::ledger`,
+//! `docs/SECURITY_STATE.md`) is another thing that shares the word, not this module.
 //!
 //! CONTRACT.
 //!

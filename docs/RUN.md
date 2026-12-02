@@ -312,6 +312,32 @@ Environment variables whose names look like secrets (in any case: containing `KE
 variable whose value holds a URL with a password in it) are not passed to commands unless listed in
 `env_pass`.
 
+### Counter-exploitation & hostile-artifact defenses
+
+When auditing untrusted targets or downloaded artifacts, Ferret applies five layered counter-exploitation
+defenses:
+
+- **Zero-network `bash {offline: true}` (alias `no_network`):** strips all proxy environment variables
+  (`HTTP_PROXY`/`HTTPS_PROXY`/`ALL_PROXY`/`NO_PROXY`/`FTP_PROXY`/`SOCKS_PROXY`/`FERRET_PROXY*`) and denies
+  every network socket — including the session's own loopback egress proxy port — under Seatbelt or
+  Bubblewrap, failing closed if `[sandbox] mode = "none"`. Use it when unpacking archives, inspecting dumped
+  `.git` repos, or disassembling target artifacts so even in-scope callbacks cannot fire.
+- **Python safe-path & no-bytecode env:** `PYTHONSAFEPATH=1` and `PYTHONDONTWRITEBYTECODE=1` are injected
+  into both local sandboxed commands and `[box]` `box_exec` runs to prevent CWD/`__pycache__` shadowing.
+- **Foreground PGID orphan reaping:** any detached child remaining in a foreground `bash` command's process
+  group on exit is forcibly reaped (`SIGKILL` to `-pgid`), reporting `stray_reaped` (`META_STRAY_REAPED`)
+  and `stray_reaped_count` (`META_STRAY_REAPED_COUNT`) without affecting `background: true` jobs.
+- **Offensive `command_guard` hygiene:** offensive packs (`vr`, `webapp`, `redteam`, `ctf`; never `core`)
+  block `unsafe_deserialization` (`pickle`/`marshal`/`shelve`), `unsafe_yaml` (`yaml.load` without a safe
+  loader), `git_dumper`, and `pipe_to_shell` (`curl`/`wget` piped to a shell/interpreter or `eval`),
+  directing the agent to safe static tools (`python3 -m pickletools`, `yaml.safe_load`, manual fetch +
+  `bash {offline: true}`) and tagging `opsec_guard` / `opsec_reason` metadata.
+- **Cross-worker `opsec_alert` circuit breaker:** when a worker triggers an OPSEC `command_guard` block,
+  a foreground stray-process reap, or 3 denied out-of-scope egress proxy connections, the runtime broadcasts
+  a deduplicated, secret-scrubbed, `tagsafe`-escaped `<harness kind="opsec_alert">` (`NoteKind::OpsecAlert`)
+  advisory to active sibling workers (without mutating prior turns' prompt prefix) and records a
+  `LedgerOp::Decision` for the lead.
+
 ## Using MCP servers
 
 An MCP server gives the model more tools. Each tool shows up as `mcp__{server}__{tool}` and its result is
@@ -374,7 +400,47 @@ Set up the host once:
    itself (the tools you want, with `bash`; it runs as user 1000), and `helper_image`, a small image
    with `sh`, `iptables`, `iptables-restore` and `ip6tables` (the alpine `iptables` package has all of
    them) that ferret runs with `NET_ADMIN` on the host network to install the per-mission egress rules. The
-   Docker VM's kernel must have the iptables and ip6tables filter tables.
+   Docker VM's kernel must have the iptables and ip6tables filter tables. When building a Kali or Debian
+   `image`, apply three image-build fixes so tools work cleanly under `--cap-drop ALL`, cross-arch
+   emulation, and offline `deny_all` runs without pulling the multi-gigabyte `seclists` package:
+   - **Strip `nmap` file capabilities (`EPERM` under `--cap-drop ALL`)**: Kali ships `/usr/lib/nmap/nmap`
+     with `cap_net_bind_service,cap_net_admin,cap_net_raw=eip`. Because `cap_net_admin` lies outside the
+     container's capability bounding set, `execve(2)` fails with `EPERM` unless file capabilities are
+     removed at build time (`RUN setcap -r /usr/lib/nmap/nmap && nmap --version >/dev/null`).
+   - **Create `qemu-*-static` symlinks**: current `qemu-user-static` packages install `/usr/bin/qemu-<arch>`
+     without `-static` aliases; link them so scripts expecting `qemu-x86_64-static`, `qemu-aarch64-static`,
+     `qemu-arm-static`, or `qemu-i386-static` resolve cleanly:
+     ```dockerfile
+     RUN for bin in /usr/bin/qemu-*; do \
+           base="${bin##*/}"; case "$base" in *-static) continue ;; esac; \
+           [ -e "/usr/bin/${base}-static" ] || ln -s "$base" "/usr/bin/${base}-static"; \
+         done
+     ```
+   - **Bake SHA-pinned sparse SecLists under `/opt/knowledge/wordlists`**: fetch only the seven high-signal
+     wordlists pinned to commit `8f4c1846cdb02a7024bd09decce1afc1ef5df46b` via blobless sparse checkout:
+     ```dockerfile
+     ARG SECLISTS_SHA=8f4c1846cdb02a7024bd09decce1afc1ef5df46b
+     RUN mkdir -p /opt/knowledge/wordlists \
+       && git -C /opt/knowledge/wordlists init -q \
+       && git -C /opt/knowledge/wordlists remote add origin https://github.com/danielmiessler/SecLists.git \
+       && git -C /opt/knowledge/wordlists sparse-checkout set --no-cone \
+            '/Discovery/Web-Content/common.txt' \
+            '/Discovery/Web-Content/raft-small-directories.txt' \
+            '/Discovery/Web-Content/raft-medium-directories.txt' \
+            '/Passwords/Common-Credentials/10k-most-common.txt' \
+            '/Passwords/Common-Credentials/100k-most-used-passwords-NCSC.txt' \
+            '/Usernames/top-usernames-shortlist.txt' \
+            '/Usernames/cirt-default-usernames.txt' \
+       && git -C /opt/knowledge/wordlists fetch -q --depth 1 --filter=blob:none origin "$SECLISTS_SHA" \
+       && git -C /opt/knowledge/wordlists checkout -q --detach FETCH_HEAD \
+       && mkdir -p /opt/knowledge/wordlists/web /opt/knowledge/wordlists/passwords /opt/knowledge/wordlists/usernames \
+       && mv /opt/knowledge/wordlists/Discovery/Web-Content/*.txt /opt/knowledge/wordlists/web/ \
+       && mv /opt/knowledge/wordlists/Passwords/Common-Credentials/*.txt /opt/knowledge/wordlists/passwords/ \
+       && mv /opt/knowledge/wordlists/Usernames/*.txt /opt/knowledge/wordlists/usernames/ \
+       && rm -rf /opt/knowledge/wordlists/.git /opt/knowledge/wordlists/Discovery \
+                 /opt/knowledge/wordlists/Passwords /opt/knowledge/wordlists/Usernames \
+       && chmod -R a+r /opt/knowledge/wordlists
+     ```
 4. Set `enabled = true`.
 
 What the box can reach is the mission's grants: exact hosts and IP addresses given with
@@ -407,13 +473,19 @@ gateway (`fb-<short>`) via `docker network inspect`, forwards traffic to the mis
 proxy listener with per-session proxy authentication in **both** remote SSH (`-R`) and local Docker socket
 modes (via a supervised local TCP forwarder), inserts a single tightly-scoped
 `INPUT 1 -i fb-<short> -p tcp -d <gateway> --dport <port> -j ACCEPT` rule ahead of the unconditional
-`INPUT -i fb-+ -j DROP` (IPv6 `FERRET-ALL6` remains dropped; per-mission `INPUT` `ACCEPT` rules are swept
-cleanly on teardown and reconcile), stages the mission's MITM CA certificate into the container at
-`/tmp/ferret-ca.pem` (`0444`) via `/tmp` tmpfs `docker exec ... tar` before first execution and after
-`box_reset`, and injects `HTTP_PROXY`, `HTTPS_PROXY`, `NO_PROXY`, `SSL_CERT_FILE`, `NODE_EXTRA_CA_CERTS`,
-`REQUESTS_CA_BUNDLE`, and `CURL_CA_BUNDLE` into `box_exec`. Containerized tools (`nuclei`, `ffuf`, `sqlmap`,
-`curl`, Playwright, Python, etc.) therefore automatically obey mission scope, noise pacing, credential
-injection, rewrite rules, HTTPS MITM capture, and passive signal analysis.
+`INPUT -i fb-+ -j DROP` (or, when `docker_socket` runs against a local Linux VM such as macOS OrbStack,
+Docker Desktop, or Colima where `172.x.x.1` returns `EADDRNOTAVAIL` on the host, binds the forwarder on
+`127.0.0.1:<port>`, passes `--add-host=host.docker.internal:host-gateway` to the container, points the
+container proxy URL at `host.docker.internal:<port>`, and scopes the VM `INPUT` and `FERRET-<short>` TCP
+`<port>` rules accordingly; IPv6 `FERRET-ALL6` remains dropped and per-mission rules are swept cleanly on
+teardown and reconcile), stages the mission's CA bundle (WebPKI roots + MITM CA certificate) into the
+container at `/tmp/ferret-ca.pem` (`0444`) via `/tmp` tmpfs `docker exec ... tar` before first execution and
+after `box_reset`, and injects `HTTP_PROXY`, `HTTPS_PROXY`, `ALL_PROXY` (plus lowercase variants),
+`NO_PROXY`, and all seven `ferret_net::tls::BUNDLE_ENV` variables (`SSL_CERT_FILE`, `REQUESTS_CA_BUNDLE`,
+`CURL_CA_BUNDLE`, `NODE_EXTRA_CA_CERTS`, `GIT_SSL_CAINFO`, `PIP_CERT`, and `AWS_CA_BUNDLE`) into
+`box_exec`. Containerized tools (`nuclei`, `ffuf`, `sqlmap`, `curl`, `git`, `pip`, AWS CLI, Playwright,
+Python, etc.) therefore automatically obey mission scope, noise pacing, credential injection, rewrite
+rules, HTTPS MITM capture, `intercept_passthrough` verification, and passive signal analysis.
 
 Notes. The box needs the OS sandbox: `[sandbox] mode = "none"` and a `sandbox.unix_sockets` entry that
 names the box's socket (or anything in `<ferret home>/keys`) are refused. `docker_cli` and `ssh` are looked
@@ -697,6 +769,7 @@ Exit status of `run` and `send`: 0 after `Finished` or `Yielded`; 2 when you are
 | `ferret status [--json]` | the daemon, each model profile and whether its server answered, live Signal bridge state, counts, free disk space, the sandbox self-probe's egress line |
 | `ferret open [--print]` | open the web UI in the browser (`--print` prints the address instead) |
 | `ferret run [options] [--file PATH]... <task...>` | start a session and follow it; `-d` starts it and returns; `--file` attaches files (the workspace must already exist) |
+| `ferret watch --target <name> -w <dir> [--pack vr] [--every 6h] [--on-git-change] [--max-waves N] [--once] [--model P] [--json]` | run bounded continuous or diff-triggered discovery waves against a target, checking git diffs, stale `ruled_out` controls, and untested surfaces |
 | `ferret chat [options]` | turn-by-turn `chat` session; `--session <id>` continues one (reprinting recent context); `/quit` leaves |
 | `ferret ls [-a] [--wide] [--json]` (alias `list`) | list sessions with mission IDs (`-a`: archived too; `--wide`: add pack and workspace columns) |
 | `ferret tail <session> [--since <seq> \| -n/--last <N>] [--no-follow] [--no-exchanges] [--json/--jsonl]` | print a session's record and follow it (`-n` shows the last `N` records; `-v` prints `#seq` numbers; `--json` emits JSONL) |
@@ -716,7 +789,7 @@ Exit status of `run` and `send`: 0 after `Finished` or `Yielded`; 2 when you are
 | `ferret inbox [--json]` | list questions, approvals, scope requests and blockers waiting for you |
 | `ferret answer <item> [text... \| --dismiss]` | answer or dismiss an inbox item (`<item>`: id, prefix, unique 4+ char suffix, `last`, or `.` for the sole waiting item; bare `1..N` selects a numbered option; reads piped stdin when `text` is omitted; `--dismiss` or empty on TTY dismisses non-blocking items) |
 | `ferret ledger <session\|mission> [--json]` | print the mission ledger |
-| `ferret findings <session\|mission> [-a/--all] [--severity <level>] [--json]` | show a mission's structured security findings and surface coverage (`-a`: include withdrawn; `--severity`: `critical\|high\|medium\|low\|info`) |
+| `ferret findings <session\|mission> [-a/--all] [--severity <level>] [--verified-only] [--json]` | show a mission's structured security findings (with verification status) and surface coverage (`-a`: include withdrawn; `--verified-only`: only `verified` findings; `--severity`: `critical\|high\|medium\|low\|info`) |
 | `ferret sarif <session\|mission> [-o <path>] [--include-secrets] [--repo-name ...] [--repo-uri ...] [--commit ...] [--branch ...] [--git-ref ...]` | export active findings and coverage provenance as SARIF 2.1.0 (secrets redacted by default; pass `--include-secrets` to opt out) |
 | `ferret traffic <session> [--host <host>] [--after <seq>] [-n <limit>] [--json]` (alias `exchanges`) | inspect captured HTTP exchanges for a session (`--target <name> [--node <node>]` inspects across all missions of a target instead) |
 | `ferret har export <session\|mission> [-o <path>] [--host <host>] [--limit <N>] [--include-secrets]` | export captured HTTP exchanges as HAR 1.2 JSON (sanitized by default; pass `--include-secrets` to opt out) |
@@ -725,7 +798,7 @@ Exit status of `run` and `send`: 0 after `Finished` or `Yielded`; 2 when you are
 | `ferret mail check` | verify `[mail]` configuration, credentials, read-only mailbox access, and sender allowlist |
 | `ferret signal check` / `signal test [message...]` | verify `[signal]` config, `signal-cli` health, account registration and daemon bridge status / send a test message |
 | `ferret packs [--json]` (alias `pack`) | list installed packs and their roles |
-| `ferret score <session\|mission> [--json]` | what the mission's work took: steps, malformed calls, refused finishes and quotes, verifier verdicts, fresh starts, `hand_off` and `ask_for` uses |
+| `ferret score <session\|mission> [--json]` | what the mission's work took: steps, malformed calls, refused finishes and quotes, verifier verdicts, fresh starts, `hand_off`/`ask_for` uses, harness tax, and compute efficiency (completion tokens, uncached prompt tokens, verified findings per 1M uncached tokens) |
 | `ferret window <session> [--json]` | what is in the model's context, and what was folded out |
 | `ferret net <session> [-n <limit>] [--json]` / `ferret net --noise [--json]` | network decisions and granted hosts for a session, or (`--noise`) live egress noise-governor status |
 | `ferret out <handle> [--lines a:b]` | print a stored tool output |
@@ -790,11 +863,28 @@ then its agents and verifiers) and a total. `steps` and `to finish` (steps up to
 `-` when there was none), `calls` and how many were `malformed` (cut short or refused as invalid),
 `finish refused` (of how many finish calls), `quote refused` (a finish or an evidence record whose
 quote did not check), `verifier` (finishes accepted, of those a verifier judged), `fresh starts`, and how often a session used
-`hand_off` and `ask_for`.
+`hand_off` and `ask_for`, followed by `Harness tax:` and `Efficiency:` (completion tokens, uncached prompt tokens, and verified findings per 1M uncached tokens).
 `?` marks a count that a log written by an older ferret did not record. `--json` prints the same counts
-for a script. They say what the work cost and how often the harness sent it back, not whether the
+plus an `efficiency` object for a script. They say what the work cost and how often the harness sent it back, not whether the
 result is right. To see whether a change to a prompt, a pack or the configuration helped, score the
 same tasks before and after it.
+
+### Continuous sweeps (`ferret watch`) & self-hardening
+
+`ferret watch` runs bounded discovery waves against a named target through the daemon API:
+
+```
+ferret watch --target acme -w /path/to/repo --pack vr --every 6h --on-git-change --max-waves 4
+```
+
+Each wave compares the workspace's git HEAD against `~/.ferret/targets/<name>/watch.json`, inspects `ruled_out`
+controls for file-hash staleness (strictly within the workspace root), and prioritizes untested target surfaces.
+Under `--on-git-change`, waves with neither a git HEAD change nor any stale `ruled_out` control are skipped
+(except on the first run or with `--once`). Each completed wave summarizes newly `verified` findings and
+scorecard efficiency.
+
+To audit Ferret's own security-critical crates (`ferret-net`, `ferret-tools`, `ferret-core`, `ferret-daemon`),
+use `python3 -B tools/self-harden.py --dry-run` (or `--run --diff-base origin/main`); see `docs/SELF-HARDEN.md`.
 
 `ferret gc` reports the stored outputs that appear in no file under `~/.ferret/sessions` or
 `~/.ferret/missions` and are older than one hour; `--apply` deletes them. Deleting a session's directory

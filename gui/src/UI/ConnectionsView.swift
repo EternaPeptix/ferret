@@ -1,3 +1,4 @@
+import AppKit
 import SwiftUI
 
 /// Shown when nothing is connected (and inside the `⌘,` Manage Connections sheet): the saved connections,
@@ -12,6 +13,7 @@ struct ConnectionsView: View {
     @State private var deleting: Connection? = nil
     @State private var selectedID: UUID? = nil
     @State private var localDaemon: ConnectionStore.LocalDaemonInfo? = nil
+    @State private var stoppedLocalHome: ConnectionStore.StoppedLocalHomeInfo? = nil
     @State private var probedLocal = false
     /// Async-cached Keychain token presence so `List` body never runs synchronous Keychain IPC on `@MainActor`.
     @State private var tokenPresent: [UUID: Bool] = [:]
@@ -46,11 +48,13 @@ struct ConnectionsView: View {
         }
         .task {
             await probeLocalDaemon()
-            // First run: only auto-open the blank add sheet if no local daemon was auto-detected.
-            if !inSheet && state.connections.isEmpty && !state.offeredFirstRun && localDaemon == nil {
+            // First run: only auto-open the blank add sheet if neither a live local daemon nor a stopped
+            // ~/.ferret installation was detected on this machine.
+            if !inSheet && state.connections.isEmpty && !state.offeredFirstRun
+                && localDaemon == nil && stoppedLocalHome == nil {
                 state.offeredFirstRun = true
                 editing = Connection(name: "")
-            } else if !inSheet && state.connections.isEmpty && localDaemon != nil {
+            } else if !inSheet && state.connections.isEmpty && (localDaemon != nil || stoppedLocalHome != nil) {
                 state.offeredFirstRun = true
             }
         }
@@ -62,7 +66,13 @@ struct ConnectionsView: View {
         }
         .sheet(item: $editing) { c in
             let isNew = !state.connections.contains(where: { $0.id == c.id })
-            ConnectionEditor(original: c, isNew: isNew, offerConnect: isNew || !state.isCurrentlyActive(c)) { saved, token, clearToken, connectNow in
+            let isActive = state.isCurrentlyActive(c)
+            ConnectionEditor(
+                original: c,
+                isNew: isNew,
+                offerConnect: isNew || !isActive,
+                liveActive: isActive ? state.active : nil
+            ) { saved, token, clearToken, connectNow in
                 state.upsert(saved, token: token, clearToken: clearToken)
                 editing = nil
                 if connectNow {
@@ -131,6 +141,11 @@ struct ConnectionsView: View {
                 }
                 .padding(10)
                 .background(.quaternary.opacity(0.5), in: RoundedRectangle(cornerRadius: 8))
+            } else if localDaemon == nil, let stopped = stoppedLocalHome {
+                StoppedLocalHomeCard(info: stopped) {
+                    probedLocal = false
+                    Task { await probeLocalDaemon() }
+                }
             }
             if state.connections.isEmpty {
                 VStack(alignment: .leading, spacing: 12) {
@@ -294,17 +309,22 @@ struct ConnectionsView: View {
            !ConnectionStore.matchesActiveSSHTunnel(candidate: info.baseURL, activeSSHTunnelPort: activeSSHPort) {
             if await DaemonClient.quickHealthz(baseURL: info.baseURL, timeout: 1.5) {
                 localDaemon = info
+                stoppedLocalHome = nil
                 return
             }
         }
         let defaultBase = "http://127.0.0.1:7878"
-        guard !ConnectionStore.matchesActiveSSHTunnel(candidate: defaultBase, activeSSHTunnelPort: activeSSHPort) else {
-            return
-        }
-        if await DaemonClient.quickHealthz(baseURL: defaultBase, timeout: 1.5) {
+        if !ConnectionStore.matchesActiveSSHTunnel(candidate: defaultBase, activeSSHTunnelPort: activeSSHPort),
+           await DaemonClient.quickHealthz(baseURL: defaultBase, timeout: 1.5) {
             let hasToken = FileManager.default.isReadableFile(atPath: ConnectionStore.ferretHome.appendingPathComponent("token").path)
             localDaemon = ConnectionStore.LocalDaemonInfo(baseURL: defaultBase, hasToken: hasToken, pid: nil)
+            stoppedLocalHome = nil
+            return
         }
+        localDaemon = nil
+        stoppedLocalHome = await Task.detached(priority: .utility) {
+            ConnectionStore.stoppedLocalHome()
+        }.value
     }
 
     private func connectToDetectedLocal(_ local: ConnectionStore.LocalDaemonInfo) {
@@ -352,13 +372,92 @@ struct ConnectionsView: View {
     }
 }
 
+/// Strictly read-only diagnostic card shown when `~/.ferret` exists locally without a running daemon.
+/// Never spawns processes (`gui/DESIGN.md:155-156`); offers `Copy "ferret up"`, `Reveal in Finder`,
+/// and the last 15 ANSI-stripped lines of `logs/ferretd.log`.
+struct StoppedLocalHomeCard: View {
+    let info: ConnectionStore.StoppedLocalHomeInfo
+    var onRecheck: (() -> Void)? = nil
+
+    @State private var copiedCommand = false
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack(alignment: .top, spacing: 10) {
+                Image(systemName: "terminal")
+                    .font(.title3)
+                    .foregroundStyle(.secondary)
+                    .accessibilityHidden(true)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("Local ferret home found (daemon not running)")
+                        .font(.subheadline.weight(.medium))
+                    Text(verbatim: "\(info.homeURL.path) — run `ferret up` in Terminal to start it.")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+                Spacer(minLength: 8)
+                HStack(spacing: 6) {
+                    Button(copiedCommand ? "Copied" : "Copy \"ferret up\"") {
+                        NSPasteboard.general.clearContents()
+                        NSPasteboard.general.setString("ferret up", forType: .string)
+                        copiedCommand = true
+                        Task {
+                            try? await Task.sleep(for: .seconds(1.5))
+                            copiedCommand = false
+                        }
+                    }
+                    .controlSize(.small)
+                    Button("Reveal in Finder") {
+                        NSWorkspace.shared.activateFileViewerSelecting([info.logURL ?? info.homeURL])
+                    }
+                    .controlSize(.small)
+                    if let onRecheck {
+                        Button("Check again", action: onRecheck)
+                            .controlSize(.small)
+                    }
+                }
+            }
+            if !info.logTail.isEmpty {
+                VStack(alignment: .leading, spacing: 4) {
+                    Text("Last lines of logs/ferretd.log:")
+                        .font(.caption2.weight(.medium))
+                        .foregroundStyle(.secondary)
+                    ScrollView {
+                        Text(verbatim: info.logTail)
+                            .font(.system(.caption2, design: .monospaced))
+                            .foregroundStyle(.secondary)
+                            .textSelection(.enabled)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .padding(6)
+                    }
+                    .frame(maxHeight: 132)
+                    .background(Color.primary.opacity(0.05), in: RoundedRectangle(cornerRadius: 6))
+                }
+            }
+        }
+        .padding(10)
+        .background(.quaternary.opacity(0.5), in: RoundedRectangle(cornerRadius: 8))
+    }
+}
+
 /// The add / edit sheet. The token field is write-only: it is never filled from the Keychain.
 struct ConnectionEditor: View {
     private enum Field: Hashable { case name }
 
+    private enum TestState: Equatable {
+        case idle
+        case testing
+        case passed(String)
+        case failed(String)
+    }
+
+    @EnvironmentObject private var state: AppState
+
     let original: Connection
     let isNew: Bool
     let offerConnect: Bool
+    /// Non-nil when editing the currently live (`.connecting` / `.connected`) connection.
+    let liveActive: Connection?
     let onSave: (Connection, String?, Bool, Bool) -> Void
     let onCancel: () -> Void
 
@@ -370,11 +469,18 @@ struct ConnectionEditor: View {
     @State private var clearStoredToken = false
     @State private var showValidation = false
     @State private var localTokenNote: String? = nil
+    @State private var testState: TestState = .idle
+    @State private var testTask: Task<Void, Never>? = nil
     @FocusState private var focusedField: Field?
 
-    init(original: Connection, isNew: Bool, offerConnect: Bool = false,
-         onSave: @escaping (Connection, String?, Bool, Bool) -> Void, onCancel: @escaping () -> Void) {
+    init(original: Connection,
+         isNew: Bool,
+         offerConnect: Bool = false,
+         liveActive: Connection? = nil,
+         onSave: @escaping (Connection, String?, Bool, Bool) -> Void,
+         onCancel: @escaping () -> Void) {
         self.original = original; self.isNew = isNew; self.offerConnect = offerConnect
+        self.liveActive = liveActive
         self.onSave = onSave; self.onCancel = onCancel
         var normalized = original
         // Backwards compatibility: legacy Direct profiles stored tokenSource = .fetchOverSsh.
@@ -388,6 +494,26 @@ struct ConnectionEditor: View {
         let checkOnInit = !isNew && origNeedsToken
         _hasStoredToken = State(initialValue: checkOnInit ? ConnectionStore.hasToken(for: original.id) : false)
         _checkedStoredToken = State(initialValue: checkOnInit)
+    }
+
+    private var normalizedCandidate: Connection {
+        var c = draft
+        c.name = c.name.trimmingCharacters(in: .whitespaces)
+        c.sshHost = c.sshHost.trimmingCharacters(in: .whitespaces)
+        c.remotePort = port ?? c.remotePort
+        if c.mode == .direct { c.baseURL = ConnectionStore.normalizedBaseURL(c.baseURL) ?? c.baseURL }
+        return c
+    }
+
+    /// True when editing a live connection and transport/auth fields differ from the live tunnel/client.
+    private var activeTransportOrAuthChanged: Bool {
+        guard let liveActive else { return false }
+        let candidate = normalizedCandidate
+        let manualAuthEdited = needsManualToken
+            && (!token.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || clearStoredToken)
+        return !candidate.hasSameTransport(as: liveActive)
+            || !candidate.hasSameTransport(as: original)
+            || manualAuthEdited
     }
 
     private var needsManualToken: Bool {
@@ -506,10 +632,58 @@ struct ConnectionEditor: View {
             if (showValidation || !isNew), let p = problem {
                 Text(p).font(.caption).foregroundStyle(.red)
             }
+            if liveActive != nil && activeTransportOrAuthChanged && canConnectAfterSave {
+                Text("This connection is active — Save & Reconnect switches immediately; Save applies on next connect.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+            switch testState {
+            case .idle:
+                EmptyView()
+            case .testing:
+                HStack(spacing: 6) {
+                    ProgressView().controlSize(.small)
+                    Text("Testing connection…").font(.caption).foregroundStyle(.secondary)
+                }
+            case .passed(let msg):
+                Label(msg, systemImage: "checkmark.circle.fill")
+                    .font(.caption)
+                    .foregroundStyle(.green)
+                    .textSelection(.enabled)
+            case .failed(let msg):
+                Label(msg, systemImage: "exclamationmark.triangle.fill")
+                    .font(.caption)
+                    .foregroundStyle(.orange)
+                    .textSelection(.enabled)
+            }
             HStack {
+                Button(testState == .testing ? "Testing…" : "Test") {
+                    startTest()
+                }
+                .disabled(!canConnectAfterSave || testState == .testing)
+                .help("Verify daemon reachability and token proof without tearing down any active tunnel")
+
                 Spacer()
-                Button("Cancel", action: onCancel).keyboardShortcut(.cancelAction)
-                if offerConnect && canConnectAfterSave {
+                Button("Cancel") {
+                    cancelTest()
+                    onCancel()
+                }
+                .keyboardShortcut(.cancelAction)
+
+                if liveActive != nil {
+                    if activeTransportOrAuthChanged && canConnectAfterSave {
+                        Button("Save") { commit(connectNow: false) }
+                            .disabled(problem != nil)
+                        Button("Save & Reconnect") { commit(connectNow: true) }
+                            .buttonStyle(.borderedProminent)
+                            .keyboardShortcut(.defaultAction)
+                    } else {
+                        Button("Save") { commit(connectNow: false) }
+                            .buttonStyle(.borderedProminent)
+                            .keyboardShortcut(.defaultAction)
+                            .disabled(problem != nil)
+                    }
+                } else if offerConnect && canConnectAfterSave {
                     Button("Save") { commit(connectNow: false) }
                         .disabled(problem != nil)
                     Button("Save & Connect") { commit(connectNow: true) }
@@ -526,6 +700,7 @@ struct ConnectionEditor: View {
         .padding(24)
         .frame(width: 480)
         .onAppear { focusedField = .name }
+        .onDisappear { cancelTest() }
         .onChange(of: draft.mode) { _, newMode in
             switch newMode {
             case .sshTunnel:
@@ -536,10 +711,12 @@ struct ConnectionEditor: View {
                 }
             }
             showValidation = true
+            resetTest()
         }
-        .onChange(of: draft) { _, _ in showValidation = true }
-        .onChange(of: portText) { _, _ in showValidation = true }
-        .onChange(of: token) { _, _ in showValidation = true; localTokenNote = nil }
+        .onChange(of: draft) { _, _ in showValidation = true; resetTest() }
+        .onChange(of: portText) { _, _ in showValidation = true; resetTest() }
+        .onChange(of: token) { _, _ in showValidation = true; localTokenNote = nil; resetTest() }
+        .onChange(of: clearStoredToken) { _, _ in resetTest() }
         .onChange(of: needsManualToken) { _, needs in
             if needs && !isNew && !checkedStoredToken && !clearStoredToken {
                 checkedStoredToken = true
@@ -548,12 +725,107 @@ struct ConnectionEditor: View {
         }
     }
 
+    private func cancelTest() {
+        testTask?.cancel()
+        testTask = nil
+    }
+
+    private func resetTest() {
+        cancelTest()
+        if testState != .idle { testState = .idle }
+    }
+
+    private func startTest() {
+        guard canConnectAfterSave else { showValidation = true; return }
+        cancelTest()
+        let c = normalizedCandidate
+        let typedToken = token.trimmingCharacters(in: .whitespacesAndNewlines)
+        let origID = original.id
+        let activeSnapshot = state.active
+        let activeLink = state.link
+        testState = .testing
+        testTask = Task {
+            switch c.mode {
+            case .direct:
+                let resolvedTok: String?
+                if c.tokenSource == .localFile {
+                    resolvedTok = await Task.detached(priority: .userInitiated) {
+                        ConnectionStore.readLocalToken()
+                    }.value
+                } else if !typedToken.isEmpty {
+                    resolvedTok = typedToken
+                } else {
+                    resolvedTok = await Task.detached(priority: .userInitiated) {
+                        ConnectionStore.token(for: origID)
+                    }.value
+                }
+                guard !Task.isCancelled else { return }
+                guard let tok = resolvedTok, ConnectionStore.isValidToken(tok) else {
+                    testState = .failed(c.tokenSource == .localFile
+                        ? "Could not read a valid 64-character hex token from ~/.ferret/token."
+                        : "Could not read a valid 64-character hex token from the Keychain.")
+                    return
+                }
+                let outcome = await DaemonClient.verifyIdentity(baseURL: c.baseURL, token: tok)
+                guard !Task.isCancelled else { return }
+                switch outcome {
+                case .proven:
+                    testState = .passed("Verified ferret daemon at \(c.baseURL).")
+                case .mismatch(let m):
+                    testState = .failed(m)
+                case .unreachable(let e):
+                    testState = .failed("Could not reach \(c.baseURL): \(e)")
+                }
+            case .sshTunnel:
+                let manualTok: String?
+                if c.tokenSource == .manual {
+                    if !typedToken.isEmpty {
+                        manualTok = typedToken
+                    } else {
+                        manualTok = await Task.detached(priority: .userInitiated) {
+                            ConnectionStore.token(for: origID)
+                        }.value
+                    }
+                } else {
+                    manualTok = nil
+                }
+                guard !Task.isCancelled else { return }
+                do {
+                    let msg = try await Tunnel.testSSHConnection(
+                        host: c.sshHost,
+                        port: c.remotePort,
+                        tokenSource: c.tokenSource,
+                        manualToken: manualTok
+                    )
+                    guard !Task.isCancelled else { return }
+                    let heldByActive = activeSnapshot?.mode == .sshTunnel
+                        && activeSnapshot?.remotePort == c.remotePort
+                        && activeLink != .none
+                    if heldByActive {
+                        if activeSnapshot?.id == origID {
+                            testState = .passed(msg)
+                        } else {
+                            testState = .passed("\(msg) Connecting will hand over local port \(c.remotePort).")
+                        }
+                    } else if Tunnel.canConnect(port: c.remotePort) {
+                        testState = .failed("\(msg) However, local port \(c.remotePort) on this Mac is already in use — free 127.0.0.1:\(c.remotePort) before connecting.")
+                    } else {
+                        testState = .passed(msg)
+                    }
+                } catch is CancellationError {
+                    return
+                } catch {
+                    guard !Task.isCancelled else { return }
+                    let desc = (error as? Tunnel.TunnelError)?.description ?? error.localizedDescription
+                    testState = .failed(desc)
+                }
+            }
+        }
+    }
+
     private func commit(connectNow: Bool) {
-        var c = draft
-        c.name = c.name.trimmingCharacters(in: .whitespaces)
-        c.sshHost = c.sshHost.trimmingCharacters(in: .whitespaces)
-        c.remotePort = port ?? c.remotePort
-        if c.mode == .direct { c.baseURL = ConnectionStore.normalizedBaseURL(c.baseURL) ?? c.baseURL }
+        cancelTest()
+        let c = normalizedCandidate
         let t = token.trimmingCharacters(in: .whitespacesAndNewlines)
         let newTok = needsManualToken && !t.isEmpty ? t : nil
         onSave(c, newTok, newTok == nil && clearStoredToken, connectNow)

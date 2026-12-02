@@ -42,6 +42,15 @@
 //! - `unrecorded`: true when a `finish` result with status `Ok` has no `META_VERIFIED`: the log was
 //!   written before the harness recorded these facts, so its verifier and quote counts are not zero but
 //!   unknown, and the rates are `None`.
+//! - Operational telemetry (`#[serde(default)]`, omitted from `COLUMNS` so `cells()` keeps its 10-column
+//!   table layout): `output_cuts` (`ModelResponse` with `FinishReason::Length`, deduplicated with its
+//!   follow-up `NoteKind::OutputCut`), `model_retries` (`attempts.saturating_sub(1)` across
+//!   `ModelResponse` records), `prompt_tokens_total`, `cached_tokens_total`, and `completion_tokens_total`
+//!   (`usage.prompt_tokens`, `usage.cached_tokens`, and `usage.completion_tokens` across `ModelResponse`
+//!   records, with `cache_hit_rate()` and `uncached_prompt_tokens()`), `verified_findings` (populated from
+//!   mission security state and summed in `add()`, with `verified_findings_per_1m_uncached()` and
+//!   `efficiency_summary()`), and `child_incomplete` (`ChildSettled` records with `BudgetExhausted`,
+//!   `Stopped`, or `Failed` outcome).
 //!
 //! `add(other)` adds another session's work to a total: every count is summed, `unrecorded` is true if
 //! either is, and `finished`/`steps_to_finish` stay as they are (the result of a mission is its lead's,
@@ -60,8 +69,8 @@
 //! log without the meta keys; `add`; `cells` for a full card, an empty one and an unrecorded one.
 
 use crate::event::{
-    Event, EvictAction, NoteKind, Purpose, Record, ToolStatus, META_REFUSAL, META_REPAIRED, META_VERIFIED,
-    REFUSAL_CEREMONY, REFUSAL_QUOTE, REFUSAL_VERIFIER,
+    ChildOutcome, Event, EvictAction, FinishReason, NoteKind, Purpose, Record, ToolStatus, META_REFUSAL, META_REPAIRED,
+    META_VERIFIED, REFUSAL_CEREMONY, REFUSAL_QUOTE, REFUSAL_VERIFIER,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -95,6 +104,27 @@ pub struct Scorecard {
     /// Tool calls refused by a harness ceremony or shape check (`REFUSAL_CEREMONY`).
     #[serde(default)]
     pub ceremony_refusals: u64,
+    /// Model responses cut short by the output token limit (`FinishReason::Length`).
+    #[serde(default)]
+    pub output_cuts: u64,
+    /// Transient model request retries (`attempts.saturating_sub(1)` across `ModelResponse` records).
+    #[serde(default)]
+    pub model_retries: u64,
+    /// Cumulative `usage.prompt_tokens` across the session's `ModelResponse` records.
+    #[serde(default)]
+    pub prompt_tokens_total: u64,
+    /// Cumulative `usage.cached_tokens` across the session's `ModelResponse` records.
+    #[serde(default)]
+    pub cached_tokens_total: u64,
+    /// Cumulative `usage.completion_tokens` across the session's `ModelResponse` records.
+    #[serde(default)]
+    pub completion_tokens_total: u64,
+    /// Verified security findings attributed to this mission/run (populated from mission security state).
+    #[serde(default)]
+    pub verified_findings: u64,
+    /// Spawned child sessions that settled incomplete (`BudgetExhausted`, `Stopped`, or `Failed`).
+    #[serde(default)]
+    pub child_incomplete: u64,
     pub unrecorded: bool,
 }
 
@@ -102,6 +132,38 @@ impl Scorecard {
     /// Malformed calls per call made; `None` when the session made no call.
     pub fn malformed_call_rate(&self) -> Option<f64> {
         ratio(self.malformed_calls, self.calls)
+    }
+
+    /// Cached prompt tokens per prompt token sent; `None` when `prompt_tokens_total` is zero.
+    pub fn cache_hit_rate(&self) -> Option<f64> {
+        ratio(self.cached_tokens_total, self.prompt_tokens_total)
+    }
+
+    /// Non-cached prompt tokens processed (`prompt_tokens_total.saturating_sub(cached_tokens_total)`).
+    pub fn uncached_prompt_tokens(&self) -> u64 {
+        self.prompt_tokens_total.saturating_sub(self.cached_tokens_total)
+    }
+
+    /// Verified findings per 1,000,000 uncached prompt tokens; `None` when `uncached_prompt_tokens()` is zero.
+    pub fn verified_findings_per_1m_uncached(&self) -> Option<f64> {
+        let uncached = self.uncached_prompt_tokens();
+        (uncached > 0).then(|| (self.verified_findings as f64) * 1_000_000.0 / (uncached as f64))
+    }
+
+    /// Human-readable summary of compute efficiency: uncached prompt tokens, completion tokens,
+    /// and verified findings per 1M uncached prompt tokens.
+    pub fn efficiency_summary(&self) -> String {
+        let uncached = self.uncached_prompt_tokens();
+        match self.verified_findings_per_1m_uncached() {
+            Some(rate) => format!(
+                "{uncached} uncached prompt, {} completion, {} verified ({rate:.2}/1M uncached)",
+                self.completion_tokens_total, self.verified_findings
+            ),
+            None => format!(
+                "{uncached} uncached prompt, {} completion, {} verified (-/1M uncached)",
+                self.completion_tokens_total, self.verified_findings
+            ),
+        }
     }
 
     /// Finishes a verifier accepted per finish a verifier judged; `None` when none was judged, or when
@@ -158,6 +220,13 @@ impl Scorecard {
         self.text_only_nudges = self.text_only_nudges.saturating_add(other.text_only_nudges);
         self.repaired_calls = self.repaired_calls.saturating_add(other.repaired_calls);
         self.ceremony_refusals = self.ceremony_refusals.saturating_add(other.ceremony_refusals);
+        self.output_cuts = self.output_cuts.saturating_add(other.output_cuts);
+        self.model_retries = self.model_retries.saturating_add(other.model_retries);
+        self.prompt_tokens_total = self.prompt_tokens_total.saturating_add(other.prompt_tokens_total);
+        self.cached_tokens_total = self.cached_tokens_total.saturating_add(other.cached_tokens_total);
+        self.completion_tokens_total = self.completion_tokens_total.saturating_add(other.completion_tokens_total);
+        self.verified_findings = self.verified_findings.saturating_add(other.verified_findings);
+        self.child_incomplete = self.child_incomplete.saturating_add(other.child_incomplete);
         self.unrecorded |= other.unrecorded;
     }
 
@@ -211,13 +280,30 @@ pub fn score(records: &[Record]) -> Scorecard {
     let own_from =
         records.iter().rposition(|r| matches!(r.event, Event::SessionStart(_) | Event::Forked(_))).unwrap_or(0);
     let mut card = Scorecard::default();
+    let mut saw_length_cut = false;
     for record in records.get(own_from..).unwrap_or_default() {
         match &record.event {
-            Event::ModelRequest(q) if q.purpose == Purpose::Step => card.steps = card.steps.saturating_add(1),
+            Event::ModelRequest(q) => {
+                saw_length_cut = false;
+                if q.purpose == Purpose::Step {
+                    card.steps = card.steps.saturating_add(1);
+                }
+            }
             Event::ModelResponse(resp) => {
                 card.calls = card.calls.saturating_add(resp.tool_calls.len() as u64);
                 let cut = resp.tool_calls.iter().filter(|c| !c.complete).count() as u64;
                 card.malformed_calls = card.malformed_calls.saturating_add(cut);
+                if resp.finish == FinishReason::Length {
+                    card.output_cuts = card.output_cuts.saturating_add(1);
+                    saw_length_cut = true;
+                } else {
+                    saw_length_cut = false;
+                }
+                card.model_retries = card.model_retries.saturating_add(u64::from(resp.attempts.saturating_sub(1)));
+                card.prompt_tokens_total = card.prompt_tokens_total.saturating_add(resp.usage.prompt_tokens);
+                card.cached_tokens_total = card.cached_tokens_total.saturating_add(resp.usage.cached_tokens);
+                card.completion_tokens_total =
+                    card.completion_tokens_total.saturating_add(resp.usage.completion_tokens);
             }
             Event::ToolResult(t) => {
                 if t.status == ToolStatus::Invalid {
@@ -261,11 +347,26 @@ pub fn score(records: &[Record]) -> Scorecard {
                     card.steps_to_finish = Some(card.steps);
                 }
             }
+            Event::HarnessNote { note: NoteKind::OutputCut, .. } => {
+                if saw_length_cut {
+                    saw_length_cut = false;
+                } else {
+                    card.output_cuts = card.output_cuts.saturating_add(1);
+                }
+            }
             Event::HarnessNote { note: NoteKind::Nudge, text }
                 if text.starts_with("Your reply ended without a tool call")
                     || text.starts_with("Your reply was empty") =>
             {
                 card.text_only_nudges = card.text_only_nudges.saturating_add(1);
+            }
+            Event::ChildSettled(c)
+                if matches!(
+                    c.outcome,
+                    ChildOutcome::BudgetExhausted | ChildOutcome::Stopped | ChildOutcome::Failed
+                ) =>
+            {
+                card.child_incomplete = card.child_incomplete.saturating_add(1);
             }
             Event::Reweave(w) if w.evictions.iter().any(|e| e.action == EvictAction::Remove) => {
                 card.fresh_starts = card.fresh_starts.saturating_add(1);
@@ -284,7 +385,7 @@ pub fn score(records: &[Record]) -> Scorecard {
 mod tests {
     use super::*;
     use crate::event::{
-        Author, Brief, Budget, Eviction, FinishReason, Forked, ModelRequest, ModelResponse, Reweave, Termination,
+        Author, Brief, Budget, ChildSettled, Eviction, Forked, ModelRequest, ModelResponse, Reweave, Termination,
         Timing, ToolCallRequest, ToolClass, ToolResult, Usage,
     };
     use crate::ids::{CallId, SessionId};
@@ -422,6 +523,13 @@ mod tests {
                 text_only_nudges: 0,
                 repaired_calls: 0,
                 ceremony_refusals: 0,
+                output_cuts: 0,
+                model_retries: 0,
+                prompt_tokens_total: 0,
+                cached_tokens_total: 0,
+                completion_tokens_total: 0,
+                verified_findings: 0,
+                child_incomplete: 0,
                 unrecorded: false,
             }
         );
@@ -561,6 +669,13 @@ mod tests {
             text_only_nudges: 1,
             repaired_calls: 2,
             ceremony_refusals: 1,
+            output_cuts: 1,
+            model_retries: 3,
+            prompt_tokens_total: 1000,
+            cached_tokens_total: 400,
+            completion_tokens_total: 250,
+            verified_findings: 2,
+            child_incomplete: 2,
             unrecorded: false,
         };
         assert_eq!(card.cells(), ["12", "11", "16", "2 (13%)", "2 of 3", "4", "1 of 2", "1", "2", "3"]);
@@ -634,5 +749,165 @@ mod tests {
         }))
         .unwrap();
         assert_eq!((legacy.text_only_nudges, legacy.repaired_calls, legacy.ceremony_refusals), (0, 0, 0));
+        assert_eq!(
+            (
+                legacy.output_cuts,
+                legacy.model_retries,
+                legacy.prompt_tokens_total,
+                legacy.cached_tokens_total,
+                legacy.completion_tokens_total,
+                legacy.verified_findings,
+                legacy.child_incomplete,
+            ),
+            (0, 0, 0, 0, 0, 0, 0)
+        );
+    }
+
+    #[test]
+    fn operational_fields_count_cuts_retries_tokens_and_incomplete_children_while_keeping_ten_columns() {
+        assert_eq!(COLUMNS.len(), 10);
+        let events = vec![
+            // Step 1: Length cut + paired OutputCut note -> counted once, 2 retries (attempts=3), 1000 prompt / 400 cached.
+            request(Purpose::Step),
+            Event::ModelResponse(ModelResponse {
+                req_id: "r1".into(),
+                text: "cut".into(),
+                reasoning: String::new(),
+                tool_calls: vec![ToolCallRequest {
+                    call_id: CallId::from("c1"),
+                    name: "bash".into(),
+                    arguments: "{\"cmd\":".into(),
+                    complete: false,
+                }],
+                finish: FinishReason::Length,
+                usage: Usage { prompt_tokens: 1000, cached_tokens: 400, completion_tokens: 512, reasoning_tokens: 0 },
+                timing: Timing::default(),
+                attempts: 3,
+            }),
+            Event::HarnessNote { note: NoteKind::OutputCut, text: "Output reached limit.".into() },
+            // Step 2: normal response (attempts=1 -> 0 retries), 2000 prompt / 1100 cached, spawning children.
+            request(Purpose::Step),
+            Event::ModelResponse(ModelResponse {
+                req_id: "r2".into(),
+                text: String::new(),
+                reasoning: String::new(),
+                tool_calls: Vec::new(),
+                finish: FinishReason::Stop,
+                usage: Usage { prompt_tokens: 2000, cached_tokens: 1100, completion_tokens: 64, reasoning_tokens: 0 },
+                timing: Timing::default(),
+                attempts: 1,
+            }),
+            // Child settlements: Returned & Blocked are complete; BudgetExhausted, Stopped, Failed are incomplete.
+            Event::ChildSettled(ChildSettled {
+                child: SessionId::from("ch-1"),
+                outcome: ChildOutcome::Returned,
+                report: "ok".into(),
+                full: None,
+                usage: Usage::default(),
+                steps: 3,
+                inline: true,
+            }),
+            Event::ChildSettled(ChildSettled {
+                child: SessionId::from("ch-2"),
+                outcome: ChildOutcome::Blocked,
+                report: "blocked".into(),
+                full: None,
+                usage: Usage::default(),
+                steps: 2,
+                inline: true,
+            }),
+            Event::ChildSettled(ChildSettled {
+                child: SessionId::from("ch-3"),
+                outcome: ChildOutcome::BudgetExhausted,
+                report: "exhausted".into(),
+                full: None,
+                usage: Usage::default(),
+                steps: 10,
+                inline: true,
+            }),
+            Event::ChildSettled(ChildSettled {
+                child: SessionId::from("ch-4"),
+                outcome: ChildOutcome::Failed,
+                report: "429".into(),
+                full: None,
+                usage: Usage::default(),
+                steps: 0,
+                inline: true,
+            }),
+            Event::ChildSettled(ChildSettled {
+                child: SessionId::from("ch-5"),
+                outcome: ChildOutcome::Stopped,
+                report: "stopped".into(),
+                full: None,
+                usage: Usage::default(),
+                steps: 1,
+                inline: false,
+            }),
+        ];
+        let card = score(&numbered(events));
+        assert_eq!(card.output_cuts, 1);
+        assert_eq!(card.model_retries, 2);
+        assert_eq!(card.prompt_tokens_total, 3000);
+        assert_eq!(card.cached_tokens_total, 1500);
+        assert_eq!(card.completion_tokens_total, 576);
+        assert_eq!(card.uncached_prompt_tokens(), 1500);
+        assert_eq!(card.cache_hit_rate(), Some(0.5));
+        assert_eq!(card.verified_findings, 0);
+        assert_eq!(card.verified_findings_per_1m_uncached(), Some(0.0));
+        assert_eq!(card.child_incomplete, 3);
+        assert_eq!(card.cells().len(), COLUMNS.len());
+
+        let mut total = card.clone();
+        total.verified_findings = 3;
+        total.add(&Scorecard { verified_findings: 2, ..card.clone() });
+        assert_eq!(total.output_cuts, 2);
+        assert_eq!(total.model_retries, 4);
+        assert_eq!(total.prompt_tokens_total, 6000);
+        assert_eq!(total.cached_tokens_total, 3000);
+        assert_eq!(total.completion_tokens_total, 1152);
+        assert_eq!(total.uncached_prompt_tokens(), 3000);
+        assert_eq!(total.verified_findings, 5);
+        assert_eq!(total.child_incomplete, 6);
+        assert_eq!(Scorecard::default().cache_hit_rate(), None);
+        assert_eq!(Scorecard::default().uncached_prompt_tokens(), 0);
+        assert_eq!(Scorecard::default().verified_findings_per_1m_uncached(), None);
+    }
+
+    #[test]
+    fn compute_efficiency_math_saturates_and_formats_cleanly() {
+        // Zero uncached tokens -> None rate (never NaN/inf).
+        let all_cached = Scorecard {
+            prompt_tokens_total: 1000,
+            cached_tokens_total: 1000,
+            completion_tokens_total: 120,
+            verified_findings: 2,
+            ..Scorecard::default()
+        };
+        assert_eq!(all_cached.uncached_prompt_tokens(), 0);
+        assert_eq!(all_cached.verified_findings_per_1m_uncached(), None);
+        assert_eq!(all_cached.efficiency_summary(), "0 uncached prompt, 120 completion, 2 verified (-/1M uncached)");
+
+        // Over-counted cached tokens saturate cleanly to 0.
+        let over_cached = Scorecard { prompt_tokens_total: 500, cached_tokens_total: 900, ..Scorecard::default() };
+        assert_eq!(over_cached.uncached_prompt_tokens(), 0);
+        assert_eq!(over_cached.verified_findings_per_1m_uncached(), None);
+
+        // 2 verified findings over 500,000 uncached prompt tokens => 4.0 findings / 1M uncached.
+        let eff = Scorecard {
+            prompt_tokens_total: 1_500_000,
+            cached_tokens_total: 1_000_000,
+            completion_tokens_total: 25_000,
+            verified_findings: 2,
+            ..Scorecard::default()
+        };
+        assert_eq!(eff.uncached_prompt_tokens(), 500_000);
+        let rate = eff.verified_findings_per_1m_uncached().unwrap();
+        assert!((rate - 4.0).abs() < 1e-12, "got {rate}");
+        assert_eq!(eff.efficiency_summary(), "500000 uncached prompt, 25000 completion, 2 verified (4.00/1M uncached)");
+
+        // Round-trip JSON preserves new fields while legacy JSON defaults them to 0.
+        let serialized = serde_json::to_value(&eff).unwrap();
+        let decoded: Scorecard = serde_json::from_value(serialized).unwrap();
+        assert_eq!(decoded, eff);
     }
 }

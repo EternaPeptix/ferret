@@ -7,6 +7,7 @@ struct RootView: View {
     @EnvironmentObject var state: AppState
     @State private var justCopied = false
     @State private var copyResetTask: Task<Void, Never>?
+    @State private var failedStoppedHome: ConnectionStore.StoppedLocalHomeInfo? = nil
 
     var body: some View {
         VStack(spacing: 0) {
@@ -55,6 +56,11 @@ struct RootView: View {
                                 if state.paneEpoch == epoch {
                                     state.showDownloadNotice(msg, fileURL: url)
                                 }
+                            },
+                            onActiveDownloadsChanged: { count in
+                                if state.paneEpoch == epoch {
+                                    state.activeDownloadCount = count
+                                }
                             })
                         .id(epoch)
                     overlay
@@ -91,7 +97,13 @@ struct RootView: View {
         }
         .sheet(item: $state.editingConnection) { c in
             let isNew = !state.connections.contains(where: { $0.id == c.id })
-            ConnectionEditor(original: c, isNew: isNew, offerConnect: true) { saved, token, clearToken, connectNow in
+            let isActive = state.isCurrentlyActive(c)
+            ConnectionEditor(
+                original: c,
+                isNew: isNew,
+                offerConnect: isNew || !isActive,
+                liveActive: isActive ? state.active : nil
+            ) { saved, token, clearToken, connectNow in
                 state.upsert(saved, token: token, clearToken: clearToken)
                 state.editingConnection = nil
                 if connectNow { state.connect(saved) }
@@ -237,6 +249,7 @@ struct RootView: View {
             }
             if !state.connections.isEmpty { Divider() }
             Button("Add Connection…") {
+                state.showingConnectionsSheet = false
                 state.editingConnection = Connection(name: "")
             }
             Button("Manage Connections…") {
@@ -366,7 +379,10 @@ struct RootView: View {
                     Button("Retry") { state.reload() }.buttonStyle(.borderedProminent)
                     if let a = state.active {
                         Button("Reconnect") { state.connect(a) }
-                        Button("Edit…") { state.editingConnection = a }
+                        Button("Edit…") {
+                            state.showingConnectionsSheet = false
+                            state.editingConnection = a
+                        }
                     }
                 }
             }
@@ -423,14 +439,33 @@ struct RootView: View {
             HStack(spacing: 8) {
                 if let a = state.active {
                     Button("Retry") { state.connect(a) }.buttonStyle(.borderedProminent)
-                    Button("Edit…") { state.editingConnection = a }
+                    Button("Edit…") {
+                        state.showingConnectionsSheet = false
+                        state.editingConnection = a
+                    }
                 }
                 Button("Connections") { state.disconnect() }
+            }
+            if let stopped = failedStoppedHome {
+                StoppedLocalHomeCard(info: stopped)
+                    .frame(maxWidth: 540)
+                    .padding(.top, 4)
             }
         }
         .padding(28)
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .background(WebPane.adaptivePageColor)
+        .task(id: state.active?.id) {
+            guard let a = state.active,
+                  a.mode == .direct,
+                  a.tokenSource == .localFile || DaemonClient.isLoopbackHTTP(a.baseURL) else {
+                failedStoppedHome = nil
+                return
+            }
+            failedStoppedHome = await Task.detached(priority: .utility) {
+                ConnectionStore.stoppedLocalHome()
+            }.value
+        }
     }
 
     private func targetSubtitle(for connection: Connection?) -> String? {
@@ -643,7 +678,18 @@ struct FindBar: View {
             .disabled(state.findQuery.isEmpty)
             .help("Next match (⌘G or Enter)")
             .accessibilityLabel("Next match")
-            Spacer()
+            ViewThatFits(in: .horizontal) {
+                Text("Searches visible text · press / in chat to search collapsed tool calls")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+                Text("Visible text · / in chat searches all")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+                EmptyView()
+            }
+            Spacer(minLength: 4)
             Button { state.closeFind() } label: {
                 Image(systemName: "xmark").padding(4).contentShape(Rectangle())
             }

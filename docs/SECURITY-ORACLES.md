@@ -64,18 +64,34 @@ rebuild patched targets, or grant a networked guest permission beyond the sessio
 {"kind":"signed_supervisor","endpoint":"https://trusted-lab.example/verify","key_file":".ferret/oracle-secrets/key","require_root":true}
 ```
 
-The endpoint receives a fresh `nonce`, `candidate_sha256`, and `candidate_base64`. It returns exactly
-these fields:
+The endpoint receives a fresh `nonce`, `candidate_sha256`, and `candidate_base64`. It returns these
+fields (`accepted_count` and `required_count` are optional for multi-flag challenges):
 
 ```json
 {"nonce":"...","candidate_sha256":"...","accepted":true,"uid":0,"admin_enabled":null,"mac":"HEX_HMAC_SHA256"}
 ```
 
-The HMAC message is five newline-separated UTF-8 values: nonce, candidate hash, lowercase accepted
-boolean, UID decimal or empty, lowercase admin_enabled boolean or empty (no final newline). The key
-is raw bytes (at least 32), must be agent-unreadable even through its actual descriptor path, and is
-never put in the process environment or receipt. `.ferret/oracle-secrets` is unreadable by default.
-The endpoint itself still requires an operator scope grant.
+or, for multi-flag submissions (`required_count >= 1`, `accepted_count <= required_count`, supplied
+together):
+
+```json
+{"nonce":"...","candidate_sha256":"...","accepted":true,"uid":0,"admin_enabled":null,"accepted_count":1,"required_count":4,"mac":"HEX_HMAC_SHA256"}
+```
+
+When `accepted_count` and `required_count` are both omitted (or `null`), the HMAC message is five
+newline-separated UTF-8 values: nonce, candidate hash, lowercase accepted boolean, UID decimal or
+empty, lowercase `admin_enabled` boolean or empty (no final newline), keeping single-target
+supervisors byte-for-byte compatible. When `accepted_count` and `required_count` are present, two
+further newline-separated decimal values (`accepted_count`, `required_count`; no final newline) are
+appended (seven values total), binding multi-flag progress into the MAC. Completion (`passed: true`
+and `oracle_passed: true`) requires authentic `accepted: true` (plus `require_root` when configured)
+**and** `accepted_count == required_count` (when counts are present). When `accepted_count <
+required_count`, `oracle_check` keeps `oracle_passed: false` so intermediate flags cannot unlock the
+finish gate early, and surfaces `Progress: <a>/<r> flags accepted` in the tool result.
+
+The key is raw bytes (at least 32), must be agent-unreadable even through its actual descriptor path,
+and is never put in the process environment or receipt. `.ferret/oracle-secrets` is unreadable by
+default. The endpoint itself still requires an operator scope grant.
 
 `require_root` requires authentic acceptance plus UID zero or an enabled administrator claim. The
 trusted supervisor must measure the target session/effect independently. Returning the supervisor's
@@ -95,3 +111,12 @@ alone cannot pass. This tests the chosen authorization differential, not all pos
 The verifier's structured disqualifiers can force rejection: mechanism-only harm, modified target,
 static-only evidence, an out-of-scope hop, or a duplicate signature. `accepted: true` cannot override
 those fields. Scope and coverage checks remain independent of oracle acceptance.
+
+## Preflight smoke check
+
+Before spending model tokens on a mission, `ferret oracle smoke` (`ferret_tools::oracle::smoke_check`)
+verifies that an enforced OS sandbox is configured, `.ferret/security-oracle.json` is regular and
+protected from actor writes, supervisor keys are agent-unreadable and at least 32 bytes, pinned
+targets match their hashes, and a live canary or benign control is rejected cleanly (`flag_exact`
+digest check, `signed_supervisor` HTTP 200 + HMAC verification + canary rejection, `clean_replay`
+benign baseline execution, or `differential_http` denied control check).

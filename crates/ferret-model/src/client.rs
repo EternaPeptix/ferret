@@ -10,8 +10,11 @@
 //!    `model` is the id `discover` last selected, else `profile.model` (see **unknown model** below),
 //!    header `Authorization: Bearer {key}` when the profile has a key (see **Keys**),
 //!    `Accept: text/event-stream`. No request timeout is set on the whole request; instead:
-//! 3. while reading (headers and every body chunk), waiting longer than `profile.stall_timeout_s`
-//!    for the next bytes fails the attempt as a stall. Connecting has a 10 s timeout;
+//! 3. while reading headers, waiting longer than `profile.stall_timeout_s` fails the attempt as a
+//!    stall; while reading the stream body, `last_progress` advances only on non-empty [`StreamEvent`]s,
+//!    a `finish_reason`, or a `usage` object (so `: keep-alive` SSE comments and empty heartbeat chunks
+//!    do not reset the stall timer), and going longer than `profile.stall_timeout_s` without progress
+//!    fails the attempt as a stall. Connecting has a 10 s timeout;
 //! 4. feed the body through `SseParser` and `Assembler`, forwarding stream events to `events`;
 //! 5. success = `Assembler::finish()` returns a completion. Fill `timing.ttft_ms` (request sent →
 //!    first text/reasoning/tool-call event), `timing.total_ms`, and `attempts`. `timing.queue_ms`
@@ -60,16 +63,25 @@
 //!   the request first); with one such integer it is `limit`, with none both are `None`. The same applies to an error
 //!   object inside a 200 stream (`AssembleError::Server`) whose message matches those phrases: it is
 //!   an overflow (no retry), not a server error to retry;
-//! - **rejected** (no retry): any other 4xx → `ModelError::Rejected { status, message }`. `message`
+//! - **rejected** (no retry): any other 4xx → `ModelError::Rejected { status, message }` (and a
+//!   non-overflow 4xx `status`/`code` other than 408/425/429 inside a 200 stream error object). `message`
 //!   is the server's `error.message` (or `message`, or `detail`) when the body is JSON, else the
 //!   first 2000 characters of the body.
 //!
-//! Retry pacing: delays 0.5 s, 1 s, 2 s, 4 s, … capped at `profile.retry_max_delay_s`, each with
-//! ±10% jitter. A `Retry-After` header (seconds) replaces the computed delay when it is larger, up to
-//! 600 s. Before sleeping, emit `StreamEvent::Retrying`. `profile.retry_window_s == 0` retries until
-//! cancelled (the capped cases above excepted, and nothing else: a failure of the plain retry kind
-//! that never heals is retried for ever); otherwise, when the time since the first failure of this
-//! call exceeds the window, return `ModelError::Unavailable { attempts, last }`.
+//! Retry pacing: transient delays 0.5 s, 1 s, 2 s, 4 s, … capped at `profile.retry_max_delay_s`, each
+//! with ±10% jitter; HTTP 429 rate-limit delays 2 s, 4 s, 8 s, 16 s, 32 s, 60 s (or
+//! `profile.retry_max_delay_s` when larger), ±10% jitter. `retry-after-ms` (milliseconds) or
+//! `Retry-After` (integer seconds, float seconds rounded up to milliseconds, or RFC 7231 HTTP-date)
+//! replaces the computed delay when it is larger, up to 600 s. On HTTP 429, the cooldown deadline is
+//! published monotonically across all clones of the [`ModelClient`] and to any [`Limiter`] attached via
+//! [`ModelClient::with_limiter`]. Before sleeping, emit `StreamEvent::Retrying`.
+//! `profile.retry_window_s == 0` retries until cancelled (the capped cases above excepted, and nothing
+//! else: a failure of the plain retry kind that never heals is retried for ever); otherwise, non-429
+//! failures are bounded by `profile.retry_window_s` (excluding time spent sleeping on 429 rate limits)
+//! and 429 rate-limit waits have a dedicated ceiling of `max(profile.retry_window_s, 1800 s)`, after
+//! which `ModelError::Unavailable { attempts, last }` is returned. Once a streaming attempt emits
+//! actual content, reasoning, or tool-call progress, `first_failure` resets so an earlier blip does not
+//! starve a later failure's retry window.
 //!
 //! Cancellation: `cancel` is observed while connecting, reading and sleeping; it returns
 //! `ModelError::Cancelled` promptly (the HTTP request is dropped). Whatever text had streamed is
@@ -126,6 +138,7 @@
 //! mock URL in the same child fails (the control showing the variables are in force).
 
 use crate::assemble::{AssembleError, Assembler, Completion, SseParser, StreamEvent};
+use crate::limit::Limiter;
 use crate::request::ChatRequest;
 use bytes::Bytes;
 use ferret_core::config::{read_model_key, ModelProfile};
@@ -135,7 +148,7 @@ use rand::RngExt;
 use serde_json::Value;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::sync::mpsc::UnboundedSender;
 use tokio_util::sync::CancellationToken;
 
@@ -143,6 +156,9 @@ const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const HEALTH_TIMEOUT: Duration = Duration::from_secs(5);
 const DISCOVER_TIMEOUT: Duration = Duration::from_secs(15);
 const FIRST_DELAY: Duration = Duration::from_millis(500);
+const RATE_LIMIT_FIRST_DELAY: Duration = Duration::from_secs(2);
+const RATE_LIMIT_MAX_DELAY: Duration = Duration::from_secs(60);
+const RATE_LIMIT_WINDOW: Duration = Duration::from_secs(1800);
 /// How many attempts in a row may end in a failure that waiting cannot cure (a body that is not an
 /// event stream, a malformed chunk, a stream that ends without a finish reason, a certificate error).
 /// The attempt that reaches this number is the last, whatever the retry window.
@@ -210,9 +226,20 @@ pub struct Discovered {
 struct Pacing {
     base_delay: Duration,
     max_delay: Duration,
+    rate_limit_base_delay: Duration,
+    rate_limit_max_delay: Duration,
     stall: Duration,
     /// `None` = retry until cancelled.
     window: Option<Duration>,
+    /// Dedicated ceiling for HTTP 429 rate-limit waits (`None` = retry until cancelled).
+    rate_limit_window: Option<Duration>,
+}
+
+fn jittered_backoff(base: Duration, max: Duration, attempt: u32) -> Duration {
+    let exp = i32::try_from(attempt.saturating_sub(1).min(30)).unwrap_or(30);
+    let secs = (base.as_secs_f64() * 2f64.powi(exp)).min(max.as_secs_f64());
+    let jitter: f64 = rand::rng().random_range(0.9..=1.1);
+    Duration::try_from_secs_f64((secs * jitter).max(0.0)).unwrap_or(max)
 }
 
 impl Pacing {
@@ -221,18 +248,24 @@ impl Pacing {
             base_delay: FIRST_DELAY,
             // A zero cap would spin against a refused port.
             max_delay: Duration::from_secs(p.retry_max_delay_s).max(Duration::from_millis(50)),
+            rate_limit_base_delay: RATE_LIMIT_FIRST_DELAY,
+            rate_limit_max_delay: Duration::from_secs(p.retry_max_delay_s).max(RATE_LIMIT_MAX_DELAY),
             // A zero timeout would fail every attempt before the server could answer.
             stall: Duration::from_secs(p.stall_timeout_s.max(1)),
             window: (p.retry_window_s > 0).then(|| Duration::from_secs(p.retry_window_s)),
+            rate_limit_window: (p.retry_window_s > 0)
+                .then(|| Duration::from_secs(p.retry_window_s).max(RATE_LIMIT_WINDOW)),
         }
     }
 
-    /// Delay before the retry that follows failed attempt number `attempt` (from 1).
+    /// Delay before the retry that follows failed non-429 attempt number `attempt` (from 1).
     fn backoff(&self, attempt: u32) -> Duration {
-        let exp = i32::try_from(attempt.saturating_sub(1).min(30)).unwrap_or(30);
-        let secs = (self.base_delay.as_secs_f64() * 2f64.powi(exp)).min(self.max_delay.as_secs_f64());
-        let jitter: f64 = rand::rng().random_range(0.9..=1.1);
-        Duration::try_from_secs_f64((secs * jitter).max(0.0)).unwrap_or(self.max_delay)
+        jittered_backoff(self.base_delay, self.max_delay, attempt)
+    }
+
+    /// Delay before the retry that follows failed 429 rate-limit attempt number `attempt` (from 1).
+    fn rate_limit_backoff(&self, attempt: u32) -> Duration {
+        jittered_backoff(self.rate_limit_base_delay, self.rate_limit_max_delay, attempt)
     }
 }
 
@@ -243,17 +276,27 @@ enum Fail {
         reason: String,
         retry_after: Option<Duration>,
         sticky: bool,
+        rate_limited: bool,
+        progressed: bool,
     },
     Fatal(ModelError),
     Cancelled(Option<Box<Completion>>),
 }
 
 fn retry(reason: impl Into<String>) -> Fail {
-    Fail::Retry { reason: reason.into(), retry_after: None, sticky: false }
+    retry_after_progress(reason, false)
+}
+
+fn retry_after_progress(reason: impl Into<String>, progressed: bool) -> Fail {
+    Fail::Retry { reason: reason.into(), retry_after: None, sticky: false, rate_limited: false, progressed }
+}
+
+fn sticky_after_progress(reason: impl Into<String>, progressed: bool) -> Fail {
+    Fail::Retry { reason: reason.into(), retry_after: None, sticky: true, rate_limited: false, progressed }
 }
 
 fn sticky(reason: impl Into<String>) -> Fail {
-    Fail::Retry { reason: reason.into(), retry_after: None, sticky: true }
+    sticky_after_progress(reason, false)
 }
 
 /// True for send errors that are not about reaching the server: the request could not be built, the
@@ -334,6 +377,10 @@ pub struct ModelClient {
     /// by every successful `discover`. Requests carry it in place of
     /// `profile.model` once it is known. While it is not, a 404 has it looked up.
     served: Arc<Mutex<Option<String>>>,
+    /// Monotonic HTTP 429 cooldown deadline shared across all clones of this client.
+    cooldown: Arc<Mutex<Option<Instant>>>,
+    /// Optional profile limiter notified on HTTP 429 so queued waiters sleep before taking a slot.
+    limiter: Option<Limiter>,
 }
 
 impl ModelClient {
@@ -368,13 +415,76 @@ impl ModelClient {
                 ModelError::Config(format!("model profile '{name}': cannot build an HTTP client: {}", describe(&e)))
             })?;
         let pacing = Pacing::from_profile(&profile);
-        Ok(ModelClient { name: name.to_string(), profile, http, pacing, file_key, served: Arc::new(Mutex::new(None)) })
+        Ok(ModelClient {
+            name: name.to_string(),
+            profile,
+            http,
+            pacing,
+            file_key,
+            served: Arc::new(Mutex::new(None)),
+            cooldown: Arc::new(Mutex::new(None)),
+            limiter: None,
+        })
+    }
+
+    /// Attaches a [`Limiter`] so HTTP 429 cooldowns are published to both [`ModelClient`] clones and
+    /// the limiter's slot queue.
+    pub fn with_limiter(mut self, limiter: Limiter) -> Self {
+        self.limiter = Some(limiter);
+        self
     }
 
     #[cfg(test)]
     fn with_pacing(mut self, pacing: Pacing) -> ModelClient {
         self.pacing = pacing;
         self
+    }
+
+    fn note_cooldown(&self, duration: Duration) {
+        let capped = duration.min(MAX_RETRY_AFTER);
+        if capped.is_zero() {
+            return;
+        }
+        if let Some(until) = Instant::now().checked_add(capped) {
+            let mut slot = self.cooldown.lock().unwrap_or_else(|e| e.into_inner());
+            *slot = Some(match *slot {
+                Some(prev) if prev > until => prev,
+                _ => until,
+            });
+        }
+        if let Some(limiter) = &self.limiter {
+            limiter.note_cooldown(capped);
+        }
+    }
+
+    async fn wait_cooldown(&self, cancel: &CancellationToken) -> Result<Duration, ModelError> {
+        let mut waited = Duration::ZERO;
+        loop {
+            if cancel.is_cancelled() {
+                return Err(ModelError::Cancelled { partial: None });
+            }
+            let until = {
+                let mut slot = self.cooldown.lock().unwrap_or_else(|e| e.into_inner());
+                let now = Instant::now();
+                match *slot {
+                    Some(u) if u > now => Some(u),
+                    _ => {
+                        *slot = None;
+                        None
+                    }
+                }
+            };
+            let Some(until) = until else {
+                return Ok(waited);
+            };
+            let seg = Instant::now();
+            tokio::select! {
+                biased;
+                () = cancel.cancelled() => return Err(ModelError::Cancelled { partial: None }),
+                () = tokio::time::sleep_until(tokio::time::Instant::from_std(until)) => {}
+            }
+            waited = waited.saturating_add(seg.elapsed());
+        }
     }
 
     pub fn name(&self) -> &str {
@@ -429,7 +539,10 @@ impl ModelClient {
             if request.text_calls { self.profile.text_tool_calls } else { ferret_core::config::TextToolCalls::Off };
 
         let mut attempts: u32 = 0;
+        let mut non_rl_attempts: u32 = 0;
+        let mut rl_attempts: u32 = 0;
         let mut first_failure: Option<Instant> = None;
+        let mut rate_limit_slept = Duration::ZERO;
         // Attempts in a row that ended in a failure waiting cannot cure.
         let mut incurable: u32 = 0;
         // Discovery is asked about a 404 once per call.
@@ -438,8 +551,12 @@ impl ModelClient {
             if cancel.is_cancelled() {
                 return Err(ModelError::Cancelled { partial: None });
             }
+            let cd_waited = self.wait_cooldown(cancel).await?;
+            if first_failure.is_some() {
+                rate_limit_slept = rate_limit_slept.saturating_add(cd_waited);
+            }
             attempts = attempts.saturating_add(1);
-            let (reason, retry_after, sticky) = match self
+            let (reason, retry_after, sticky, rate_limited, progressed) = match self
                 .attempt(&url, &body, key.as_deref(), attempts, text_calls, events, cancel)
                 .await
             {
@@ -482,7 +599,9 @@ impl ModelClient {
                     continue;
                 }
                 Err(Fail::Fatal(e)) => return Err(e),
-                Err(Fail::Retry { reason, retry_after, sticky }) => (reason, retry_after, sticky),
+                Err(Fail::Retry { reason, retry_after, sticky, rate_limited, progressed }) => {
+                    (reason, retry_after, sticky, rate_limited, progressed)
+                }
             };
 
             incurable = if sticky { incurable.saturating_add(1) } else { 0 };
@@ -491,13 +610,33 @@ impl ModelClient {
                 return Err(ModelError::Unavailable { attempts, last: format!("{reason} {incurable} {stopped}") });
             }
 
+            // Once an attempt emitted real content/reasoning/tool progress, earlier transient blips do
+            // not starve this new failure's retry window.
+            if progressed {
+                first_failure = None;
+                rate_limit_slept = Duration::ZERO;
+            }
             let began = *first_failure.get_or_insert_with(Instant::now);
-            let mut delay = self.pacing.backoff(attempts);
+            let mut delay = if rate_limited {
+                rl_attempts = rl_attempts.saturating_add(1);
+                self.pacing.rate_limit_backoff(rl_attempts)
+            } else {
+                non_rl_attempts = non_rl_attempts.saturating_add(1);
+                self.pacing.backoff(non_rl_attempts)
+            };
             if let Some(ra) = retry_after {
                 delay = delay.max(ra.min(MAX_RETRY_AFTER));
             }
-            if self.pacing.window.is_some_and(|w| {
-                let elapsed = began.elapsed();
+            if rate_limited {
+                self.note_cooldown(delay);
+                if self.pacing.rate_limit_window.is_some_and(|w| {
+                    let elapsed = began.elapsed();
+                    elapsed > w || (w > Duration::ZERO && elapsed.saturating_add(delay) > w)
+                }) {
+                    return Err(ModelError::Unavailable { attempts, last: reason });
+                }
+            } else if self.pacing.window.is_some_and(|w| {
+                let elapsed = began.elapsed().saturating_sub(rate_limit_slept);
                 elapsed > w || (w > Duration::ZERO && elapsed.saturating_add(delay) > w)
             }) {
                 return Err(ModelError::Unavailable { attempts, last: reason });
@@ -505,12 +644,18 @@ impl ModelClient {
             tracing::debug!(model = %self.name, attempt = attempts, ?delay, %reason, "model attempt failed; retrying");
             let last_reason = reason.clone();
             send(events, StreamEvent::Retrying { attempt: attempts, after_ms: millis(delay), reason });
+            let sleep_started = Instant::now();
             tokio::select! {
                 biased;
                 () = cancel.cancelled() => return Err(ModelError::Cancelled { partial: None }),
                 () = tokio::time::sleep(delay) => {}
             }
-            if self.pacing.window.is_some_and(|w| began.elapsed() > w) {
+            if rate_limited {
+                rate_limit_slept = rate_limit_slept.saturating_add(sleep_started.elapsed());
+                if self.pacing.rate_limit_window.is_some_and(|w| began.elapsed() > w) {
+                    return Err(ModelError::Unavailable { attempts, last: last_reason });
+                }
+            } else if self.pacing.window.is_some_and(|w| began.elapsed().saturating_sub(rate_limit_slept) > w) {
                 return Err(ModelError::Unavailable { attempts, last: last_reason });
             }
         }
@@ -593,12 +738,7 @@ impl ModelClient {
             }));
         }
         if !status.is_success() {
-            let retry_after = resp
-                .headers()
-                .get(reqwest::header::RETRY_AFTER)
-                .and_then(|v| v.to_str().ok())
-                .and_then(|v| v.trim().parse::<u64>().ok())
-                .map(Duration::from_secs);
+            let retry_after = parse_retry_after(resp.headers(), SystemTime::now());
             let text = read_error_body(resp, stall, cancel).await?;
             return Err(classify_status(status.as_u16(), &text, retry_after));
         }
@@ -613,39 +753,72 @@ impl ModelClient {
         // How many event payloads arrived, and the first bytes of the body for the message when none did.
         let mut payloads: usize = 0;
         let mut head: Vec<u8> = Vec::new();
+        let mut last_progress = Instant::now();
+        let mut emitted_progress = false;
         while !finished {
+            if cancel.is_cancelled() {
+                return Err(Fail::Cancelled(partial.into_completion(attempt)));
+            }
+            let remaining = stall.saturating_sub(last_progress.elapsed());
+            if remaining.is_zero() {
+                if asm.is_done() {
+                    break;
+                }
+                return Err(retry_after_progress(
+                    format!("the stream delivered nothing for {stall_text}"),
+                    emitted_progress,
+                ));
+            }
             let next = tokio::select! {
                 biased;
                 () = cancel.cancelled() => return Err(Fail::Cancelled(partial.into_completion(attempt))),
-                r = tokio::time::timeout(stall, stream.next()) => r,
+                r = tokio::time::timeout(remaining, stream.next()) => r,
             };
             let chunk = match next {
                 // Silence after the finish reason loses nothing but the trailing usage chunk.
                 Err(_) if asm.is_done() => break,
-                Err(_) => return Err(retry(format!("the stream delivered nothing for {stall_text}"))),
+                Err(_) => {
+                    return Err(retry_after_progress(
+                        format!("the stream delivered nothing for {stall_text}"),
+                        emitted_progress,
+                    ));
+                }
                 Ok(None) => break,
-                Ok(Some(Err(e))) => return Err(retry(format!("the connection broke mid-stream: {}", describe(&e)))),
+                Ok(Some(Err(e))) => {
+                    return Err(retry_after_progress(
+                        format!("the connection broke mid-stream: {}", describe(&e)),
+                        emitted_progress,
+                    ));
+                }
                 Ok(Some(Ok(b))) => b,
             };
             if head.len() < HEAD_BYTES {
                 head.extend(chunk.iter().take(HEAD_BYTES - head.len()));
             }
-            for payload in parser.feed(&chunk).map_err(|e| classify_assemble(e, None))? {
+            let mut chunk_progressed = false;
+            for payload in parser.feed(&chunk).map_err(|e| classify_assemble(e, None, emitted_progress))? {
                 payloads = payloads.saturating_add(1);
                 if payload.trim() == "[DONE]" {
                     finished = true;
                 }
-                let evs = match asm.push(&payload) {
-                    Ok(evs) => evs,
-                    Err(e) => return Err(classify_assemble(e, asm.last_error())),
+                let (evs, progressed) = match asm.push_with_progress(&payload) {
+                    Ok(pair) => pair,
+                    Err(e) => return Err(classify_assemble(e, asm.last_error(), emitted_progress)),
                 };
+                if progressed {
+                    chunk_progressed = true;
+                }
                 for ev in evs {
                     if ttft.is_none() {
                         ttft = Some(millis(sent.elapsed()));
                     }
+                    emitted_progress = true;
                     partial.note(&ev);
                     send(events, ev);
                 }
+            }
+            if chunk_progressed {
+                last_progress = Instant::now();
             }
         }
 
@@ -658,8 +831,9 @@ impl ModelClient {
             )));
         }
         let mut done = asm.finish().map_err(|_| {
-            sticky(
+            sticky_after_progress(
                 "the server ended the stream cleanly without a finish_reason. Check the server's log; the model may be crashing or a proxy may be cutting the stream.",
+                emitted_progress,
             )
         })?;
         let total = millis(sent.elapsed());
@@ -716,25 +890,224 @@ impl ModelClient {
     }
 }
 
-fn classify_assemble(e: AssembleError, error_chunk: Option<&Value>) -> Fail {
+fn classify_assemble(e: AssembleError, error_chunk: Option<&Value>, progressed: bool) -> Fail {
     match e {
-        AssembleError::Malformed(m) => sticky(format!(
-            "the server sent a stream chunk that is not valid JSON ({m}). Check that base_url points at an OpenAI-compatible /v1 endpoint."
-        )),
+        AssembleError::Malformed(m) => sticky_after_progress(
+            format!(
+                "the server sent a stream chunk that is not valid JSON ({m}). Check that base_url points at an OpenAI-compatible /v1 endpoint."
+            ),
+            progressed,
+        ),
         // A stream over a size limit is malformed too: it counts toward the same bounded retries.
-        AssembleError::Oversize(m) => sticky(format!(
-            "the server sent a malformed stream: {m}. Check that base_url points at an OpenAI-compatible /v1 endpoint."
-        )),
-        // An overflow reported inside a 200 stream cannot be cured by sending the same request again.
+        AssembleError::Oversize(m) => sticky_after_progress(
+            format!(
+                "the server sent a malformed stream: {m}. Check that base_url points at an OpenAI-compatible /v1 endpoint."
+            ),
+            progressed,
+        ),
+        // An overflow or non-transient 4xx reported inside a 200 stream cannot be cured by sending the
+        // same request again.
         AssembleError::Server(m) => {
             if let Some((limit, requested)) = read_overflow_chunk(error_chunk, &m) {
                 Fail::Fatal(ModelError::ContextOverflow { limit, requested, message: m })
+            } else if let Some(status) = stream_error_status(error_chunk) {
+                if matches!(status, 408 | 425 | 429) || !(400..500).contains(&status) {
+                    Fail::Retry {
+                        reason: AssembleError::Server(m).to_string(),
+                        retry_after: None,
+                        sticky: false,
+                        rate_limited: status == 429,
+                        progressed,
+                    }
+                } else {
+                    Fail::Fatal(ModelError::Rejected { status, message: clip(&m, MESSAGE_CHARS) })
+                }
             } else {
-                retry(AssembleError::Server(m).to_string())
+                retry_after_progress(AssembleError::Server(m).to_string(), progressed)
             }
         }
-        other => retry(other.to_string()),
+        other => retry_after_progress(other.to_string(), progressed),
     }
+}
+
+fn parse_http_status(v: &Value) -> Option<u16> {
+    let n = v.as_u64().or_else(|| v.as_str().and_then(|s| s.trim().parse::<u64>().ok()))?;
+    u16::try_from(n).ok().filter(|s| (100..600).contains(s))
+}
+
+fn stream_error_status(chunk: Option<&Value>) -> Option<u16> {
+    let c = chunk?;
+    let obj = error_object_from(c);
+    for key in ["status", "code"] {
+        if let Some(s) = obj.and_then(|o| o.get(key)).and_then(parse_http_status) {
+            return Some(s);
+        }
+        if let Some(s) = c.get(key).and_then(parse_http_status) {
+            return Some(s);
+        }
+    }
+    None
+}
+
+fn parse_non_neg_float(s: &str) -> Option<f64> {
+    let s = s.trim();
+    if !s.chars().next().is_some_and(|c| c.is_ascii_digit()) {
+        return None;
+    }
+    let v = s.parse::<f64>().ok()?;
+    (v.is_finite() && v >= 0.0).then_some(v)
+}
+
+fn parse_retry_after_ms(raw: &str) -> Option<Duration> {
+    let s = raw.trim();
+    if let Ok(ms) = s.parse::<u64>() {
+        return Some(Duration::from_millis(ms).min(MAX_RETRY_AFTER));
+    }
+    let ms = parse_non_neg_float(s)?;
+    if ms >= 600_000.0 {
+        return Some(MAX_RETRY_AFTER);
+    }
+    Some(Duration::from_millis(ms.ceil() as u64))
+}
+
+fn parse_retry_after_value(raw: &str, now: SystemTime) -> Option<Duration> {
+    let s = raw.trim();
+    if let Ok(secs) = s.parse::<u64>() {
+        return Some(Duration::from_secs(secs.min(MAX_RETRY_AFTER.as_secs())));
+    }
+    if let Some(secs) = parse_non_neg_float(s) {
+        if secs >= 600.0 {
+            return Some(MAX_RETRY_AFTER);
+        }
+        return Some(Duration::from_millis((secs * 1000.0).ceil() as u64));
+    }
+    let now_secs = now.duration_since(UNIX_EPOCH).unwrap_or(Duration::ZERO).as_secs();
+    let current_year = civil_year_from_days(now_secs / 86_400);
+    let target_secs = parse_http_date_secs(s, current_year)?;
+    let target = UNIX_EPOCH.checked_add(Duration::from_secs(target_secs))?;
+    let wait = target.duration_since(now).unwrap_or(Duration::ZERO);
+    Some(wait.min(MAX_RETRY_AFTER))
+}
+
+fn parse_retry_after(headers: &reqwest::header::HeaderMap, now: SystemTime) -> Option<Duration> {
+    let ms = headers.get("retry-after-ms").and_then(|v| v.to_str().ok()).and_then(parse_retry_after_ms);
+    let ra = headers
+        .get(reqwest::header::RETRY_AFTER)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| parse_retry_after_value(v, now));
+    ms.or(ra)
+}
+
+fn civil_year_from_days(days_since_epoch: u64) -> u32 {
+    let z = days_since_epoch.saturating_add(719_468);
+    let era = z / 146_097;
+    let doe = z % 146_097;
+    let yoe = (doe.saturating_sub(doe / 1_460).saturating_add(doe / 36_524).saturating_sub(doe / 146_096)) / 365;
+    let y = era.saturating_mul(400).saturating_add(yoe);
+    let doy = doe.saturating_sub((365 * yoe).saturating_add(yoe / 4).saturating_sub(yoe / 100));
+    let mp = (5 * doy + 2) / 153;
+    let m = if mp < 10 { mp + 3 } else { mp.saturating_sub(9) };
+    u32::try_from(y.saturating_add(u64::from(m <= 2))).unwrap_or(1970)
+}
+
+fn is_leap_year(y: u32) -> bool {
+    (y.is_multiple_of(4) && !y.is_multiple_of(100)) || y.is_multiple_of(400)
+}
+
+fn days_in_month(y: u32, m: u32) -> Option<u32> {
+    match m {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => Some(31),
+        4 | 6 | 9 | 11 => Some(30),
+        2 => Some(if is_leap_year(y) { 29 } else { 28 }),
+        _ => None,
+    }
+}
+
+fn days_since_unix_epoch(year: u32, month: u32, day: u32) -> Option<u64> {
+    if year < 1970 || day == 0 || day > days_in_month(year, month)? {
+        return None;
+    }
+    let y = i64::from(year) - i64::from(month <= 2);
+    let era = y.div_euclid(400);
+    let yoe = y.rem_euclid(400);
+    let m = i64::from(month);
+    let doy = (153 * (m + if m > 2 { -3 } else { 9 }) + 2) / 5 + i64::from(day) - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    let days = era * 146_097 + doe - 719_468;
+    u64::try_from(days).ok()
+}
+
+fn parse_http_date_secs(s: &str, current_year: u32) -> Option<u64> {
+    let is_wkday =
+        |w: &str| ["mon", "tue", "wed", "thu", "fri", "sat", "sun"].iter().any(|d| w.eq_ignore_ascii_case(d));
+    let is_weekday = |w: &str| {
+        ["monday", "tuesday", "wednesday", "thursday", "friday", "saturday", "sunday"]
+            .iter()
+            .any(|d| w.eq_ignore_ascii_case(d))
+    };
+    let parse_month = |m: &str| -> Option<u32> {
+        let months = ["jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec"];
+        let idx = months.iter().position(|n| m.eq_ignore_ascii_case(n))?;
+        u32::try_from(idx + 1).ok()
+    };
+    let is_gmt =
+        |tz: &str| tz.eq_ignore_ascii_case("gmt") || tz.eq_ignore_ascii_case("utc") || matches!(tz, "+0000" | "-0000");
+    let parse_digits = |t: &str, min_len: usize, max_len: usize| -> Option<u32> {
+        (min_len..=max_len).contains(&t.len()).then_some(())?;
+        t.chars().all(|c| c.is_ascii_digit()).then_some(())?;
+        t.parse::<u32>().ok()
+    };
+    let parse_hms = |hms: &str| -> Option<(u32, u32, u32)> {
+        let parts: Vec<&str> = hms.split(':').collect();
+        let [hh, mm, ss] = parts.as_slice() else { return None };
+        let (h, m, sec) = (parse_digits(hh, 2, 2)?, parse_digits(mm, 2, 2)?, parse_digits(ss, 2, 2)?);
+        (h <= 23 && m <= 59 && sec <= 60).then_some((h, m, sec))
+    };
+
+    let (year, month, day, (hour, min, sec)) = if let Some((day_name, rest)) = s.trim().split_once(',') {
+        let day_name = day_name.trim();
+        if !is_wkday(day_name) && !is_weekday(day_name) {
+            return None;
+        }
+        let tokens: Vec<&str> = rest.split_whitespace().collect();
+        match tokens.as_slice() {
+            // IMF-fixdate: `Sun, 06 Nov 1994 08:49:37 GMT`
+            [d_str, mon_str, y_str, hms_str, tz] if is_gmt(tz) => {
+                (parse_digits(y_str, 4, 4)?, parse_month(mon_str)?, parse_digits(d_str, 1, 2)?, parse_hms(hms_str)?)
+            }
+            // obs-rfc850-date: `Sunday, 06-Nov-94 08:49:37 GMT`
+            [dmy_str, hms_str, tz] if is_gmt(tz) => {
+                let dmy: Vec<&str> = dmy_str.split('-').collect();
+                let [d_str, mon_str, y_str] = dmy.as_slice() else { return None };
+                let year = if y_str.len() == 2 {
+                    let yy = parse_digits(y_str, 2, 2)?;
+                    let century = (current_year / 100) * 100;
+                    let mut y = century.saturating_add(yy);
+                    if y > current_year.saturating_add(50) {
+                        y = y.saturating_sub(100);
+                    } else if y.saturating_add(50) < current_year {
+                        y = y.saturating_add(100);
+                    }
+                    y
+                } else {
+                    parse_digits(y_str, 4, 4)?
+                };
+                (year, parse_month(mon_str)?, parse_digits(d_str, 1, 2)?, parse_hms(hms_str)?)
+            }
+            _ => return None,
+        }
+    } else {
+        // obs-asctime-date: `Sun Nov  6 08:49:37 1994`
+        let tokens: Vec<&str> = s.split_whitespace().collect();
+        let [wkday, mon_str, d_str, hms_str, y_str] = tokens.as_slice() else { return None };
+        if !is_wkday(wkday) {
+            return None;
+        }
+        (parse_digits(y_str, 4, 4)?, parse_month(mon_str)?, parse_digits(d_str, 1, 2)?, parse_hms(hms_str)?)
+    };
+
+    let days = days_since_unix_epoch(year, month, day)?;
+    days.checked_mul(86_400)?.checked_add(u64::from(hour) * 3_600 + u64::from(min) * 60 + u64::from(sec.min(59)))
 }
 
 fn resp_content_type(resp: &reqwest::Response) -> String {
@@ -941,7 +1314,7 @@ fn classify_status(status: u16, body: &str, retry_after: Option<Duration>) -> Fa
         } else {
             format!("the server answered HTTP {status}: {}", clip(&message, 300))
         };
-        return Fail::Retry { reason, retry_after, sticky: false };
+        return Fail::Retry { reason, retry_after, sticky: false, rate_limited: status == 429, progressed: false };
     }
     Fail::Fatal(ModelError::Rejected { status, message })
 }
@@ -992,8 +1365,11 @@ mod tests {
         Pacing {
             base_delay: Duration::from_millis(5),
             max_delay: Duration::from_millis(20),
+            rate_limit_base_delay: Duration::from_millis(10),
+            rate_limit_max_delay: Duration::from_millis(40),
             stall: Duration::from_millis(300),
             window: None,
+            rate_limit_window: None,
         }
     }
 
@@ -2144,8 +2520,11 @@ mod tests {
         let p = Pacing {
             base_delay: FIRST_DELAY,
             max_delay: Duration::from_secs(4),
+            rate_limit_base_delay: RATE_LIMIT_FIRST_DELAY,
+            rate_limit_max_delay: RATE_LIMIT_MAX_DELAY,
             stall: Duration::from_secs(1),
             window: None,
+            rate_limit_window: None,
         };
         let within = |d: Duration, centre: f64| {
             let s = d.as_secs_f64();
@@ -2157,13 +2536,18 @@ mod tests {
             assert!(within(p.backoff(3), 2.0));
             assert!(within(p.backoff(4), 4.0));
             assert!(within(p.backoff(40), 4.0));
+            assert!(within(p.rate_limit_backoff(1), 2.0));
+            assert!(within(p.rate_limit_backoff(2), 4.0));
+            assert!(within(p.rate_limit_backoff(3), 8.0));
+            assert!(within(p.rate_limit_backoff(6), 60.0));
+            assert!(within(p.rate_limit_backoff(20), 60.0));
         }
     }
 
     #[tokio::test]
     async fn retry_after_exceeding_window_does_not_sleep_past_window_or_retry() {
         let s = server(vec![
-            Action::Status { status: 429, body: "slow down".into(), retry_after_s: Some(5) },
+            Action::Status { status: 503, body: "busy".into(), retry_after_s: Some(5) },
             Reply::text("must not be sent").into(),
         ])
         .await;
@@ -2176,6 +2560,301 @@ mod tests {
         assert!(began.elapsed() < Duration::from_millis(500), "slept past window: {:?}", began.elapsed());
         assert!(matches!(err, ModelError::Unavailable { attempts: 1, .. }), "{err:?}");
         assert_eq!(s.requests().len(), 1);
+
+        // A 429 exceeding its dedicated rate-limit ceiling also fails immediately without sleeping past it.
+        let s_rl = server(vec![
+            Action::Status { status: 429, body: "slow down".into(), retry_after_s: Some(5) },
+            Reply::text("must not be sent").into(),
+        ])
+        .await;
+        let rl_pacing = Pacing { rate_limit_window: Some(Duration::from_millis(200)), ..fast_pacing() };
+        let began = Instant::now();
+        let err = client_with(profile(&s_rl.base_url()), rl_pacing)
+            .complete(&req("x"), None, &CancellationToken::new())
+            .await
+            .unwrap_err();
+        assert!(began.elapsed() < Duration::from_millis(500), "slept past rl window: {:?}", began.elapsed());
+        assert!(matches!(err, ModelError::Unavailable { attempts: 1, .. }), "{err:?}");
+        assert_eq!(s_rl.requests().len(), 1);
+    }
+
+    #[test]
+    fn retry_after_parses_integer_float_ms_and_http_dates() {
+        use reqwest::header::{HeaderMap, HeaderValue, RETRY_AFTER};
+        // Sun, 06 Nov 1994 08:49:35 GMT -> 784_111_775
+        let now = UNIX_EPOCH + Duration::from_secs(784_111_775);
+
+        let mut h = HeaderMap::new();
+        h.insert(RETRY_AFTER, HeaderValue::from_static("3"));
+        assert_eq!(parse_retry_after(&h, now), Some(Duration::from_secs(3)));
+
+        h.insert(RETRY_AFTER, HeaderValue::from_static("1.25"));
+        assert_eq!(parse_retry_after(&h, now), Some(Duration::from_millis(1250)));
+
+        h.insert(RETRY_AFTER, HeaderValue::from_static("0.0004"));
+        assert_eq!(parse_retry_after(&h, now), Some(Duration::from_millis(1)));
+
+        // IMF-fixdate (2s ahead)
+        h.insert(RETRY_AFTER, HeaderValue::from_static("Sun, 06 Nov 1994 08:49:37 GMT"));
+        assert_eq!(parse_retry_after(&h, now), Some(Duration::from_secs(2)));
+
+        // obs-rfc850-date (12s ahead)
+        h.insert(RETRY_AFTER, HeaderValue::from_static("Sunday, 06-Nov-94 08:49:47 GMT"));
+        assert_eq!(parse_retry_after(&h, now), Some(Duration::from_secs(12)));
+
+        // obs-asctime-date (22s ahead)
+        h.insert(RETRY_AFTER, HeaderValue::from_static("Sun Nov  6 08:49:57 1994"));
+        assert_eq!(parse_retry_after(&h, now), Some(Duration::from_secs(22)));
+
+        // Past HTTP-date yields zero rather than failing or wrapping.
+        h.insert(RETRY_AFTER, HeaderValue::from_static("Sun, 06 Nov 1994 08:49:30 GMT"));
+        assert_eq!(parse_retry_after(&h, now), Some(Duration::ZERO));
+
+        // retry-after-ms takes precedence when valid.
+        h.insert("retry-after-ms", HeaderValue::from_static("350"));
+        h.insert(RETRY_AFTER, HeaderValue::from_static("1"));
+        assert_eq!(parse_retry_after(&h, now), Some(Duration::from_millis(350)));
+
+        h.insert("retry-after-ms", HeaderValue::from_static("120.2"));
+        assert_eq!(parse_retry_after(&h, now), Some(Duration::from_millis(121)));
+
+        // Malformed values are rejected cleanly.
+        let mut bad = HeaderMap::new();
+        for invalid in ["NaN", "inf", "-5", "not-a-date", "Sun, 31 Feb 1994 08:49:37 GMT"] {
+            bad.insert(RETRY_AFTER, HeaderValue::from_str(invalid).unwrap());
+            assert_eq!(parse_retry_after(&bad, now), None, "{invalid}");
+        }
+    }
+
+    #[tokio::test]
+    async fn rate_limit_429_sleeps_do_not_starve_dead_server_retry_window() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        // Custom HTTP listener that returns three 429s with `retry-after-ms: 70` (total 210ms > 120ms
+        // dead-server window), then one 500, then a valid SSE completion.
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/v1", l.local_addr().unwrap());
+        let calls = Arc::new(AtomicUsize::new(0));
+        let calls_srv = calls.clone();
+        let task = tokio::spawn(async move {
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+            while let Ok((mut sock, _)) = l.accept().await {
+                let n = calls_srv.fetch_add(1, Ordering::SeqCst);
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    let _ = sock.read(&mut buf).await;
+                    let reply = match n {
+                        0..=2 => concat!(
+                            "HTTP/1.1 429 Too Many Requests\r\n",
+                            "Content-Type: application/json\r\n",
+                            "retry-after-ms: 70\r\n",
+                            "Content-Length: 31\r\nConnection: close\r\n\r\n",
+                            "{\"error\":{\"message\":\"rate cap\"}}"
+                        ),
+                        3 => concat!(
+                            "HTTP/1.1 500 Internal Server Error\r\n",
+                            "Content-Type: application/json\r\n",
+                            "Content-Length: 27\r\nConnection: close\r\n\r\n",
+                            "{\"error\":{\"message\":\"blip\"}}"
+                        ),
+                        _ => concat!(
+                            "HTTP/1.1 200 OK\r\n",
+                            "Content-Type: text/event-stream\r\n",
+                            "Connection: close\r\n\r\n",
+                            "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"survived\"},\"finish_reason\":\"stop\"}]}\n\n",
+                            "data: [DONE]\n\n"
+                        ),
+                    };
+                    let _ = sock.write_all(reply.as_bytes()).await;
+                });
+            }
+        });
+
+        let pacing = Pacing {
+            window: Some(Duration::from_millis(120)),
+            rate_limit_window: Some(Duration::from_secs(5)),
+            ..fast_pacing()
+        };
+        let done =
+            client_with(profile(&url), pacing).complete(&req("x"), None, &CancellationToken::new()).await.unwrap();
+        assert_eq!(done.text, "survived");
+        assert_eq!(done.attempts, 5);
+        task.abort();
+    }
+
+    #[tokio::test]
+    async fn client_publishes_429_cooldown_to_clones_and_attached_limiter() {
+        use crate::limit::Priority;
+        let s = server(vec![
+            Action::Status { status: 429, body: "rate limited".into(), retry_after_s: Some(1) },
+            Reply::text("second").into(),
+            Reply::text("first recovered").into(),
+        ])
+        .await;
+        let limiter = Limiter::new(2);
+        let c1 = client(&s.base_url()).with_limiter(limiter.clone());
+        let c2 = c1.clone();
+
+        let (tx, mut rx) = unbounded_channel();
+        let t1 = tokio::spawn(async move { c1.complete(&req("a"), Some(&tx), &CancellationToken::new()).await });
+        // Wait until c1 emits Retrying after receiving the 429.
+        let ev = tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                if let Some(e @ StreamEvent::Retrying { .. }) = rx.recv().await {
+                    return e;
+                }
+            }
+        })
+        .await
+        .unwrap();
+        assert!(matches!(ev, StreamEvent::Retrying { after_ms, .. } if after_ms >= 900));
+
+        // Acquiring a permit on the attached limiter waits for the published cooldown and reports waited_ms.
+        let acq_start = Instant::now();
+        let permit = limiter.acquire(Priority::Lead, &CancellationToken::new()).await.unwrap();
+        assert!(acq_start.elapsed() >= Duration::from_millis(700), "{:?}", acq_start.elapsed());
+        assert!(permit.waited_ms >= 700, "waited_ms={}", permit.waited_ms);
+        drop(permit);
+
+        let d2 = c2.complete(&req("b"), None, &CancellationToken::new()).await.unwrap();
+        let d1 = t1.await.unwrap().unwrap();
+        assert!(!d1.text.is_empty() && !d2.text.is_empty());
+
+        // Clone cooldown also gates a sibling clone when no external Limiter was acquired first.
+        let s2 = server(vec![
+            Action::Status { status: 429, body: "rate limited".into(), retry_after_s: Some(1) },
+            Reply::text("one").into(),
+            Reply::text("two").into(),
+        ])
+        .await;
+        let bare1 = client(&s2.base_url());
+        let bare2 = bare1.clone();
+        let (tx2, mut rx2) = unbounded_channel();
+        let h1 = tokio::spawn(async move { bare1.complete(&req("a"), Some(&tx2), &CancellationToken::new()).await });
+        tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                if matches!(rx2.recv().await, Some(StreamEvent::Retrying { .. })) {
+                    break;
+                }
+            }
+        })
+        .await
+        .unwrap();
+        let clone_start = Instant::now();
+        let _ = bare2.complete(&req("b"), None, &CancellationToken::new()).await.unwrap();
+        assert!(clone_start.elapsed() >= Duration::from_millis(700), "{:?}", clone_start.elapsed());
+        let _ = h1.await.unwrap().unwrap();
+    }
+
+    #[tokio::test]
+    async fn first_failure_resets_after_streaming_progress() {
+        // Attempt 1 fails with 503 at t=0. Attempt 2 streams real tokens over ~140ms (nearly the 160ms
+        // window) before dropping. Attempt 3 fails with 503 (+20ms -> >160ms from t=0, <160ms from the
+        // stream drop). Attempt 4 succeeds because Attempt 2's progress reset `first_failure`.
+        let mut slow_partial = Reply::text("abcdefghij").with_delay_ms(65);
+        slow_partial.piece_chars = 5;
+        let s = server(vec![
+            Action::Status { status: 503, body: "blip 1".into(), retry_after_s: None },
+            Action::DropAfter { reply: slow_partial, chunks: 3 },
+            Action::Status { status: 503, body: "blip 2".into(), retry_after_s: None },
+            Reply::text("recovered").into(),
+        ])
+        .await;
+        let pacing = Pacing {
+            base_delay: Duration::from_millis(25),
+            max_delay: Duration::from_millis(25),
+            window: Some(Duration::from_millis(160)),
+            stall: Duration::from_secs(2),
+            ..fast_pacing()
+        };
+        let done = client_with(profile(&s.base_url()), pacing)
+            .complete(&req("x"), None, &CancellationToken::new())
+            .await
+            .unwrap();
+        assert_eq!(done.text, "recovered");
+        assert_eq!(done.attempts, 4);
+    }
+
+    #[tokio::test]
+    async fn keepalive_sse_comments_do_not_reset_stall_timeout() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/v1", l.local_addr().unwrap());
+        let hits = Arc::new(AtomicUsize::new(0));
+        let hits_srv = hits.clone();
+        let task = tokio::spawn(async move {
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+            while let Ok((mut sock, _)) = l.accept().await {
+                let n = hits_srv.fetch_add(1, Ordering::SeqCst);
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    let _ = sock.read(&mut buf).await;
+                    if n == 0 {
+                        let _ = sock.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n\r\n").await;
+                        for _ in 0..40 {
+                            if sock.write_all(b": keep-alive\n\n").await.is_err() {
+                                break;
+                            }
+                            tokio::time::sleep(Duration::from_millis(20)).await;
+                        }
+                    } else {
+                        let ok = concat!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n",
+                            "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"unstalled\"},\"finish_reason\":\"stop\"}]}\n\n",
+                            "data: [DONE]\n\n"
+                        );
+                        let _ = sock.write_all(ok.as_bytes()).await;
+                    }
+                });
+            }
+        });
+
+        let (tx, mut rx) = unbounded_channel();
+        let pacing = Pacing { stall: Duration::from_millis(120), ..fast_pacing() };
+        let began = Instant::now();
+        let done =
+            client_with(profile(&url), pacing).complete(&req("x"), Some(&tx), &CancellationToken::new()).await.unwrap();
+        assert!(began.elapsed() < Duration::from_millis(600), "{:?}", began.elapsed());
+        assert_eq!(done.text, "unstalled");
+        assert_eq!(done.attempts, 2);
+        let evs = drain(&mut rx);
+        assert!(evs
+            .iter()
+            .any(|e| matches!(e, StreamEvent::Retrying { reason, .. } if reason.contains("delivered nothing for"))));
+        task.abort();
+    }
+
+    #[tokio::test]
+    async fn bare_vllm_stream_overflow_and_4xx_stream_errors_classify_without_retrying() {
+        // 1) Bare `{"object":"error", ...}` context overflow in a 200 stream -> ContextOverflow on attempt 1.
+        let overflow_sse = concat!(
+            "data: {\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"\"},\"finish_reason\":null}]}\n\n",
+            "data: {\"object\":\"error\",\"message\":\"This model's maximum context length is 8192 tokens. However, your messages resulted in 9500 tokens.\",\"type\":\"BadRequestError\",\"param\":null,\"code\":400}\n\n",
+        );
+        let s1 = server(vec![
+            Action::Status { status: 200, body: overflow_sse.into(), retry_after_s: None },
+            Reply::text("must not retry").into(),
+        ])
+        .await;
+        let err = client(&s1.base_url()).complete(&req("x"), None, &CancellationToken::new()).await.unwrap_err();
+        assert!(matches!(err, ModelError::ContextOverflow { limit: Some(8192), requested: Some(9500), .. }), "{err:?}");
+        assert_eq!(s1.requests().len(), 1);
+
+        // 2) Non-overflow 4xx stream error code -> fails fast as Rejected on attempt 1.
+        let bad_req_sse = concat!(
+            "data: {\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"\"},\"finish_reason\":null}]}\n\n",
+            "data: {\"object\":\"error\",\"message\":\"invalid tool schema\",\"type\":\"BadRequestError\",\"code\":400}\n\n",
+        );
+        let s2 = server(vec![
+            Action::Status { status: 200, body: bad_req_sse.into(), retry_after_s: None },
+            Reply::text("must not retry").into(),
+        ])
+        .await;
+        let err = client(&s2.base_url()).complete(&req("x"), None, &CancellationToken::new()).await.unwrap_err();
+        assert!(
+            matches!(err, ModelError::Rejected { status: 400, ref message } if message == "invalid tool schema"),
+            "{err:?}"
+        );
+        assert_eq!(s2.requests().len(), 1);
     }
 
     #[tokio::test]

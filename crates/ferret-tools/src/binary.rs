@@ -6,8 +6,11 @@
 //! Unknown facts remain unknown; no guessed mitigation. Optional rizin decompilation/xrefs are bounded, content-hash
 //! cached per query, sandboxed, and fail with installation guidance when the backend is absent.
 //! They do not install/launch a daemon or modify targets. gdb_probe disables startup/auto-load files,
-//! runs under the same sandbox with timeout/output/cancellation limits, and labels its observation as
-//! debugger output rather than an independent privilege/success oracle. Backends use descriptor-hashed
+//! runs under the same sandbox with timeout/output/memory/cancellation limits, and labels its observation as
+//! debugger output rather than an independent privilege/success oracle. Subprocess environments strip
+//! interpreter/loader hooks and ambient `{ASAN,UBSAN,MSAN,TSAN,LSAN}_OPTIONS` (`command_bounded`);
+//! callers such as `oracle::replay` may supply explicit clean-room sanitizer variables afterwards.
+//! Backends use descriptor-hashed
 //! staging outside actor write grants: `<session dir>/analysis/<random>/target`, the sandbox's
 //! `analysis_dir()`, which the session's commands can read (the backends open their input) and never write.
 //! Unconfined mode is explicitly labelled and never cached.
@@ -231,6 +234,7 @@ pub(crate) struct CommandOutcome {
     pub ended: crate::proc::Ended,
     pub completed: bool,
     pub stop_reason: Option<&'static str>,
+    pub memory_limit_fact: Option<String>,
     pub written: u64,
 }
 impl CommandOutcome {
@@ -262,6 +266,10 @@ impl CommandOutcome {
             _ => {}
         }
         let mut more = Vec::new();
+        if let Some(fact) = &self.memory_limit_fact {
+            more.push(fact.clone());
+            crate::add_limit(&mut meta, "memory limit");
+        }
         if let Some(why) = self.stop_reason {
             more.push(format!(
                 "analysis stopped: {why}; partial output is stored and does not establish a completed run"
@@ -296,13 +304,23 @@ pub(crate) async fn command_bounded(
     seconds: u64,
     ceiling: u64,
 ) -> Result<CommandOutcome, String> {
+    command_bounded_with_env(ctx, script, seconds, ceiling, &[]).await
+}
+
+pub(crate) async fn command_bounded_with_env(
+    ctx: &ToolCtx,
+    script: String,
+    seconds: u64,
+    ceiling: u64,
+    trusted_env: &[(&str, &str)],
+) -> Result<CommandOutcome, String> {
     use crate::proc::{self, Spawn, WaitEnd};
     let (_, out_path, exit_path) = ctx.jobs.allocate().await.map_err(|e| e.to_string())?;
     let parent = std::env::vars().collect();
     let mut env = ctx.sandbox.env(&parent);
     env.extend(ctx.env.iter().map(|(k, v)| (k.clone(), v.clone())));
-    // Trusted analysis/oracle launchers must not source actor-controlled interpreter hooks,
-    // even when the operator's general shell environment forwards them for ordinary bash calls.
+    // Trusted analysis/oracle launchers must not source actor-controlled interpreter hooks or
+    // ambient sanitizer flags, even when the operator's shell environment forwards them.
     env.retain(|key, _| {
         let key = key.to_ascii_uppercase();
         ![
@@ -325,15 +343,24 @@ pub(crate) async fn command_bounded(
             "_JAVA_OPTIONS",
             "CLASSPATH",
             "DOTNET_STARTUP_HOOKS",
+            "ASAN_OPTIONS",
+            "UBSAN_OPTIONS",
+            "MSAN_OPTIONS",
+            "TSAN_OPTIONS",
+            "LSAN_OPTIONS",
         ]
         .contains(&key.as_str())
             && !key.starts_with("BASH_FUNC_")
             && !key.starts_with("LD_")
             && !key.starts_with("DYLD_")
     });
+    for (k, v) in trusted_env {
+        env.insert((*k).to_string(), (*v).to_string());
+    }
     let spec = Spawn { script, cwd: ctx.workspace.clone(), env, out_path, exit_path };
     let mut running =
         proc::spawn(&ctx.sandbox, &spec).map_err(|e| format!("The analysis command did not start: {e}."))?;
+    running.set_max_memory_bytes(ctx.jobs.max_memory_bytes());
     let limit = ctx.cfg.max_output_bytes.min(2_000_000);
     let wait = running.wait(&ctx.cancel, Some(Duration::from_secs(seconds.clamp(1, ceiling.max(1)))), limit).await;
     let background = matches!(wait, WaitEnd::Ended(_)) && running.group_alive();
@@ -342,10 +369,15 @@ pub(crate) async fn command_bounded(
         _ => running.terminate_within(Duration::from_secs(1), limit).await,
     };
     let(bytes,written)=running.read_output_capped(limit).map_err(|e|format!("Analysis ran but its output could not be read: {e}. Run the analysis again. What it wrote is left for the operator in {}, which commands and file tools cannot read.",spec.out_path.display()))?;
+    let mut memory_limit_fact = None;
     let mut reason = match wait {
         WaitEnd::Cancelled => Some("cancelled"),
         WaitEnd::Deadline => Some("timeout"),
         WaitEnd::TooMuchOutput => Some("output limit"),
+        WaitEnd::TooMuchMemory { measured_bytes, limit_bytes } => {
+            memory_limit_fact = Some(proc::memory_limit_fact(measured_bytes, limit_bytes));
+            Some("memory limit")
+        }
         _ if background => Some("leader left background processes"),
         _ => None,
     };
@@ -355,7 +387,7 @@ pub(crate) async fn command_bounded(
     for p in [&spec.out_path, &spec.exit_path, &proc::pid_path(&spec.out_path)] {
         let _ = std::fs::remove_file(p);
     }
-    Ok(CommandOutcome { bytes, ended, completed: reason.is_none(), stop_reason: reason, written })
+    Ok(CommandOutcome { bytes, ended, completed: reason.is_none(), stop_reason: reason, memory_limit_fact, written })
 }
 
 /// Backends reopen this actor-unwritable copy, not the mutable workspace path hashed earlier.
@@ -421,6 +453,7 @@ async fn rizin(ctx: &ToolCtx, input: &BackendInput, hash: &str, query: &str) -> 
                 ended: crate::proc::Ended::Exit(0),
                 completed: true,
                 stop_reason: None,
+                memory_limit_fact: None,
             });
         }
     }
@@ -885,6 +918,7 @@ mod tests {
             ended: crate::proc::Ended::Exit(0),
             completed: true,
             stop_reason: None,
+            memory_limit_fact: None,
         };
         let output = limited_backend_view(&env.ctx, result.into_tool_output("backend"), &bytes);
         let record = crate::finalize(
@@ -913,6 +947,7 @@ mod tests {
             ended: crate::proc::Ended::Exit(0),
             completed: true,
             stop_reason: None,
+            memory_limit_fact: None,
         };
         let output = limited_backend_view(&env.ctx, result.into_tool_output("backend"), &bytes);
         let Body::ProducedView { blob, text, shown } = &output.body else { panic!("not a produced view") };
@@ -935,6 +970,7 @@ mod tests {
             ended: crate::proc::Ended::Exit(2),
             completed: true,
             stop_reason: None,
+            memory_limit_fact: None,
             written: 14,
         };
         let output = xref_failure(
@@ -973,6 +1009,7 @@ mod tests {
             ended: crate::proc::Ended::Exit(0),
             completed: true,
             stop_reason: None,
+            memory_limit_fact: None,
         };
         let output = limited_backend_view(&env.ctx, result.into_tool_output("backend"), &bytes);
         let record = crate::finalize(
@@ -991,6 +1028,7 @@ mod tests {
             ended: crate::proc::Ended::Signal(15),
             completed: false,
             stop_reason: Some("cancelled"),
+            memory_limit_fact: None,
             written: 7,
         };
         assert_eq!(xref_failure(vec![], "target", Some(cancelled), "cancelled".into()).status, ToolStatus::Interrupted);
@@ -1183,5 +1221,25 @@ mod tests {
         let r = env.call("bin_survey", json!({"path": path})).await;
         assert_eq!(r.status, ToolStatus::Error, "{}", r.text);
         assert_eq!(grade(&r), None);
+    }
+
+    #[tokio::test]
+    async fn command_bounded_strips_ambient_sanitizer_options() {
+        let mut env = crate::testutil::env();
+        let mut vars = (*env.ctx.env).clone();
+        for k in ["ASAN_OPTIONS", "UBSAN_OPTIONS", "MSAN_OPTIONS", "TSAN_OPTIONS", "LSAN_OPTIONS"] {
+            vars.insert(k.to_string(), "halt_on_error=0:log_path=/tmp/bad".to_string());
+        }
+        env.ctx.env = std::sync::Arc::new(vars);
+        let out = command_bounded(
+            &env.ctx,
+            "printf 'A=%s|U=%s|M=%s|T=%s|L=%s\\n' \"$ASAN_OPTIONS\" \"$UBSAN_OPTIONS\" \"$MSAN_OPTIONS\" \"$TSAN_OPTIONS\" \"$LSAN_OPTIONS\"".into(),
+            5,
+            5,
+        )
+        .await
+        .unwrap();
+        assert!(out.success());
+        assert_eq!(String::from_utf8_lossy(&out.bytes), "A=|U=|M=|T=|L=\n");
     }
 }

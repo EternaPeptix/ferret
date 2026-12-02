@@ -32,6 +32,21 @@ struct Connection: Codable, Identifiable, Equatable, Sendable {
             return u.isEmpty ? "(unnamed)" : u
         }
     }
+
+    /// True when two connections describe the same transport and token source (ignoring `id` and `name`).
+    func hasSameTransport(as other: Connection) -> Bool {
+        guard mode == other.mode else { return false }
+        switch mode {
+        case .sshTunnel:
+            return sshHost.trimmingCharacters(in: .whitespaces) == other.sshHost.trimmingCharacters(in: .whitespaces)
+                && remotePort == other.remotePort
+                && tokenSource == other.tokenSource
+        case .direct:
+            let a = ConnectionStore.normalizedBaseURL(baseURL) ?? baseURL.trimmingCharacters(in: .whitespacesAndNewlines)
+            let b = ConnectionStore.normalizedBaseURL(other.baseURL) ?? other.baseURL.trimmingCharacters(in: .whitespacesAndNewlines)
+            return a == b && tokenSource == other.tokenSource
+        }
+    }
 }
 
 /// Load/save the connection list and the per-connection token.
@@ -305,7 +320,117 @@ enum ConnectionStore {
         return nil
     }
 
-    #if DEBUG
+    /// Read-only snapshot of an existing `~/.ferret` installation when `ferretd` is not currently running.
+    struct StoppedLocalHomeInfo: Equatable, Sendable {
+        var homeURL: URL
+        var logURL: URL?
+        var logTail: String
+        var hasToken: Bool
+    }
+
+    static let logTailMaxLines = 15
+    static let logTailMaxBytes = 1_048_576
+
+    /// Strip ANSI CSI/OSC sequences and terminal control/format scalars (keeping `\n` and `\t`) without
+    /// modifying the log file on disk.
+    static func stripLogControls(_ data: Data) -> String {
+        let text = String(decoding: data, as: UTF8.self)
+        let scalars = Array(text.unicodeScalars)
+        var out = String.UnicodeScalarView()
+        out.reserveCapacity(scalars.count)
+        var i = 0
+        while i < scalars.count {
+            let s = scalars[i]
+            if s.value == 0x1B {
+                i += 1
+                guard i < scalars.count else { break }
+                let kind = scalars[i].value
+                if kind == 0x5B { // '[' CSI ... '@'..='~'
+                    i += 1
+                    while i < scalars.count {
+                        let c = scalars[i].value
+                        i += 1
+                        if (0x40...0x7E).contains(c) { break }
+                    }
+                } else if kind == 0x5D { // ']' OSC ... BEL or ESC '\'
+                    i += 1
+                    var sawEsc = false
+                    while i < scalars.count {
+                        let c = scalars[i].value
+                        i += 1
+                        if c == 0x07 || (sawEsc && c == 0x5C) { break }
+                        sawEsc = (c == 0x1B)
+                    }
+                } else {
+                    i += 1
+                }
+            } else if s.value == 0x0D {
+                i += 1
+            } else if s.value == 0x0A || s.value == 0x09 {
+                out.append(s)
+                i += 1
+            } else {
+                switch s.properties.generalCategory {
+                case .control, .format, .lineSeparator, .paragraphSeparator:
+                    break
+                default:
+                    out.append(s)
+                }
+                i += 1
+            }
+        }
+        return String(out)
+    }
+
+    /// Reads up to `maxBytes` from the end of `url`, strips ANSI/control sequences, and returns the last
+    /// `maxLines` lines. Never throws.
+    static func readLogTail(at url: URL,
+                            maxLines: Int = logTailMaxLines,
+                            maxBytes: Int = logTailMaxBytes) -> String {
+        guard maxLines > 0, maxBytes > 0,
+              let fh = try? FileHandle(forReadingFrom: url) else { return "" }
+        defer { try? fh.close() }
+        let total = (try? fh.seekToEnd()) ?? 0
+        let startOffset = total > UInt64(maxBytes) ? total - UInt64(maxBytes) : 0
+        try? fh.seek(toOffset: startOffset)
+        guard let chunk = try? fh.readToEnd(), !chunk.isEmpty else { return "" }
+        var plain = stripLogControls(chunk)
+        if plain.hasSuffix("\n") { plain.removeLast() }
+        if plain.isEmpty { return "" }
+        let lines = plain.split(separator: "\n", omittingEmptySubsequences: false)
+        return lines.suffix(maxLines).joined(separator: "\n")
+    }
+
+    /// Detects an existing local `~/.ferret` home (or launchd plist) when the daemon is stopped/crashed,
+    /// returning a strictly read-only summary with the last 15 ANSI-stripped lines of `logs/ferretd.log`.
+    static func stoppedLocalHome(_ home: URL = ferretHome,
+                                 launchAgentsDir: URL? = nil) -> StoppedLocalHomeInfo? {
+        let fm = FileManager.default
+        let markers = [
+            home.appendingPathComponent("config.toml").path,
+            home.appendingPathComponent("token").path,
+            home.appendingPathComponent("daemon.json").path,
+            home.appendingPathComponent("logs/ferretd.log").path,
+        ]
+        let launchDir = launchAgentsDir
+            ?? URL(fileURLWithPath: NSHomeDirectory(), isDirectory: true).appendingPathComponent("Library/LaunchAgents", isDirectory: true)
+        let plistPath = launchDir.appendingPathComponent("dev.ferret.daemon.plist").path
+        let checkPlist = launchAgentsDir != nil || ProcessInfo.processInfo.environment["FERRET_HOME"] == nil
+        let foundMarker = markers.contains(where: { fm.fileExists(atPath: $0) })
+            || (checkPlist && fm.fileExists(atPath: plistPath))
+        guard foundMarker else { return nil }
+        let logCandidate = home.appendingPathComponent("logs/ferretd.log")
+        let hasLog = fm.isReadableFile(atPath: logCandidate.path)
+        let tail = hasLog ? readLogTail(at: logCandidate) : ""
+        let hasToken = fm.isReadableFile(atPath: home.appendingPathComponent("token").path)
+        return StoppedLocalHomeInfo(
+            homeURL: home,
+            logURL: hasLog ? logCandidate : nil,
+            logTail: tail,
+            hasToken: hasToken
+        )
+    }
+
     static func selfCheck() -> [String] {
         var f: [String] = []
         func chk(_ c: Bool, _ m: String) { if !c { f.append("ConnectionStore: " + m) } }
@@ -371,7 +496,35 @@ enum ConnectionStore {
         chk(FileManager.default.fileExists(atPath: backupURL.path), "corrupt backup not created")
         let backupMode = (try? FileManager.default.attributesOfItem(atPath: backupURL.path)[.posixPermissions] as? NSNumber)?.intValue
         chk(backupMode == 0o600, "corrupt backup mode not 0600: \(String(describing: backupMode))")
+
+        // Transport equality (rename-only vs endpoint/auth edits).
+        let baseConn = Connection(name: "studio", mode: .sshTunnel, sshHost: "studio", remotePort: 7878, tokenSource: .fetchOverSsh)
+        var renamedConn = baseConn; renamedConn.name = "prod-studio"
+        chk(baseConn.hasSameTransport(as: renamedConn), "rename-only changed transport equality")
+        var diffHost = baseConn; diffHost.sshHost = "other"
+        chk(!baseConn.hasSameTransport(as: diffHost), "different sshHost treated as same transport")
+        var diffPort = baseConn; diffPort.remotePort = 7979
+        chk(!baseConn.hasSameTransport(as: diffPort), "different port treated as same transport")
+        var diffMode = baseConn; diffMode.mode = .direct
+        chk(!baseConn.hasSameTransport(as: diffMode), "different mode treated as same transport")
+
+        // Stopped ~/.ferret home detection & ANSI-stripped 15-line log tail.
+        let emptyHome = tmpDir.appendingPathComponent("empty-home", isDirectory: true)
+        let emptyLA = tmpDir.appendingPathComponent("empty-la", isDirectory: true)
+        try? FileManager.default.createDirectory(at: emptyHome, withIntermediateDirectories: true)
+        try? FileManager.default.createDirectory(at: emptyLA, withIntermediateDirectories: true)
+        chk(stoppedLocalHome(emptyHome, launchAgentsDir: emptyLA) == nil, "empty home falsely detected as stopped ferret home")
+        let logsDir = tmpDir.appendingPathComponent("logs", isDirectory: true)
+        try? FileManager.default.createDirectory(at: logsDir, withIntermediateDirectories: true)
+        let logURL = logsDir.appendingPathComponent("ferretd.log")
+        let rawLines = (1...20).map { i in "\u{001B}[32mINFO\u{001B}[0m \u{001B}]8;;https://example.test\u{0007}line-\(i)\u{001B}]8;;\u{0007}\u{202E}" }
+            .joined(separator: "\r\n") + "\r\n"
+        try? Data(rawLines.utf8).write(to: logURL)
+        let stopped = stoppedLocalHome(tmpDir, launchAgentsDir: emptyLA)
+        chk(stopped != nil && stopped?.hasToken == true && stopped?.logURL == logURL, "stoppedLocalHome failed to detect home + log")
+        let tailLines = (stopped?.logTail ?? "").split(separator: "\n", omittingEmptySubsequences: false)
+        chk(tailLines.count == 15 && tailLines.first == "INFO line-6" && tailLines.last == "INFO line-20",
+            "readLogTail expected lines 6..20 stripped of ANSI/OSC/bidi, got: \(stopped?.logTail ?? "")")
         return f
     }
-    #endif
 }

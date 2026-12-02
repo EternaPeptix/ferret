@@ -12,11 +12,17 @@
 //! ## `Assembler`
 //! `push(payload)` takes one `data:` payload:
 //! - `[DONE]` → marks the stream done;
-//! - otherwise JSON. An object with an `error` member → `Err(AssembleError::Server(message))`.
-//!   Unparseable JSON → `Err(AssembleError::Malformed(..))`.
-//! - `choices[0].delta.content` (string) → appended to `text`, emits `StreamEvent::Text`;
+//! - otherwise JSON. An object with a non-null `error` member or bare `"object": "error"` →
+//!   `Err(AssembleError::Server(message))` (preserving the chunk in `last_error()` for structured
+//!   classification). Unparseable JSON → `Err(AssembleError::Malformed(..))`.
+//! - `choices[0].delta.content`: a string → appended to `text`, emits `StreamEvent::Text`; an array
+//!   of typed blocks → `"text"` / `"output_text"` blocks append their `"text"` to `text` (`Text`), and
+//!   `"thinking"` / `"reasoning"` / `"reasoning_content"` blocks append their `"thinking"`,
+//!   `"reasoning"`, `"reasoning_content"`, or `"text"` (string or array of text parts) to `reasoning`
+//!   (`Reasoning`);
 //! - `choices[0].delta.reasoning` or `.reasoning_content` (string; whichever is present, and if both
-//!   are present and equal only one is taken) → appended to `reasoning`, emits `Reasoning`;
+//!   are present and equal — or equal to reasoning already emitted by `delta.content` blocks on the
+//!   same chunk — only one is taken) → appended to `reasoning`, emits `Reasoning`;
 //! - `choices[0].delta.tool_calls[]`: each element has `index` (default: position in the array);
 //!   the first element seen for an index creates the call (`id`, `function.name`); every
 //!   `function.arguments` string is appended. `function.name` arriving in several pieces is
@@ -255,7 +261,9 @@ fn count(v: Option<&Value>) -> u64 {
 fn error_message(e: &Value) -> String {
     match e {
         Value::String(s) => s.clone(),
-        Value::Object(_) => str_member(e, "message").map_or_else(|| e.to_string(), str::to_string),
+        Value::Object(_) => {
+            str_member(e, "message").or_else(|| str_member(e, "detail")).map_or_else(|| e.to_string(), str::to_string)
+        }
         other => other.to_string(),
     }
 }
@@ -756,24 +764,37 @@ impl Assembler {
 
     /// Apply one data payload; returns the events it produced, in order.
     pub fn push(&mut self, payload: &str) -> Result<Vec<StreamEvent>, AssembleError> {
+        self.push_with_progress(payload).map(|(events, _)| events)
+    }
+
+    /// As [`Assembler::push`], also reporting whether the payload carried stream progress (a non-empty
+    /// [`StreamEvent`], a `finish_reason`, or a `usage` object).
+    pub(crate) fn push_with_progress(&mut self, payload: &str) -> Result<(Vec<StreamEvent>, bool), AssembleError> {
         if payload.trim() == "[DONE]" {
             self.done = true;
-            return Ok(Vec::new());
+            return Ok((Vec::new(), false));
         }
         let v: Value = serde_json::from_str(payload).map_err(|e| AssembleError::Malformed(e.to_string()))?;
         if !v.is_object() {
             return Err(AssembleError::Malformed("the chunk is not a JSON object".into()));
         }
-        if let Some(e) = v.get("error") {
+        if let Some(e) = v.get("error").filter(|e| !e.is_null()) {
             self.last_error = Some(v.clone());
             return Err(AssembleError::Server(error_message(e)));
         }
+        if str_member(&v, "object").is_some_and(|o| o.eq_ignore_ascii_case("error")) {
+            let msg = error_message(&v);
+            self.last_error = Some(v);
+            return Err(AssembleError::Server(msg));
+        }
         let mut events = Vec::new();
+        let mut saw_finish = false;
         if let Some(choice) = v.get("choices").and_then(|c| c.get(0)) {
             if let Some(delta) = choice.get("delta") {
                 self.apply_delta(delta, &mut events)?;
             }
             if let Some(reason) = choice.get("finish_reason").and_then(Value::as_str).filter(|r| !r.is_empty()) {
+                saw_finish = true;
                 self.finish = Some(match reason {
                     "tool_calls" | "function_call" => FinishReason::ToolCalls,
                     "length" => FinishReason::Length,
@@ -781,7 +802,9 @@ impl Assembler {
                 });
             }
         }
+        let mut saw_usage = false;
         if let Some(u) = v.get("usage").filter(|u| u.is_object()) {
+            saw_usage = true;
             self.usage = Usage {
                 prompt_tokens: count(u.get("prompt_tokens")),
                 cached_tokens: count(u.get("prompt_tokens_details").and_then(|d| d.get("cached_tokens"))),
@@ -789,22 +812,78 @@ impl Assembler {
                 reasoning_tokens: count(u.get("completion_tokens_details").and_then(|d| d.get("reasoning_tokens"))),
             };
         }
-        Ok(events)
+        let progressed = !events.is_empty() || saw_finish || saw_usage;
+        Ok((events, progressed))
+    }
+
+    fn push_text(&mut self, s: &str, events: &mut Vec<StreamEvent>) -> Result<(), AssembleError> {
+        if s.is_empty() {
+            return Ok(());
+        }
+        grow(self.text.len(), s.len(), "the response content")?;
+        self.text.push_str(s);
+        events.push(StreamEvent::Text(s.to_string()));
+        Ok(())
+    }
+
+    fn push_reasoning(&mut self, s: &str, events: &mut Vec<StreamEvent>) -> Result<(), AssembleError> {
+        if s.is_empty() {
+            return Ok(());
+        }
+        grow(self.reasoning.len(), s.len(), "the response reasoning")?;
+        self.reasoning.push_str(s);
+        events.push(StreamEvent::Reasoning(s.to_string()));
+        Ok(())
     }
 
     fn apply_delta(&mut self, delta: &Value, events: &mut Vec<StreamEvent>) -> Result<(), AssembleError> {
-        if let Some(s) = str_member(delta, "content").filter(|s| !s.is_empty()) {
-            grow(self.text.len(), s.len(), "the response content")?;
-            self.text.push_str(s);
-            events.push(StreamEvent::Text(s.to_string()));
+        let mut block_reasoning = String::new();
+        match delta.get("content") {
+            Some(Value::String(s)) => self.push_text(s, events)?,
+            Some(Value::Array(blocks)) => {
+                for block in blocks {
+                    match str_member(block, "type") {
+                        Some("text" | "output_text") => {
+                            if let Some(t) = str_member(block, "text") {
+                                self.push_text(t, events)?;
+                            }
+                        }
+                        Some("thinking" | "reasoning" | "reasoning_content") => {
+                            let val = block
+                                .get("thinking")
+                                .or_else(|| block.get("reasoning"))
+                                .or_else(|| block.get("reasoning_content"))
+                                .or_else(|| block.get("text"));
+                            match val {
+                                Some(Value::String(t)) => {
+                                    self.push_reasoning(t, events)?;
+                                    block_reasoning.push_str(t);
+                                }
+                                Some(Value::Array(parts)) => {
+                                    for part in parts {
+                                        if let Some(t) = part.as_str().or_else(|| str_member(part, "text")) {
+                                            self.push_reasoning(t, events)?;
+                                            block_reasoning.push_str(t);
+                                        }
+                                    }
+                                }
+                                _ => {}
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            _ => {}
         }
         let a = str_member(delta, "reasoning");
         let b = str_member(delta, "reasoning_content");
         let pieces: &[Option<&str>] = if a.is_some() && a == b { &[a] } else { &[a, b] };
         for s in pieces.iter().flatten().filter(|s| !s.is_empty()) {
-            grow(self.reasoning.len(), s.len(), "the response reasoning")?;
-            self.reasoning.push_str(s);
-            events.push(StreamEvent::Reasoning((*s).to_string()));
+            if !block_reasoning.is_empty() && *s == block_reasoning {
+                continue;
+            }
+            self.push_reasoning(s, events)?;
         }
         let Some(calls) = delta.get("tool_calls").and_then(Value::as_array) else { return Ok(()) };
         for (pos, tc) in calls.iter().enumerate() {
@@ -1763,5 +1842,77 @@ mod tests {
         let ids: std::collections::HashSet<String> =
             (0..50).map(|_| text_reply(leaked, r#""stop""#).tool_calls[0].call_id.as_str().to_string()).collect();
         assert_eq!(ids.len(), 50);
+    }
+
+    #[test]
+    fn bare_vllm_error_object_is_detected_and_preserved() {
+        let mut a = Assembler::new();
+        let err = a
+            .push(r#"{"object":"error","message":"This model's maximum context length is 8192 tokens.","type":"BadRequestError","param":null,"code":400}"#)
+            .unwrap_err();
+        assert_eq!(err, AssembleError::Server("This model's maximum context length is 8192 tokens.".into()));
+        let raw = a.last_error().expect("stored bare error chunk");
+        assert_eq!(raw["object"], "error");
+        assert_eq!(raw["code"], 400);
+
+        // Null `error` member on an ordinary chunk is ignored.
+        let evs =
+            a.push(r#"{"choices":[{"index":0,"delta":{"content":"ok"},"finish_reason":null}],"error":null}"#).unwrap();
+        assert_eq!(evs, vec![StreamEvent::Text("ok".into())]);
+    }
+
+    #[test]
+    fn typed_content_blocks_accumulate_thinking_reasoning_and_text() {
+        let mut a = Assembler::new();
+        let mut evs = Vec::new();
+        evs.extend(
+            a.push(&chunk(
+                r#"{"content":[{"type":"thinking","thinking":"step 1; "},{"type":"thinking","thinking":[{"type":"text","text":"step 2; "}]},{"type":"reasoning","text":"step 3"},{"type":"text","text":"hello "}]}"#,
+                "null",
+            ))
+            .unwrap(),
+        );
+        // Duplicate top-level reasoning_content matching the block reasoning on the same chunk is not doubled.
+        evs.extend(
+            a.push(&chunk(
+                r#"{"content":[{"type":"reasoning","reasoning":"!"},{"type":"text","text":""},{"type":"output_text","text":"world"}],"reasoning_content":"!"}"#,
+                r#""stop""#,
+            ))
+            .unwrap(),
+        );
+        assert_eq!(
+            evs,
+            vec![
+                StreamEvent::Reasoning("step 1; ".into()),
+                StreamEvent::Reasoning("step 2; ".into()),
+                StreamEvent::Reasoning("step 3".into()),
+                StreamEvent::Text("hello ".into()),
+                StreamEvent::Reasoning("!".into()),
+                StreamEvent::Text("world".into()),
+            ]
+        );
+        let c = a.finish().unwrap();
+        assert_eq!(c.reasoning, "step 1; step 2; step 3!");
+        assert_eq!(c.text, "hello world");
+    }
+
+    #[test]
+    fn push_with_progress_distinguishes_heartbeats_from_progress() {
+        let mut a = Assembler::new();
+        assert_eq!(
+            a.push_with_progress(&chunk(r#"{"role":"assistant","content":""}"#, "null")).unwrap(),
+            (vec![], false)
+        );
+        assert_eq!(a.push_with_progress(r#"{"choices":[],"usage":null}"#).unwrap(), (vec![], false));
+        assert_eq!(
+            a.push_with_progress(&chunk(r#"{"content":"x"}"#, "null")).unwrap(),
+            (vec![StreamEvent::Text("x".into())], true)
+        );
+        assert_eq!(a.push_with_progress(&chunk("{}", r#""stop""#)).unwrap(), (vec![], true));
+        assert_eq!(
+            a.push_with_progress(r#"{"choices":[],"usage":{"prompt_tokens":4,"completion_tokens":1}}"#).unwrap(),
+            (vec![], true)
+        );
+        assert_eq!(a.push_with_progress("[DONE]").unwrap(), (vec![], false));
     }
 }

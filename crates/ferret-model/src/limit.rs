@@ -9,18 +9,24 @@
 //! - A waiter whose `cancel` token fires leaves the queue and gets `None`; a slot is never lost when
 //!   a waiter is cancelled or its future is dropped at any point (including after it was chosen but
 //!   before it resumed).
-//! - `waited_ms` on the permit is how long the caller waited.
+//! - `waited_ms` on the permit is how long the caller waited (including any cooldown wait).
+//! - `note_cooldown(duration)` sets or monotonically extends a shared `cooldown_until` deadline. A
+//!   waiter that has been granted a slot sleeps until `cooldown_until` before `acquire` returns
+//!   `Some(Permit)`; cancelling or dropping its future during that sleep releases the slot cleanly and
+//!   wakes the next waiter in priority order.
 //! - `in_use()` / `waiting()` report current counts; `capacity()` the limit. `set_capacity` may raise
 //!   or lower the limit at any time (lowering takes effect as holders release).
 //!
 //! Tests required: never more than N concurrent holders under 200 tasks; priority order; FIFO within
 //! a priority; cancellation while waiting; dropping a pending acquire future does not leak a slot;
-//! `set_capacity` up and down.
+//! `set_capacity` up and down; cooldown delays granted permits, extends monotonically, counts in
+//! `waited_ms`, and releases the slot cleanly when cancelled or dropped.
 
 use std::cmp::Reverse;
 use std::collections::BTreeMap;
+use std::fmt;
 use std::sync::{Arc, Mutex, MutexGuard};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 use tokio::sync::Notify;
 use tokio_util::sync::CancellationToken;
 
@@ -39,6 +45,18 @@ pub struct Limiter {
     inner: Arc<Inner>,
 }
 
+impl fmt::Debug for Limiter {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let st = self.inner.lock();
+        let waiting = st.queue.values().filter(|w| !w.granted).count();
+        f.debug_struct("Limiter")
+            .field("capacity", &st.capacity)
+            .field("in_use", &st.in_use)
+            .field("waiting", &waiting)
+            .finish()
+    }
+}
+
 /// Queue order: highest priority first, then arrival order.
 type Key = (Reverse<Priority>, u64);
 
@@ -54,6 +72,7 @@ struct State {
     in_use: u32,
     next_seq: u64,
     queue: BTreeMap<Key, Waiter>,
+    cooldown_until: Option<Instant>,
 }
 
 impl State {
@@ -143,21 +162,55 @@ impl Limiter {
         // runs the ticket's Drop, which undoes the queue entry and any slot handed to it.
         let mut ticket = Ticket { inner: self.inner.clone(), key, armed: true };
         loop {
-            {
+            let sleep_until = {
                 let mut st = self.inner.lock();
                 if st.queue.get(&key).is_some_and(|w| w.granted) {
-                    st.queue.remove(&key);
-                    ticket.armed = false;
-                    drop(st);
-                    let waited_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
-                    return Some(Permit { waited_ms, _inner: self.inner.clone() });
+                    let now = Instant::now();
+                    match st.cooldown_until {
+                        Some(until) if until > now => Some(until),
+                        _ => {
+                            st.cooldown_until = None;
+                            st.queue.remove(&key);
+                            ticket.armed = false;
+                            drop(st);
+                            let waited_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+                            return Some(Permit { waited_ms, _inner: self.inner.clone() });
+                        }
+                    }
+                } else {
+                    None
+                }
+            };
+            if let Some(until) = sleep_until {
+                tokio::select! {
+                    biased;
+                    _ = cancel.cancelled() => return None,
+                    _ = tokio::time::sleep_until(tokio::time::Instant::from_std(until)) => {}
+                }
+            } else {
+                tokio::select! {
+                    biased;
+                    _ = cancel.cancelled() => return None,
+                    _ = wake.notified() => {}
                 }
             }
-            tokio::select! {
-                _ = wake.notified() => {}
-                _ = cancel.cancelled() => return None,
-            }
         }
+    }
+
+    /// Extends the profile cooldown monotonically: granted waiters sleep until at least `now + duration`
+    /// before `acquire` returns `Some(Permit)`.
+    pub fn note_cooldown(&self, duration: Duration) {
+        if duration.is_zero() {
+            return;
+        }
+        let Some(until) = Instant::now().checked_add(duration) else {
+            return;
+        };
+        let mut st = self.inner.lock();
+        st.cooldown_until = Some(match st.cooldown_until {
+            Some(prev) if prev > until => prev,
+            _ => until,
+        });
     }
 
     pub fn capacity(&self) -> u32 {
@@ -467,5 +520,72 @@ mod tests {
         let f = l.acquire(Priority::Lead, &c);
         assert_send(&f);
         drop(f);
+    }
+
+    #[tokio::test]
+    async fn cooldown_delays_granted_permit_and_counts_in_waited_ms() {
+        let l = Limiter::new(2);
+        l.note_cooldown(Duration::from_millis(70));
+        // A shorter cooldown never shortens an active longer deadline.
+        l.note_cooldown(Duration::from_millis(10));
+        let began = Instant::now();
+        let p = l.acquire(Priority::Lead, &never()).await.unwrap();
+        assert!(began.elapsed() >= Duration::from_millis(60), "{:?}", began.elapsed());
+        assert!(p.waited_ms >= 55, "waited_ms={}", p.waited_ms);
+        drop(p);
+        // Once expired, subsequent acquires return immediately.
+        let began2 = Instant::now();
+        let p2 = l.acquire(Priority::Child, &never()).await.unwrap();
+        assert!(began2.elapsed() < Duration::from_millis(25));
+        drop(p2);
+    }
+
+    #[tokio::test]
+    async fn cancel_or_drop_during_cooldown_releases_slot_to_highest_priority_waiter() {
+        let l = Limiter::new(1);
+        l.note_cooldown(Duration::from_millis(120));
+
+        // First waiter gets granted the slot and enters cooldown sleep, then is cancelled.
+        let c1 = CancellationToken::new();
+        let (l1, c1_clone) = (l.clone(), c1.clone());
+        let first = tokio::spawn(async move { l1.acquire(Priority::Child, &c1_clone).await });
+        settle().await;
+        assert_eq!((l.in_use(), l.waiting()), (1, 0));
+
+        // Enqueue a Child and then a Lead behind the cooling-down slot.
+        let order = Arc::new(Mutex::new(Vec::new()));
+        let (l_child, ord_child) = (l.clone(), order.clone());
+        let child = tokio::spawn(async move {
+            let p = l_child.acquire(Priority::Child, &never()).await;
+            ord_child.lock().unwrap_or_else(|e| e.into_inner()).push("child");
+            drop(p);
+        });
+        settle().await;
+        let (l_lead, ord_lead) = (l.clone(), order.clone());
+        let lead = tokio::spawn(async move {
+            let p = l_lead.acquire(Priority::Lead, &never()).await;
+            ord_lead.lock().unwrap_or_else(|e| e.into_inner()).push("lead");
+            drop(p);
+        });
+        settle().await;
+        assert_eq!((l.in_use(), l.waiting()), (1, 2));
+
+        // Cancelling the granted waiter during cooldown frees the slot for `lead` ahead of `child`.
+        c1.cancel();
+        assert!(first.await.unwrap().is_none());
+        lead.await.unwrap();
+        child.await.unwrap();
+        assert_eq!(*order.lock().unwrap_or_else(|e| e.into_inner()), vec!["lead", "child"]);
+        assert_eq!((l.in_use(), l.waiting()), (0, 0));
+
+        // Dropping a future mid-cooldown also leaks no slot.
+        l.note_cooldown(Duration::from_millis(200));
+        {
+            let c = never();
+            let mut fut = Box::pin(l.acquire(Priority::Lead, &c));
+            assert!(tokio::time::timeout(Duration::from_millis(10), fut.as_mut()).await.is_err());
+            assert_eq!(l.in_use(), 1);
+        }
+        assert_eq!((l.in_use(), l.waiting()), (0, 0));
     }
 }

@@ -32,6 +32,8 @@ const S = {
   statusError: null,
   showArchived: false,
   expanded: new Set(),
+  expandedWorkspaces: new Set(),
+  expandedEnded: new Set(),
   latest: new Map(),
   drafts: C.createDraftStore(),
   sending: new Set(),
@@ -43,7 +45,7 @@ const S = {
   notes: { pending: [], shown: new Map(), timer: 0 },
   requests: { ledger: 0, window: 0, net: 0, inbox: 0, status: 0, models: 0, mcp: 0, exch: 0, target: 0, creds: 0, formCreds: 0, packs: 0, noise: 0, rewrites: 0 },
   exch: { session: null, list: [], error: null, loaded: false }, // the open mission's captured exchanges (C1), from the daemon
-  exFilter: { host: "all", status: "all" },
+  exFilter: { host: "all", status: "all", method: "all", principal: "all", has_signal: false, path: "" },
   exview: null, // the exchange open in its viewer
   formCreds: [], // profile names of the new-mission form's chosen target; empty hides the select
   targets: { supported: null, list: [], error: null }, // null until asked; false when the daemon has no targets (404)
@@ -90,11 +92,15 @@ const S = {
   goalOpen: false,
   runTimer: 0,
   claimFilter: "all", // which claims the Evidence view lists
+  findingFilter: "active", // which structured findings the Evidence view lists
+  agentsView: "status", // "status" | "tree" in the Agents tab
   view: "empty", // empty | session | inbox | new
   openId: null,
   inspectorPref: false, // desktop inspector open preference across non-session routes
   childBlocker: null,
   newForm: { model: null, agentModel: null, pack: null, role: null },
+  newRoleModels: {}, // per-role model overrides on #/new
+  newGit: { seq: 0, path: "", git: null, timer: 0 }, // debounced git status for #f-workspace
   packs: C.fallbackPacks(), // GET /api/packs for the new-mission form (the core fallback until fetched, or for an older daemon)
   rec: null, // record store of the open session
   r: null, // what is rendered of it: {from, end, nodes, fresh}
@@ -212,11 +218,22 @@ function setDraft(key, text, origin) {
   }
 }
 
-/** Every `out:<hex>` in the text nodes under `root` becomes a button that opens that stored output. */
+/** Every `out:<hex>` in the text nodes under `root` becomes a button that opens that stored output.
+ *  Skips existing `button` and `a` subtrees so repeated calls are idempotent and never nest interactive controls. */
 function linkOutKeys(root) {
-  const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT);
+  if (!root) return root;
   const nodes = [];
-  for (let n = walker.nextNode(); n; n = walker.nextNode()) if (n.nodeValue.includes("out:")) nodes.push(n);
+  const walk = (node) => {
+    if (!node) return;
+    if (node.nodeType === 3) {
+      if (node.nodeValue && node.nodeValue.includes("out:")) nodes.push(node);
+      return;
+    }
+    const tag = node.tagName ? String(node.tagName).toUpperCase() : "";
+    if (tag === "BUTTON" || tag === "A") return;
+    for (const child of node.childNodes || []) walk(child);
+  };
+  walk(root);
   for (const node of nodes) {
     const parts = C.splitOutKeys(node.nodeValue);
     if (!parts.some((p) => p.key)) continue;
@@ -226,8 +243,9 @@ function linkOutKeys(root) {
 }
 
 function outKeyButton(key) {
-  const b = btn("out:" + key, "link mono keylink", (e) => openViewer(key, "Output out:" + key, null, {}, e.currentTarget));
-  b.title = "Open the stored output out:" + key;
+  const clean = String(key || "").replace(/^out:/, "");
+  const b = btn("out:" + clean, "link mono keylink", (e) => openViewer(clean, "Output out:" + clean, null, {}, e.currentTarget));
+  b.title = "Open the stored output out:" + clean;
   return b;
 }
 
@@ -243,12 +261,20 @@ function prose(text) {
   const inline = (target, parts) => {
     for (const part of parts) {
       if (part.type === "text") target.append(document.createTextNode(part.text));
-      else if (part.type === "a") {
-        const a = el("a", "", part.text);
-        a.href = part.href;
-        a.target = "_blank";
-        a.rel = "noopener noreferrer";
-        target.append(a);
+      else if (part.type === "link") {
+        // docs/UI.md: prose() never builds an external <a href>; render inert text + copyable host chip.
+        const wrap = el("span", "inert-link");
+        wrap.append(el("span", "inert-link-text", part.text));
+        const hostLabel = `[${part.host || "url"}]`;
+        const cb = copyButton(hostLabel, () => part.href, {
+          what: "URL",
+          text: true,
+          cls: "ghost inert-link-copy",
+          tip: `Copy URL: ${part.href}`,
+        });
+        cb.setAttribute("aria-label", `Copy URL for ${part.text} (${part.host || "external"})`);
+        wrap.append(document.createTextNode(" "), cb);
+        target.append(wrap);
       } else target.append(el(part.type, "", part.text));
     }
   };
@@ -296,7 +322,7 @@ function prose(text) {
       root.append(node);
     }
   }
-  return root;
+  return linkOutKeys(root);
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -310,7 +336,8 @@ let streamCtl = null;
 let streamStopped = false;
 let reconnectWake = null; // resolves the backoff wait in connect() immediately when asked
 let pendingLoginCode = null; // kept in memory if network failed during initial code redemption
-let authLostReason = ""; // "network" | "expired" | ""
+let pendingLoginNext = null; // optional SPA route from `#code=<hex>&next=/...`
+let authLostReason = ""; // "network" | "expired" | "forbidden" | ""
 
 function storedSecret() {
   try {
@@ -349,17 +376,26 @@ async function redeemCode(code) {
 
 /** Exchange the code in the fragment (if any) for a secret; true when the page has one. */
 async function signIn() {
-  const code = C.codeFromHash(location.hash) || pendingLoginCode;
+  const fromHash = C.loginFromHash(location.hash);
+  const code = (fromHash && fromHash.code) || pendingLoginCode;
+  if (fromHash && fromHash.next) pendingLoginNext = fromHash.next;
   authLostReason = "";
   if (code) {
     pendingLoginCode = code;
     try {
       const res = await redeemCode(code);
       // Only strip #code= once the daemon actually received the request (not on network failure).
-      if (C.codeFromHash(location.hash)) {
-        try { history.replaceState(null, "", location.pathname + location.search); } catch { /* ignore */ }
+      if (C.loginFromHash(location.hash)) {
+        const targetUrl = location.pathname + location.search + (res.ok && pendingLoginNext ? "#" + pendingLoginNext : "");
+        try { history.replaceState(null, "", targetUrl); } catch { /* ignore */ }
       }
-      if (!res.ok) {
+      if (res.ok) {
+        pendingLoginNext = null;
+      } else if (res.status === 403) {
+        pendingLoginCode = null;
+        authLostReason = "forbidden";
+        return false;
+      } else {
         pendingLoginCode = null;
         authLostReason = "expired";
       }
@@ -403,21 +439,30 @@ function showAuthOverlay(reason) {
   const overlay = $("auth-overlay");
   if (!overlay) {
     // Headless / fallback DOM without #auth-overlay: render the standalone sign-in card.
+    const isForbidden = reason === "forbidden";
     const card = add(el("main", "lost-card"),
-      el("h1", "", "This tab is not signed in"),
-      el("p", "", "Its sign-in lasts as long as the tab, and it has ended (or the daemon was restarted with a new token). Nothing in your missions changed."),
+      el("h1", "", isForbidden ? "Request blocked by Origin check (403)" : "This tab is not signed in"),
+      el("p", "", isForbidden
+        ? "The daemon refused this page's Origin or Host header (HTTP 403). Open the UI directly on 127.0.0.1 or localhost."
+        : "Its sign-in lasts as long as the tab, and it has ended (or the daemon was restarted with a new token). Nothing in your missions changed."),
       add(el("p", ""), document.createTextNode("Run "), el("code", "", "ferret open"), document.createTextNode(" in a terminal: it opens a signed-in page.")));
-    card.setAttribute("aria-label", C.LOST_TOKEN);
+    card.setAttribute("aria-label", isForbidden ? "Origin refused (403)" : C.LOST_TOKEN);
     document.body.replaceChildren(add(el("div", "lost-page"), card));
     return;
   }
+  const titleEl = $("auth-overlay-title");
   const reasonEl = $("auth-overlay-reason");
   const errEl = $("auth-overlay-error");
   if (errEl) { errEl.textContent = ""; errEl.hidden = true; }
+  if (titleEl) {
+    titleEl.textContent = reason === "forbidden" ? "Request blocked by Origin check (403)" : "This tab is not signed in";
+  }
   if (reasonEl) {
-    reasonEl.textContent = reason === "network"
-      ? "The daemon could not be reached while signing in. Your open view and unsaved drafts are kept; click Retry once the daemon is running, or paste a new login code."
-      : "Its sign-in lasts as long as the tab, and it has ended (or the daemon was restarted with a new token). Your open view and unsaved drafts are still here.";
+    reasonEl.textContent = reason === "forbidden"
+      ? "The daemon refused this page's Origin or Host header (HTTP 403). Open the UI directly on the daemon's loopback address (127.0.0.1 or localhost), or check any reverse proxy headers."
+      : reason === "network"
+        ? "The daemon could not be reached while signing in. Your open view and unsaved drafts are kept; click Retry once the daemon is running, or paste a new login code."
+        : "Its sign-in lasts as long as the tab, and it has ended (or the daemon was restarted with a new token). Your open view and unsaved drafts are still here.";
   }
   setAuthInert(true);
   overlay.hidden = false;
@@ -441,14 +486,21 @@ function hideAuthOverlay() {
   setAuthInert(false);
 }
 
-/** Non-destructive sign-out recovery: preserves #app, drafts, and view while still updating document.title for ferret-desk KVO. */
+/** Non-destructive sign-out recovery: preserves #app, drafts, and view.
+ *  HTTP 403 (`reason === "forbidden"`) is an Origin/Host refusal, NEVER a sign-out: it must NOT set
+ *  `document.title = "ferret · not signed in"` (which triggers ferret-desk KVO code-mint reload loops). */
 function lost(reason = authLostReason || "expired") {
   streamStopped = true;
   if (streamCtl) streamCtl.abort();
   if (reconnectWake) { const w = reconnectWake; reconnectWake = null; w(); }
-  keepSecret(null);
   S.connected = false;
   S.connectedSince = null;
+  if (reason === "forbidden") {
+    document.title = "ferret · origin refused";
+    showAuthOverlay("forbidden");
+    return;
+  }
+  keepSecret(null);
   // Critical contract with ferret-desk (WebPane.swift): KVO observes document.title === "ferret · not signed in"
   // to auto-mint a fresh login code without JS injection.
   document.title = "ferret · not signed in";
@@ -520,7 +572,15 @@ function wireAuthOverlay() {
     try {
       if (parsed.kind === "code" || parsed.kind === "code_or_token") {
         const res = await redeemCode(parsed.value);
-        if (res.ok) { await resumeAfterAuth(); return; }
+        if (res.ok) {
+          if (parsed.next) location.hash = "#" + parsed.next;
+          await resumeAfterAuth();
+          return;
+        }
+        if (res.status === 403) {
+          showErr("The daemon refused this Origin (HTTP 403). Open the UI directly on 127.0.0.1 or localhost.");
+          return;
+        }
         if (parsed.kind === "code_or_token" && await testBearer(parsed.value)) {
           keepSecret(parsed.value);
           await resumeAfterAuth();
@@ -528,9 +588,14 @@ function wireAuthOverlay() {
         }
         showErr(res.status === 401 ? "That login code was rejected or already used. Run `ferret open` for a fresh one." : C.errorSentence(res.status, res.text));
       } else {
-        if (await testBearer(parsed.value)) {
+        const probe = await fetch("/api/status", { credentials: "omit", headers: { Authorization: "Bearer " + parsed.value } });
+        if (probe.ok) {
           keepSecret(parsed.value);
           await resumeAfterAuth();
+          return;
+        }
+        if (probe.status === 403) {
+          showErr("The daemon refused this Origin (HTTP 403). Open the UI directly on 127.0.0.1 or localhost.");
           return;
         }
         showErr("That token was rejected by the daemon.");
@@ -549,7 +614,13 @@ function wireAuthOverlay() {
         await resumeAfterAuth();
         return;
       }
-      showErr(authLostReason === "network" ? "The daemon is still unreachable." : "Still not signed in. Run `ferret open` or paste a login code above.");
+      showErr(
+        authLostReason === "forbidden"
+          ? "Still blocked by Origin check (HTTP 403). Open the UI on 127.0.0.1 or localhost."
+          : authLostReason === "network"
+            ? "The daemon is still unreachable."
+            : "Still not signed in. Run `ferret open` or paste a login code above."
+      );
     } finally {
       setBusy(false);
     }
@@ -571,7 +642,7 @@ async function downloadAuthed(url, filename) {
   document.body.append(a);
   a.click();
   a.remove();
-  setTimeout(() => URL.revokeObjectURL(obj), 60_000);
+  setTimeout(() => URL.revokeObjectURL(obj), EMBEDDED_DESK ? 300_000 : 60_000);
 }
 
 async function api(method, path, body) {
@@ -684,18 +755,51 @@ function identityEl(identity) {
 function renderList() {
   const box = $("sessions");
   loadWatermarks();
-  const groups = C.workspaceGroups(S.sessions, S.inbox, S.watermarks, S.now, { showArchived: S.showArchived, expanded: S.expanded, activity: S.activity });
+  const groups = C.workspaceGroups(S.sessions, S.inbox, S.watermarks, S.now, {
+    showArchived: S.showArchived,
+    expanded: S.expanded,
+    activity: S.activity,
+    openId: S.openId,
+    expandedWorkspaces: S.expandedWorkspaces,
+    expandedEnded: S.expandedEnded,
+  });
   const frag = document.createDocumentFragment();
   for (const group of groups) {
     if (!group.rows.length) continue;
     const section = el("section", "mission-group" + (group.key === "needs_you" ? " needs-group" : ""));
     section.setAttribute("aria-label", group.label);
-    const missions = group.rows.filter((row) => !row.depth).length;
+    const missions = group.totalMissions ?? group.rows.filter((row) => !row.depth).length;
     // The space is not drawn between the two ends of the heading; it keeps them two words when read out.
     const head = add(el("h2", "group-title"), el("span", "", group.label), document.createTextNode(" "), el("span", "group-count", String(missions)));
     head.title = group.tip;
     section.append(head);
+    const appendEndedToggle = (rootRow) => {
+      if (!rootRow || !rootRow.expanded || !rootRow.endedAgentCount) return;
+      const missionId = rootRow.info.id;
+      const openEnded = !!rootRow.endedExpanded;
+      const label = `${C.num(rootRow.endedAgentCount)} ended`;
+      const toggle = btn("", "link agent-toggle agent-ended-toggle", () => {
+        if (S.expandedEnded.has(missionId)) S.expandedEnded.delete(missionId);
+        else S.expandedEnded.add(missionId);
+        want("list");
+      });
+      add(toggle, icon("chevron"), document.createTextNode(label));
+      toggle.setAttribute("aria-expanded", String(openEnded));
+      toggle.setAttribute("aria-label", `${label} of ${rootRow.info.title || missionId}`);
+      toggle.dataset.focusKey = "ended:" + missionId;
+      section.append(toggle);
+    };
+    let activeRoot = null;
+    let endedTogglePlaced = false;
     for (const row of group.rows) {
+      if (!row.depth) {
+        if (activeRoot && !endedTogglePlaced) appendEndedToggle(activeRoot);
+        activeRoot = row;
+        endedTogglePlaced = false;
+      } else if (row.foldedEnded && activeRoot && !endedTogglePlaced) {
+        appendEndedToggle(activeRoot);
+        endedTogglePlaced = true;
+      }
       const { info, depth, agentCount, agentsRunning, expanded, mark } = row;
       const wrap = el("div", "mission-row");
       const a = el("a", `row d${Math.min(depth, 2)}${mark.mark === "needs_you" ? " needs" : ""}${mark.mark === "fresh" ? " fresh" : ""}${info.id === S.openId && S.view === "session" ? " sel" : ""}${info.archived ? " arch" : ""}`);
@@ -725,6 +829,19 @@ function renderList() {
         wrap.append(toggle);
       }
       section.append(wrap);
+    }
+    if (activeRoot && !endedTogglePlaced) appendEndedToggle(activeRoot);
+    if (group.hiddenOlderCount > 0 || group.olderExpanded) {
+      const moreLabel = group.hiddenOlderCount > 0 ? C.olderMissionsLabel(group.hiddenOlderCount) : "Show fewer";
+      const moreBtn = btn(moreLabel, "link group-more", () => {
+        if (S.expandedWorkspaces.has(group.key)) S.expandedWorkspaces.delete(group.key);
+        else S.expandedWorkspaces.add(group.key);
+        want("list");
+      });
+      moreBtn.setAttribute("aria-expanded", String(!!group.olderExpanded));
+      moreBtn.setAttribute("aria-label", `${moreLabel} in ${group.label}`);
+      moreBtn.dataset.focusKey = "ws-more:" + group.key;
+      section.append(moreBtn);
     }
     frag.append(section);
   }
@@ -1182,7 +1299,7 @@ function openSession(id) {
   S.net = [];
   S.netError = null;
   S.exch = { session: id, list: [], error: null, loaded: false };
-  S.exFilter = { host: "all", status: "all" };
+  S.exFilter = { host: "all", status: "all", method: "all", principal: "all", has_signal: false, path: "" };
   S.liveEl = null;
   S.win = { ...S.win, data: null, error: null, stale: true, from: null, notesOpen: false };
   S.ledger = { mission: null, model: null, state: null, error: null, stale: true };
@@ -1535,6 +1652,7 @@ async function connect() {
         signal: streamCtl.signal,
       });
       if (r.status === 401) { S.reconnecting = false; return lost(); }
+      if (r.status === 403) { S.reconnecting = false; return lost("forbidden"); }
       if (!r.ok || !r.body) throw new Error("The event stream answered " + r.status + ".");
       const again = S.everConnected;
       S.connected = true;
@@ -2282,9 +2400,9 @@ function renderHeader() {
     ...standing.pills.slice(1).map(p => pill(p.text, p.tone, p.icon)),
     el("span", "dim", currentStep ? "Current step: " + currentStep.text : C.rowActivity(info, S.latest.get(info.id), S.now)),
   );
-  const openClaims = (S.ledger.state?.claims || []).filter(claim => claim.status === "open").length;
-  $("evidence-count").textContent = `${openClaims} open`;
-  $("evidence-count").hidden = openClaims === 0;
+  const evBadge = C.evidenceBadge(S.ledger.state);
+  $("evidence-count").textContent = evBadge.text;
+  $("evidence-count").hidden = evBadge.hidden;
   // Agents only, as the sidebar counts them: the lead's own state is the run chip in the header.
   const running = [...S.sessions.byId.values()].filter(s => s.mission === info.mission && s.parent && s.status?.phase === "running").length;
   $("agents-count").textContent = `${running} running`;
@@ -2410,8 +2528,16 @@ function renderOverview() {
   if (S.section === "evidence") renderEvidence($("mission-evidence"));
 }
 
-function planSection() {
+function planSection(model) {
   const body = document.createDocumentFragment();
+  if (model && model.security && model.security.hasAny) {
+    const secLine = add(
+      el("div", "chips ledger-sec-summary"),
+      chip(model.security.summary || "Security state recorded", model.security.findingsCriticalHigh > 0 ? "bad" : "info", model.security.findingsCriticalHigh > 0 ? "alert" : "dot"),
+      btn("Open findings and coverage", "link small", () => setSection("evidence")),
+    );
+    body.append(secLine);
+  }
   const steps = S.ledger.state?.plan || [];
   const progress = C.planProgress(steps);
   body.append(heading("h2", "Plan", progress.total ? el("span", "dim", progress.label) : null));
@@ -2544,6 +2670,21 @@ function railSection(model) {
     const inspect = btn("Review claims and evidence", "link", () => setSection("evidence"));
     inspect.dataset.focusKey = "overview-evidence";
     body.append(card("Claims and obligations", stats, inspect));
+    if (model.security && model.security.hasAny) {
+      const secStats = el("dl", "rail-stats");
+      const sec = model.security;
+      const pairs = [
+        [sec.findingsActive, sec.findingsActive === 1 ? "finding" : "findings"],
+        [sec.surfaceCoverage, sec.surfaceCoverage === 1 ? "surface" : "surfaces"],
+      ];
+      if (sec.crashes > 0) pairs.push([sec.crashes, sec.crashes === 1 ? "crash" : "crashes"]);
+      else if (sec.footholds > 0) pairs.push([sec.footholds, sec.footholds === 1 ? "foothold" : "footholds"]);
+      for (const [value, label] of pairs) secStats.append(add(el("div", "stat"), el("dt", "", label), el("dd", "", C.num(value))));
+      const sevNote = sec.summary ? el("p", "dim fineprint", sec.summary) : null;
+      const openSec = btn("Review findings and coverage", "link", () => setSection("evidence"));
+      openSec.dataset.focusKey = "overview-security";
+      body.append(card("Security", secStats, sevNote, openSec));
+    }
   }
   const st = info.status || {};
   const meter = C.statusMeter(info);
@@ -2829,16 +2970,27 @@ async function loadScore(force) {
   want("overview");
 }
 
-function agentRow(row, active) {
-  const li = el("li", "agent-row indent-" + row.indent);
+function agentRow(row, active, treeMode = false) {
+  const cls = treeMode ? `agent-row tree-indent-${row.indent}` : `agent-row indent-${row.indent}`;
+  const li = el("li", cls);
   li.dataset.agent = row.id;
   const a = el("a", "agent-main");
   a.setAttribute("href", C.sessionHash(row.id));
   a.dataset.focusKey = "agent:" + row.id;
   a.tabIndex = active ? 0 : -1;
   const text = el("span", "agent-text");
-  text.append(el("span", "agent-title", row.title));
+  const titleLine = el("span", "agent-title");
+  if (treeMode && row.depth > 0) {
+    const branch = el("span", "agent-tree-branch", row.isLastSibling ? "└─ " : "├─ ");
+    branch.setAttribute("aria-hidden", "true");
+    titleLine.append(branch);
+  }
+  titleLine.append(document.createTextNode(row.title));
+  text.append(titleLine);
   const meta = [row.roleLine, `step ${C.num(row.step)}`];
+  if (treeMode && row.statusLabel) meta.push(row.statusLabel);
+  if (row.spawnMode === "fork") meta.push("forked");
+  if (treeMode && row.childCount > 0) meta.push(C.count(row.childCount, "child"));
   if (row.ageText) meta.push(`last record ${row.ageText}`);
   if (row.generated) meta.push(row.generated);
   text.append(el("span", "dim agent-meta", meta.join(" · ")));
@@ -2865,14 +3017,29 @@ function renderAgents() {
   const info = S.sessions.byId.get(S.openId);
   if (!info || !S.rec) return;
   const score = S.score.mission === info.mission ? S.score : null;
+  const spawns = C.spawnSeqs(S.rec.blocks);
+  const modes = C.spawnModes(S.rec.blocks);
+  const treeMode = S.agentsView === "tree";
   const model = C.agentGroups(S.sessions, S.inbox, info.mission, {
-    now: S.now, activity: S.activity, since: S.connectedSince, score: score && score.view, spawns: C.spawnSeqs(S.rec.blocks),
+    now: S.now, activity: S.activity, since: S.connectedSince, score: score && score.view, spawns,
   });
+  const tree = treeMode ? C.agentTree(S.sessions, S.inbox, info.mission, {
+    now: S.now, activity: S.activity, since: S.connectedSince, score: score && score.view, spawns, modes,
+  }) : null;
   const frag = document.createDocumentFragment();
+  const toggleGroup = el("div", "view-toggle");
+  toggleGroup.setAttribute("role", "group");
+  toggleGroup.setAttribute("aria-label", "Agent list view");
+  for (const [mode, label] of [["status", "By status"], ["tree", "Spawn tree"]]) {
+    const b = btn(label, "small", () => { S.agentsView = mode; renderAgents(); });
+    b.setAttribute("aria-pressed", String(S.agentsView === mode));
+    b.dataset.focusKey = "agents-view:" + mode;
+    toggleGroup.append(b);
+  }
   const refresh = btn(score && score.loading ? "Refreshing…" : "Refresh scores", "small", () => loadScore(true));
   refresh.dataset.focusKey = "agents-refresh";
   if (score && score.loading) refresh.setAttribute("aria-disabled", "true");
-  frag.append(heading("h2", "Agents", el("span", "dim", model.summary), refresh));
+  frag.append(heading("h2", "Agents", el("span", "dim", model.summary), add(el("span", "agents-controls"), toggleGroup, refresh)));
   const note = score && score.error ? el("p", "error", "Scores could not be read: " + score.error)
     : score && score.lastMs && !score.view ? el("p", "dim", "Reading the scores…")
     : null;
@@ -2891,27 +3058,39 @@ function renderAgents() {
     section.append(el("p", "dim fineprint", score.view.fineprint));
     frag.append(section);
   }
-  if (!model.groups.length) frag.append(el("p", "dim", "No agents in this mission yet."));
-  const first = model.groups[0] && model.groups[0].rows[0];
-  const active = S.agentsActive && model.groups.some(g => g.rows.some(r => r.id === S.agentsActive) && (!g.folded || S.agentsEnded)) ? S.agentsActive : first && first.id;
-  for (const group of model.groups) {
-    const section = el("section", "agent-group");
-    const label = `${group.label} · ${C.num(group.rows.length)}`;
-    const open = !group.folded || S.agentsEnded;
-    if (group.folded) {
-      const head = el("h3");
-      const toggle = btn(`${C.num(group.rows.length)} ended`, "small agent-fold", () => { S.agentsEnded = !S.agentsEnded; renderAgents(); });
-      toggle.setAttribute("aria-expanded", String(open));
-      toggle.dataset.focusKey = "agents-ended";
-      section.append(add(head, toggle));
-    } else section.append(el("h3", "", label));
-    if (open) {
-      const list = el("ul", "agent-list");
-      list.setAttribute("aria-label", group.label);
-      for (const row of group.rows) list.append(agentRow(row, row.id === active));
-      section.append(list);
+  if (treeMode && tree) {
+    if (!tree.rows.length) {
+      frag.append(el("p", "dim", "No agents in this mission yet."));
+    } else {
+      const active = S.agentsActive && tree.rows.some((r) => r.id === S.agentsActive) ? S.agentsActive : tree.rows[0].id;
+      const list = el("ul", "agent-list agent-tree-list");
+      list.setAttribute("aria-label", "Mission spawn tree");
+      for (const row of tree.rows) list.append(agentRow(row, row.id === active, true));
+      frag.append(add(el("section", "agent-group"), el("h3", "", `Spawn hierarchy · ${C.num(tree.rows.length)}`), list));
     }
-    frag.append(section);
+  } else {
+    if (!model.groups.length) frag.append(el("p", "dim", "No agents in this mission yet."));
+    const first = model.groups[0] && model.groups[0].rows[0];
+    const active = S.agentsActive && model.groups.some(g => g.rows.some(r => r.id === S.agentsActive) && (!g.folded || S.agentsEnded)) ? S.agentsActive : first && first.id;
+    for (const group of model.groups) {
+      const section = el("section", "agent-group");
+      const label = `${group.label} · ${C.num(group.rows.length)}`;
+      const open = !group.folded || S.agentsEnded;
+      if (group.folded) {
+        const head = el("h3");
+        const toggle = btn(`${C.num(group.rows.length)} ended`, "small agent-fold", () => { S.agentsEnded = !S.agentsEnded; renderAgents(); });
+        toggle.setAttribute("aria-expanded", String(open));
+        toggle.dataset.focusKey = "agents-ended";
+        section.append(add(head, toggle));
+      } else section.append(el("h3", "", label));
+      if (open) {
+        const list = el("ul", "agent-list");
+        list.setAttribute("aria-label", group.label);
+        for (const row of group.rows) list.append(agentRow(row, row.id === active, false));
+        section.append(list);
+      }
+      frag.append(section);
+    }
   }
   preserveFocus(panel, () => panel.replaceChildren(frag));
 }
@@ -3058,9 +3237,232 @@ function jumpBlock(node) {
   return node.classList.contains("block-inbox") || node.getBoundingClientRect().height > bottom - top ? "start" : "center";
 }
 
+function openWorkspaceFileAt(relPath, startLine = 1, endLine = startLine, opener = null) {
+  const info = S.sessions.byId.get(S.openId);
+  if (!info || !relPath) return;
+  const dialog = $("viewer");
+  const start = Math.max(1, Number(startLine) || 1);
+  const end = Math.max(start, Number(endLine) || start);
+  const file = { session: info.id, workspace: info.workspace, path: relPath, entry: null };
+  setViewerMode(file);
+  $("viewer-title").textContent = relPath;
+  $("viewer-provenance").replaceChildren(el("span", "viewer-file-note", C.FILE_NOW_WORDS));
+  $("viewer-standing").textContent = "Reading it here is an operator action. It does not change what the model has observed, and it is not evidence.";
+  $("viewer-find").value = "";
+  $("viewer-start").value = String(start);
+  if (!dialog.open) dialog.showModal();
+  $("viewer-scroll").focus({ preventScroll: true });
+  loadViewer(relPath, 0, {
+    file,
+    start: Math.max(1, start - 5),
+    citeStart: start,
+    citeEnd: end,
+  }, { opener, target: start });
+}
+
+async function openExchangeById(exId, opener = null) {
+  if (!S.exch.loaded) await loadExchanges();
+  const found = allExchanges().find((x) => x && x.id === exId);
+  if (found) {
+    openExchange(found, opener);
+    return;
+  }
+  setDrawer("right", true);
+  setTab("network");
+  notice(`Exchange ${exId} is not in the currently loaded capture window.`);
+}
+
+function severityBadgeEl(severity) {
+  const sev = String(severity || "info").toLowerCase();
+  const iconName = sev === "critical" || sev === "high" ? "alert" : sev === "medium" ? "diamond" : "dot";
+  return add(el("span", "sev-badge sev-" + sev), icon(iconName), document.createTextNode(sev));
+}
+
+function coverageOutcomeChip(outcome, label) {
+  if (outcome === "reported") return chip(label, "bad", "alert");
+  if (outcome === "no_issue_found") return chip(label, "ok", "check");
+  if (outcome === "ruled_out") return chip(label, "ok", "lock");
+  if (outcome === "needs_follow_up") return chip(label, "warn", "question");
+  return chip(label, "dim", "dot");
+}
+
+function renderFindingCard(f) {
+  const card = el("article", "finding-card" + (f.status === "withdrawn" ? " is-withdrawn" : ""));
+  const head = el("div", "finding-head");
+  head.append(severityBadgeEl(f.severity));
+  if (f.cvss) {
+    const cvssChip = chip(`CVSS ${f.cvss}`, f.severity === "critical" || f.severity === "high" ? "bad" : f.severity === "medium" ? "warn" : "dim");
+    if (f.cvssVector) cvssChip.title = f.cvssVector;
+    head.append(cvssChip);
+  }
+  if (f.cwe) head.append(chip(f.cwe, "dim"));
+  if (f.cve) head.append(chip(f.cve, "warn"));
+  head.append(chip(`confidence: ${f.confidence}`, "dim"));
+  if (f.fixEffort) head.append(chip(`effort: ${f.fixEffort}`, "dim"));
+  if (f.status === "withdrawn") head.append(chip("Withdrawn", "warn", "cross"));
+  head.append(el("span", "mono dim", f.id));
+  head.append(copyButton("Copy finding id", () => f.id, { what: "Finding id", cls: "ghost", key: "copy-finding:" + f.id }));
+  card.append(head);
+
+  card.append(linkOutKeys(el("h3", "finding-title", f.title)));
+  const whereText = f.endpoint ? `${f.method ? f.method + " " : ""}${f.endpoint} (${f.target})` : f.target;
+  if (whereText) card.append(el("div", "finding-target", whereText));
+  if (f.status === "withdrawn" && f.withdrawnReason) {
+    card.append(linkOutKeys(el("p", "warn", `Withdrawn: ${f.withdrawnReason}`)));
+  }
+
+  const grid = el("div", "finding-grid");
+  const addBlock = (target, label, text) => {
+    if (!text) return;
+    target.append(add(el("div", "finding-block"), el("span", "finding-block-label", label), linkOutKeys(el("p", "", text))));
+  };
+  addBlock(grid, "Description", f.description);
+  addBlock(grid, "Impact", f.impact);
+  card.append(grid);
+
+  if (f.codeLocations.length) {
+    const locsBox = el("div", "code-locs");
+    locsBox.append(el("span", "finding-block-label", "Code locations & fix suggestions"));
+    for (const loc of f.codeLocations) {
+      const locCard = el("div", "code-loc-card");
+      const locHead = el("div", "code-loc-head");
+      if (loc.repoPath) {
+        const openBtn = btn("", "small code-loc-open with-icon", (e) => openWorkspaceFileAt(loc.repoPath, loc.startLine, loc.endLine, e.currentTarget));
+        add(openBtn, icon("source"), document.createTextNode(loc.rangeText));
+        openBtn.title = `Open ${loc.repoPath} at line ${loc.startLine} in the workspace file viewer`;
+        openBtn.dataset.focusKey = `finding-loc:${f.id}:${loc.rangeText}`;
+        locHead.append(openBtn);
+      } else {
+        locHead.append(el("span", "mono", loc.rangeText));
+      }
+      if (loc.label) locHead.append(el("span", "dim", loc.label));
+      locCard.append(locHead);
+      if (loc.snippet) locCard.append(textBox(loc.snippet, "txt out"));
+      if (loc.fixDiff) {
+        locCard.append(el("span", "fix-diff-label", "Suggested fix"));
+        locCard.append(outputBox(loc.fixDiff, C.outputLineKinds(loc.fixDiff)));
+      }
+      locsBox.append(locCard);
+    }
+    card.append(locsBox);
+  }
+
+  if (f.pocHandle || f.pocDescription || f.httpExchanges.length) {
+    const linksRow = el("div", "finding-links");
+    if (f.pocHandle) {
+      linksRow.append(el("span", "finding-block-label", "PoC:"));
+      linksRow.append(outKeyButton(f.pocHandle));
+    }
+    if (f.httpExchanges.length) {
+      linksRow.append(el("span", "finding-block-label", "HTTP exchanges:"));
+      for (const exId of f.httpExchanges) {
+        const exBtn = btn(exId, "link mono small", (e) => openExchangeById(exId, e.currentTarget));
+        exBtn.title = `Inspect captured HTTP exchange ${exId}`;
+        linksRow.append(exBtn);
+      }
+    }
+    card.append(linksRow);
+    if (f.pocDescription) card.append(linkOutKeys(el("p", "dim", f.pocDescription)));
+  }
+
+  const details = el("details", "finding-details");
+  details.append(el("summary", "", "Analysis, counterevidence & remediation"));
+  const dBody = el("div", "finding-details-body");
+  addBlock(dBody, "Technical analysis", f.technicalAnalysis);
+  addBlock(dBody, "Counterevidence considered", f.counterevidence);
+  addBlock(dBody, "Severity change conditions", f.severityChangeConditions);
+  addBlock(dBody, "Confidence rationale", f.confidenceRationale);
+  addBlock(dBody, "Assumptions", f.assumptions);
+  addBlock(dBody, "Remediation steps", f.remediationSteps);
+  addBlock(dBody, "Fix verification", f.fixVerification);
+  details.append(dBody);
+  card.append(details);
+
+  if (f.evidence.length) {
+    for (const ev of f.evidence) card.append(evidenceCard(ev));
+  } else if (f.evidenceIds.length) {
+    card.append(el("p", "dim mono", "Evidence IDs: " + f.evidenceIds.join(", ")));
+  }
+  return card;
+}
+
+function renderCoverageLocation(locText) {
+  const m = /^([^:\s]+):(\d+)(?:-(\d+))?$/.exec(String(locText || "").trim());
+  if (!m) return linkOutKeys(el("span", "mono", locText));
+  const path = m[1];
+  if (path.startsWith("/") || path.includes("..")) return el("span", "mono", locText);
+  const start = Number(m[2]) || 1;
+  const end = Number(m[3]) || start;
+  const b = btn(locText, "link mono small", (e) => openWorkspaceFileAt(path, start, end, e.currentTarget));
+  b.title = `Open ${path} at line ${start}`;
+  return b;
+}
+
+function renderSurfaceCoverageSection(sec) {
+  const section = el("section", "security-section");
+  const counts = sec.coverageCounts || {};
+  const summaryParts = [];
+  for (const [k, label] of [
+    ["reported", "reported"],
+    ["no_issue_found", "no issue"],
+    ["ruled_out", "ruled out"],
+    ["not_applicable", "n/a"],
+    ["needs_follow_up", "follow-up"],
+  ]) {
+    if (counts[k] > 0) summaryParts.push(`${counts[k]} ${label}`);
+  }
+  section.append(heading("h2", "Surface coverage", summaryParts.length ? el("span", "dim", summaryParts.join(" · ")) : null));
+  const wrap = el("div", "coverage-table-wrap");
+  const table = el("table", "coverage-table");
+  const thead = el("thead");
+  const htr = el("tr");
+  for (const col of ["Surface", "Risk area", "Disposition", "Control / rationale", "Evidence"]) htr.append(el("th", "", col));
+  thead.append(htr);
+  const tbody = el("tbody");
+  for (const row of sec.surfaceCoverage) {
+    const tr = el("tr");
+    tr.append(el("td", "mono", row.surface));
+    tr.append(el("td", "", row.riskArea));
+    tr.append(add(el("td"), coverageOutcomeChip(row.outcome, row.outcomeLabel)));
+    const detailTd = el("td");
+    if (row.control) detailTd.append(linkOutKeys(el("div", "", `Control: ${row.control}`)));
+    if (row.location) detailTd.append(add(el("div", "dim"), document.createTextNode("At "), renderCoverageLocation(row.location)));
+    if (row.reason) detailTd.append(linkOutKeys(el("div", "dim", row.reason)));
+    if (!row.control && !row.location && !row.reason) detailTd.append(el("span", "dim", "—"));
+    tr.append(detailTd);
+    const evTd = el("td");
+    if (row.evidence.length) {
+      const links = el("div", "finding-links");
+      for (const ev of row.evidence) {
+        if (ev.blob) {
+          const [s, e] = ev.range || [1, 1];
+          const b = btn(ev.id, "link mono small", (evClick) => openViewer(ev.blob, "Coverage evidence " + ev.id, null, {
+            start: Math.max(1, s - 3), end: Math.max(e + 3, s + 12), citeStart: ev.range ? s : null, citeEnd: ev.range ? e : null,
+          }, evClick.currentTarget));
+          links.append(b);
+        } else {
+          links.append(el("span", "mono dim", ev.id));
+        }
+      }
+      evTd.append(links);
+    } else if (row.evidenceIds.length) {
+      evTd.append(el("span", "mono dim", row.evidenceIds.join(", ")));
+    } else {
+      evTd.append(el("span", "dim", "—"));
+    }
+    tr.append(evTd);
+    tbody.append(tr);
+  }
+  table.append(thead, tbody);
+  wrap.append(table);
+  section.append(wrap);
+  return section;
+}
+
 function renderEvidence(panel) {
   const frag = document.createDocumentFragment();
   const claims = S.ledger.model?.claims || [];
+  const sec = S.ledger.model?.security || null;
   const filters = el("div", "filters");
   filters.setAttribute("role", "group");
   filters.setAttribute("aria-label", "Filter claims by recorded status");
@@ -3081,7 +3483,7 @@ function renderEvidence(panel) {
     b.textContent = "Exporting…";
     try {
       await downloadAuthed(C.sarifUrl(info.mission), `${info.mission}.sarif.json`);
-      toast("Downloaded SARIF report.");
+      if (!EMBEDDED_DESK) toast("Downloaded SARIF report.");
     } catch (err) {
       notice(err.message);
     } finally {
@@ -3093,24 +3495,98 @@ function renderEvidence(panel) {
     sarifBtn.dataset.focusKey = "evidence:sarif";
     sarifBtn.title = `Export SARIF 2.1.0 report (${C.EXPORT_SANITIZED_NOTE})`;
   }
-  const sarifWrap = sarifBtn ? add(el("span", "export-actions"), sarifBtn, el("span", "dim export-note", C.EXPORT_SANITIZED_NOTE)) : null;
-  frag.append(heading("h2", "Claims and source evidence", sarifWrap, claims.length ? filters : null));
+  const mdBtn = info && info.mission ? btn("Export Markdown", "small", async (e) => {
+    const b = e.currentTarget;
+    b.disabled = true;
+    b.textContent = "Exporting…";
+    try {
+      await downloadAuthed(C.advisoryUrl(info.mission), `${info.mission}-advisory.md`);
+      if (!EMBEDDED_DESK) toast("Downloaded Markdown advisory.");
+    } catch (err) {
+      notice(err.message);
+    } finally {
+      b.disabled = false;
+      b.textContent = "Export Markdown";
+    }
+  }) : null;
+  if (mdBtn) {
+    mdBtn.dataset.focusKey = "evidence:advisory-md";
+    mdBtn.title = `Export GHSA-style Markdown advisory (${C.EXPORT_SANITIZED_NOTE})`;
+  }
+  const exportWrap = (sarifBtn || mdBtn) ? add(el("span", "export-actions"), sarifBtn, mdBtn, el("span", "dim export-note", C.EXPORT_SANITIZED_NOTE)) : null;
+
+  if (S.ledger.error) frag.append(el("p", "error", S.ledger.error));
+  if (!S.ledger.model) {
+    frag.append(heading("h2", "Findings, coverage and evidence", exportWrap));
+    frag.append(el("p", "dim", "Loading mission evidence…"));
+    preserveFocus(panel, () => panel.replaceChildren(frag));
+    return;
+  }
+
+  if (sec && sec.totalFindings > 0) {
+    const fFilters = el("div", "filters");
+    fFilters.setAttribute("role", "group");
+    fFilters.setAttribute("aria-label", "Filter findings by severity or status");
+    const available = C.findingFilters(sec);
+    if (!available.some((f) => f.key === S.findingFilter)) S.findingFilter = "active";
+    for (const fOpt of available) {
+      const chosen = fOpt.key === S.findingFilter;
+      const b = btn(fOpt.label, "small filter", () => { S.findingFilter = fOpt.key; renderEvidence(panel); });
+      b.setAttribute("aria-pressed", String(chosen));
+      b.dataset.focusKey = "finding-filter:" + fOpt.key;
+      fFilters.append(b);
+    }
+    const fSec = el("section", "security-section");
+    fSec.append(heading("h2", "Security findings", exportWrap, fFilters));
+    const shownFindings = C.filterFindings(sec, S.findingFilter);
+    if (!shownFindings.length) {
+      fSec.append(el("p", "dim", "No findings match this filter."));
+    } else {
+      const list = el("div", "finding-list");
+      for (const f of shownFindings) list.append(renderFindingCard(f));
+      fSec.append(list);
+    }
+    frag.append(fSec);
+  }
+
+  if (sec && sec.surfaceCoverage.length > 0) {
+    frag.append(renderSurfaceCoverageSection(sec));
+  }
+
+  if (sec && sec.crashes.length > 0) {
+    const crashSec = el("section", "security-section");
+    crashSec.append(heading("h2", "Recorded crashes", el("span", "dim", C.count(sec.crashes.length, "signature"))));
+    const list = el("div", "crash-list");
+    for (const cr of sec.crashes) {
+      const cCard = add(
+        el("div", "crash-card"),
+        add(el("div", "chips"), chip(cr.sanitizer, "bad", "alert"), el("span", "mono dim", cr.id), el("span", "dim", `${C.num(cr.count)} hits`)),
+        el("div", "mono", cr.topFrame),
+      );
+      for (const at of cr.attempts.slice(-2)) {
+        cCard.append(linkOutKeys(el("p", "dim fineprint", `${at.vector}: ${at.summary}`)));
+      }
+      list.append(cCard);
+    }
+    crashSec.append(list);
+    frag.append(crashSec);
+  }
+
+  frag.append(heading("h2", "Claims and source evidence", !(sec && sec.totalFindings > 0) ? exportWrap : null, claims.length ? filters : null));
   const about = el("p", "dim evidence-about");
   add(about, document.createTextNode("Two separate checks appear below. "), el("strong", "", "Quote match"),
     document.createTextNode(" means the runtime found the quoted text in the stored output. "), el("strong", "", "Claim status"),
     document.createTextNode(" is what the agent recorded. Neither is independent verification."));
   frag.append(about);
-  if (S.ledger.error) frag.append(el("p", "error", S.ledger.error));
-  if (!S.ledger.model) frag.append(el("p", "dim", "Loading mission evidence…"));
-  else if (!claims.length) frag.append(el("p", "dim", "No claims have been recorded yet."));
+  if (!claims.length) frag.append(el("p", "dim", sec && sec.totalFindings > 0 ? "No prose claims recorded (findings above carry their own attested evidence)." : "No claims have been recorded yet."));
   const shown = C.filterClaims(claims, S.claimFilter);
   if (claims.length && !shown.length) frag.append(el("p", "dim", "No claims have this status."));
   for (const claim of shown) {
     const section = el("article", "evidence-claim");
     section.append(add(el("div", "chips"),
       chip(C.claimStatusWords(claim.status), "status-" + claim.status), el("span", "mono dim", claim.id), el("span", "dim", "status recorded by the agent")));
-    section.append(el("h3", "", claim.text));
-    if (claim.note) section.append(el("p", "claim-note", claim.note));
+    section.append(linkOutKeys(el("h3", "", claim.text)));
+    if (claim.note) section.append(linkOutKeys(el("p", "claim-note", claim.note)));
     add(section, reachLine(claim));
     if (!claim.evidence.length) section.append(el("p", "dim", "No source evidence attached."));
     for (const evidence of claim.evidence) section.append(evidenceCard(evidence));
@@ -3121,7 +3597,7 @@ function renderEvidence(panel) {
     const section = el("section", "overview-section");
     section.append(heading("h2", "Open obligations"));
     const list = el("ul", "obligation-list");
-    for (const o of obligations) list.append(add(el("li"), el("span", "mono dim", o.id), chip(o.kind.replace(/_/g, " "), "dim"), el("span", "", o.text)));
+    for (const o of obligations) list.append(linkOutKeys(add(el("li"), el("span", "mono dim", o.id), chip(o.kind.replace(/_/g, " "), "dim"), el("span", "", o.text))));
     section.append(list);
     frag.append(section);
   }
@@ -3160,7 +3636,7 @@ function evidenceCard(evidence) {
   } else {
     card.append(add(el("div", "ev-source"), el("span", "dim", "No stored source is attached to this item."), copyQuote, evidence.session ? from : null));
   }
-  if (evidence.note) card.append(el("p", "ev-note", evidence.note));
+  if (evidence.note) card.append(linkOutKeys(el("p", "ev-note", evidence.note)));
   return card;
 }
 
@@ -4315,7 +4791,7 @@ function inboxCard(entry, resolved, context = "inbox") {
     add(h, add(el("span", "dim"), document.createTextNode(result ? "" : "asked "), time,
       document.createTextNode(result || !asker ? "" : asker.parent ? " by an agent" : C.rootNoun(asker) === "lead" ? " by the lead" : "")));
   }
-  const itemText = textBox(item.text, "txt prose-text item-text");
+  const itemText = linkOutKeys(textBox(item.text, "txt prose-text item-text"));
   const copyItem = copyButton("Copy text", () => C.inboxCopyText(item), { what: "Request text", text: true, cls: "ghost", source: itemText, key: "copy-item:" + context + ":" + item.item_id });
   add(card, h, itemText, add(el("div", "copy-row"), copyItem));
   if (resolved) {
@@ -4323,7 +4799,7 @@ function inboxCard(entry, resolved, context = "inbox") {
     // A scope request the operator approved is not "Dismissed": the hosts were granted first.
     const approvedHosts = Array.isArray(resolved.approved) && resolved.approved.length > 0 ? resolved.approved : null;
     add(given, el("div", "label", approvedHosts ? "Approved · hosts granted: " + approvedHosts.join(", ") : C.isRefusal(resolved.answer) ? "Refused" : resolved.answer === "" ? (C.scopeRequestHosts(item) ? "Closed" : "Dismissed") : "Answered"));
-    if (resolved.answer !== "") given.append(textBox(resolved.answer, "txt prose-text"));
+    if (resolved.answer !== "") given.append(linkOutKeys(textBox(resolved.answer, "txt prose-text")));
     card.append(given);
     return card;
   }
@@ -4710,6 +5186,37 @@ function syncAgentsModel() {
   $("f-agent-model").disabled = !(r && r.starts_agents);
 }
 
+function renderRoleModelOverrides() {
+  const box = $("f-role-models");
+  if (!box) return;
+  const pack = chosenPack();
+  const roleName = $("f-role").value;
+  const info = C.packRoleSummary(pack, roleName, "");
+  if (!info.maySpawn.length) {
+    box.hidden = true;
+    box.replaceChildren();
+    return;
+  }
+  const models = seatModels();
+  const grid = el("div", "f-role-models-grid");
+  for (const childRole of info.maySpawn) {
+    const sel = el("select");
+    sel.append(new Option("Inherit (as pack / agents' model)", ""));
+    for (const m of models) {
+      sel.append(new Option(m.profile + (m.reachable === false ? " (not reachable)" : ""), m.profile));
+    }
+    const kept = S.newRoleModels[childRole] || "";
+    if (kept && [...sel.options].some((o) => o.value === kept)) sel.value = kept;
+    sel.addEventListener("change", () => {
+      if (sel.value) S.newRoleModels[childRole] = sel.value;
+      else delete S.newRoleModels[childRole];
+    });
+    grid.append(add(el("label"), document.createTextNode(`${childRole} model `), sel));
+  }
+  box.hidden = false;
+  box.replaceChildren(el("span", "dim field-note", "Per-role agent model overrides (optional):"), grid);
+}
+
 function renderPackRoleNotes() {
   const pack = chosenPack();
   const roleName = $("f-role").value;
@@ -4728,11 +5235,33 @@ function renderPackRoleNotes() {
     roleNote.textContent = info.roleDesc ? `${roleName}: ${info.roleDesc}` : "";
     roleNote.hidden = !info.roleDesc;
   }
+  const caps = $("f-role-caps");
+  if (caps) {
+    const items = [];
+    if (info.tools.length) {
+      const grp = el("span", "role-caps-group");
+      grp.append(el("span", "dim", "Tools:"));
+      for (const t of info.tools.slice(0, 14)) grp.append(chip(t, "dim"));
+      if (info.tools.length > 14) grp.append(el("span", "dim", `+${info.tools.length - 14} more`));
+      items.push(grp);
+    }
+    if (info.maySpawn.length) {
+      const grp = el("span", "role-caps-group");
+      grp.append(el("span", "dim", "May spawn:"));
+      for (const r of info.maySpawn) grp.append(chip(r, "info"));
+      items.push(grp);
+    }
+    if (info.verifier) items.push(chip(`verifier: ${info.verifier}`, "dim"));
+    caps.replaceChildren(...items);
+    caps.hidden = items.length === 0;
+  }
   const warn = $("f-pack-warn");
   if (warn) {
     warn.textContent = info.warning || "";
     warn.hidden = !info.warning;
   }
+  renderRoleModelOverrides();
+  renderNewWorkspaceGit();
 }
 
 function renderNewModels() {
@@ -4756,6 +5285,7 @@ function renderNewModels() {
   for (const m of models) agents.append(new Option(m.profile + (m.reachable === false ? " (not reachable)" : ""), m.profile));
   if (prevAgentModel !== null && prevAgentModel !== undefined && [...agents.options].some((o) => o.value === prevAgentModel)) agents.value = prevAgentModel;
   S.newForm.agentModel = agents.value;
+  renderRoleModelOverrides();
   renderChips(attachCtx.start);
 }
 
@@ -4875,6 +5405,10 @@ async function submitNew(ev, create = false) {
     startsAgents: !$("f-agent-model").disabled,
     model: $("f-model").value,
     agentModel: $("f-agent-model").value,
+    roleModels: S.newRoleModels,
+    maxSteps: $("f-max-steps") ? $("f-max-steps").value : "",
+    maxMinutes: $("f-max-minutes") ? $("f-max-minutes").value : "",
+    intercept: $("f-intercept") ? $("f-intercept").value : "",
     title: $("f-title").value,
     prior: priorRes.text,
     unattended: $("f-unattended").checked,
@@ -4912,6 +5446,11 @@ async function submitNew(ev, create = false) {
     renderChips(attachCtx.start);
     $("f-title").value = "";
     $("f-prior").value = "";
+    if ($("f-max-steps")) $("f-max-steps").value = "";
+    if ($("f-max-minutes")) $("f-max-minutes").value = "";
+    if ($("f-intercept")) $("f-intercept").value = "";
+    S.newRoleModels = {};
+    renderRoleModelOverrides();
     pickerCreate = null;
     workspaceNote();
     location.hash = "#/s/" + encodeURIComponent(info.id);
@@ -5454,6 +5993,41 @@ function renderLedger(p) {
   frag.append(h2("Goal"), el("div", "", m.goal || "(not set)"));
   if (m.outcome) frag.append(el("p", "warn", m.outcome.words + (m.outcome.detail ? ": " + m.outcome.detail : "")));
   frag.append(h2("Hosts granted"), el("div", m.scope.length ? "" : "dim", m.scope.length ? m.scope.join(", ") : "None. A tool that needs one asks you through the inbox."));
+  if (m.security && m.security.hasAny) {
+    frag.append(h2("Security"));
+    const secUl = el("ul");
+    if (m.security.activeFindings.length > 0 || m.security.withdrawnFindings.length > 0) {
+      const sev = m.security.severityCounts;
+      const sevText = ["critical", "high", "medium", "low", "info"].filter((k) => sev[k] > 0).map((k) => `${sev[k]} ${k}`).join(", ");
+      secUl.append(li(
+        el("strong", "", `${m.security.activeFindings.length} active ${m.security.activeFindings.length === 1 ? "finding" : "findings"}`),
+        sevText ? el("span", "dim", ` (${sevText})`) : null,
+        m.security.withdrawnFindings.length ? el("span", "dim", ` · ${m.security.withdrawnFindings.length} withdrawn`) : null,
+      ));
+      for (const f of m.security.activeFindings.slice(0, 8)) {
+        secUl.append(li(el("span", "k", f.id), severityBadgeEl(f.severity), document.createTextNode(" " + f.title)));
+      }
+    }
+    if (m.security.surfaceCoverage.length > 0) {
+      secUl.append(li(el("span", "", `${m.security.surfaceCoverage.length} surface coverage ${m.security.surfaceCoverage.length === 1 ? "entry" : "entries"}`)));
+    }
+    if (m.security.assets.length > 0) {
+      secUl.append(li(el("span", "", `${m.security.assets.length} recorded ${m.security.assets.length === 1 ? "asset" : "assets"}`)));
+    }
+    if (m.security.credentials.length > 0) {
+      secUl.append(li(el("span", "", `${m.security.credentials.length} credential ${m.security.credentials.length === 1 ? "handle" : "handles"}: `), el("span", "mono dim", m.security.credentials.map((c) => c.secretHandle || c.id).join(", "))));
+    }
+    if (m.security.footholds.length > 0) {
+      secUl.append(li(el("span", "", `${m.security.footholds.length} ${m.security.footholds.length === 1 ? "foothold" : "footholds"}`)));
+    }
+    if (m.security.crashes.length > 0) {
+      secUl.append(li(el("span", "warn", `${m.security.crashes.length} crash ${m.security.crashes.length === 1 ? "signature" : "signatures"}`)));
+    }
+    if (m.security.blocked.length > 0) {
+      secUl.append(li(el("span", "dim", `${m.security.blocked.length} blocked ${m.security.blocked.length === 1 ? "route" : "routes"}`)));
+    }
+    frag.append(secUl, btn("Review in Evidence", "link small", () => setSection("evidence")));
+  }
   if (m.constraints.length) {
     frag.append(h2("Constraints"), ul(...m.constraints.map((c) => li(el("span", "k", c.id), el("span", c.retired ? "retired" : "", c.text), c.retired ? el("span", "dim", ` (retired: ${c.retired})`) : null))));
   }
@@ -5479,6 +6053,7 @@ function renderLedger(p) {
   if (m.decisions.length) frag.append(h2("Decisions"), ul(...m.decisions.map((d) => li(el("span", "k", d.id), document.createTextNode(d.text), el("div", "dim", d.reason)))));
   if (m.deadEnds.length) frag.append(h2("Dead ends"), ul(...m.deadEnds.map((d) => li(el("span", "k", d.id), document.createTextNode(d.what), el("div", "dim", d.why)))));
   if (m.questions.length) frag.append(h2("Questions"), ul(...m.questions.map((q) => li(el("span", "k", q.id), document.createTextNode(q.text + (q.blocking ? " (blocking)" : "")), q.answer !== null ? el("div", "okc", "answer: " + q.answer) : el("div", "warn", "unanswered")))));
+  linkOutKeys(frag);
   showLedger(p, frag);
 }
 
@@ -6131,7 +6706,7 @@ function requestsSection() {
       try {
         const host = S.exFilter.host !== "all" ? S.exFilter.host : "";
         await downloadAuthed(C.harUrl(info.mission, { host }), `${info.mission}${host ? "-" + host : ""}.har`);
-        toast("Downloaded HAR archive.");
+        if (!EMBEDDED_DESK) toast("Downloaded HAR archive.");
       } catch (err) {
         notice(err.message);
       } finally {
@@ -6155,6 +6730,8 @@ function requestsSection() {
   const opts = C.exchangeFilterOptions(all);
   if (!opts.hosts.includes(S.exFilter.host)) S.exFilter.host = "all";
   if (S.exFilter.status !== "all" && !opts.statuses.some((o) => o.key === S.exFilter.status)) S.exFilter.status = "all";
+  if (S.exFilter.method !== "all" && !opts.methods.includes(S.exFilter.method)) S.exFilter.method = "all";
+  if (S.exFilter.principal !== "all" && !opts.principals.includes(S.exFilter.principal)) S.exFilter.principal = "all";
   const bar = el("div", "tfilters");
   bar.setAttribute("role", "group");
   bar.setAttribute("aria-label", "Filter requests");
@@ -6168,7 +6745,28 @@ function requestsSection() {
     l.append(s);
     return l;
   };
-  add(bar, select("Host", "host", [["all", "Any"], ...opts.hosts.map((h) => [h, h])]), select("Status", "status", [["all", "Any"], ...opts.statuses.map((o) => [o.key, o.label])]));
+  const pathInput = el("input");
+  pathInput.type = "search";
+  pathInput.placeholder = "/path…";
+  pathInput.value = S.exFilter.path || "";
+  pathInput.setAttribute("aria-label", "Filter by path");
+  pathInput.dataset.focusKey = "ex-filter:path";
+  pathInput.addEventListener("input", () => { S.exFilter.path = pathInput.value; want("right"); });
+  const sigCheck = el("input");
+  sigCheck.type = "checkbox";
+  sigCheck.checked = !!S.exFilter.has_signal;
+  sigCheck.dataset.focusKey = "ex-filter:has_signal";
+  sigCheck.addEventListener("change", () => { S.exFilter.has_signal = sigCheck.checked; want("right"); });
+  const sigLabel = add(el("label", "ex-check"), sigCheck, document.createTextNode(" Signals"));
+  add(
+    bar,
+    select("Host", "host", [["all", "Any"], ...opts.hosts.map((h) => [h, h])]),
+    select("Method", "method", [["all", "Any"], ...opts.methods.map((m) => [m, m])]),
+    select("Status", "status", [["all", "Any"], ...opts.statuses.map((o) => [o.key, o.label])]),
+    select("Principal", "principal", [["all", "Any"], ...opts.principals.map((p) => [p, p])]),
+    add(el("label", "", "Path "), pathInput),
+    sigLabel,
+  );
   const shown = C.filterExchanges(all, S.exFilter).reverse();
   box.append(bar, el("p", "dim ex-count", C.exchangeCountLine(shown.length, all.length)), exchangeList(shown.slice(0, 500), "net-"));
   return box;
@@ -7630,6 +8228,22 @@ function wireKeyboard() {
 /** The folder the picker marked "New folder": the create flag goes with the workspace field only while it still holds exactly this path. */
 let pickerCreate = null;
 
+function renderNewWorkspaceGit() {
+  const gitEl = $("f-workspace-git");
+  if (!gitEl) return;
+  const pack = chosenPack();
+  const roleInfo = C.packRoleSummary(pack, $("f-role").value, "");
+  const gw = C.workspaceGitWarning(S.newGit.git, { readOnly: roleInfo.readOnly });
+  if (!gw) {
+    gitEl.hidden = true;
+    gitEl.replaceChildren();
+    return;
+  }
+  gitEl.className = "field-note " + (gw.dirty ? "git-dirty" : "git-clean");
+  gitEl.replaceChildren(icon(gw.dirty ? "alert" : "check"), document.createTextNode(" " + gw.text));
+  gitEl.hidden = false;
+}
+
 function workspaceNote() {
   const note = $("f-workspace-note");
   const value = $("f-workspace").value.trim();
@@ -7638,6 +8252,32 @@ function workspaceNote() {
   note.textContent = pending ? "This folder does not exist yet. It is created when the mission starts." : "";
   note.hidden = !pending;
   syncNewAttach();
+  clearTimeout(S.newGit.timer);
+  if (pending || !(value.startsWith("/") || value.startsWith("~"))) {
+    S.newGit.path = "";
+    S.newGit.git = null;
+    renderNewWorkspaceGit();
+    return;
+  }
+  if (S.newGit.path === value && S.newGit.git !== null) {
+    renderNewWorkspaceGit();
+    return;
+  }
+  const seq = ++S.newGit.seq;
+  S.newGit.timer = setTimeout(async () => {
+    try {
+      const view = await api("GET", C.fsDirsUrl(value));
+      if (seq !== S.newGit.seq) return;
+      S.newGit.path = value;
+      S.newGit.git = view && view.git ? view.git : null;
+      renderNewWorkspaceGit();
+    } catch {
+      if (seq !== S.newGit.seq) return;
+      S.newGit.path = value;
+      S.newGit.git = null;
+      renderNewWorkspaceGit();
+    }
+  }, 180);
 }
 
 function hideCreateAsk() {
@@ -7785,6 +8425,18 @@ function renderPicker({ focus = false } = {}) {
     if (!PK.showHidden && hiddenCount) words.push(`${C.count(hiddenCount, "hidden folder")} not shown.`);
     if (listing.more > 0) words.push(`${C.num(listing.more)} more are not listed.`);
     if (!PK.error) pickerSay(words.join(" "));
+  }
+  const pGit = $("picker-git");
+  if (pGit) {
+    const gw = listing && !PK.loading ? C.workspaceGitWarning(listing.git) : null;
+    if (gw) {
+      pGit.className = "picker-git " + (gw.dirty ? "git-dirty" : "git-clean");
+      pGit.replaceChildren(icon(gw.dirty ? "alert" : "check"), document.createTextNode(" " + gw.text));
+      pGit.hidden = false;
+    } else {
+      pGit.hidden = true;
+      pGit.replaceChildren();
+    }
   }
   const choice = PK.choice;
   $("picker-choice").textContent = choice ? (choice.create ? `New folder: ${choice.path} (made when the mission starts)` : choice.path) : "";
@@ -8481,20 +9133,11 @@ $("picker").addEventListener("keydown", pickerEmptyKeys);
     try {
       if (!v.source.file) {
         await downloadAuthed(C.rawUrl(v.blob), `out-${String(v.blob).slice(0, 12)}.txt`);
-        viewerStatus("Downloaded full stored output.");
+        if (!EMBEDDED_DESK) viewerStatus("Downloaded full stored output.");
       } else {
-        const text = (v.lines || []).join("\n");
-        const base = String(v.source.file.path || "file.txt").split("/").pop() || "file.txt";
-        const blob = new Blob([text], { type: "text/plain;charset=utf-8" });
-        const obj = URL.createObjectURL(blob);
-        const a = document.createElement("a");
-        a.href = obj;
-        a.download = base;
-        document.body.append(a);
-        a.click();
-        a.remove();
-        setTimeout(() => URL.revokeObjectURL(obj), 60_000);
-        viewerStatus(v.done ? `Downloaded ${base}.` : `Downloaded loaded lines (${C.num(v.first)}–${C.num(v.last)} of ${C.num(v.total)}).`);
+        const base = String(v.source.file.path || "file").split("/").pop() || "file";
+        await downloadAuthed(C.fileRawUrl(v.source.file.session, v.source.file.path), base);
+        if (!EMBEDDED_DESK) viewerStatus(`Downloaded ${base}.`);
       }
     } catch (e) {
       viewerStatus("Download failed: " + e.message);
@@ -9138,6 +9781,93 @@ function targetFilterBar(tp) {
   return bar;
 }
 
+function scopeImportPanel(tp) {
+  const imp = tp.importScope;
+  const panel = el("form", "form tscope-import-panel");
+  panel.setAttribute("aria-label", "Import scope file");
+  const fmtSel = el("select");
+  for (const [val, label] of [
+    ["auto", "Auto-detect format"],
+    ["hackerone", "HackerOne JSON / CSV"],
+    ["bugcrowd", "Bugcrowd JSON / CSV"],
+    ["intigriti", "Intigriti JSON / CSV"],
+    ["yeswehack", "YesWeHack JSON"],
+    ["burp", "Burp Suite project scope JSON"],
+  ]) fmtSel.append(new Option(label, val));
+  fmtSel.value = imp.format || "auto";
+  fmtSel.disabled = imp.busy;
+  fmtSel.addEventListener("change", () => { imp.format = fmtSel.value; });
+
+  const fileInput = el("input");
+  fileInput.type = "file";
+  fileInput.accept = ".json,.csv,application/json,text/csv,text/plain";
+  fileInput.hidden = true;
+  const pickBtn = btn(imp.fileName ? `File: ${imp.fileName}` : "Choose file…", "small", () => fileInput.click());
+  pickBtn.disabled = imp.busy;
+
+  const payloadArea = el("textarea", "mono");
+  payloadArea.rows = 5;
+  payloadArea.placeholder = "Paste bug-bounty or Burp scope JSON/CSV here, or choose a file above…";
+  payloadArea.value = imp.payload || "";
+  payloadArea.disabled = imp.busy;
+  payloadArea.dataset.focusKey = "tscope-import:payload";
+  payloadArea.addEventListener("input", () => { imp.payload = payloadArea.value; });
+
+  fileInput.addEventListener("change", async () => {
+    const file = fileInput.files && fileInput.files[0];
+    if (!file) return;
+    try {
+      imp.fileName = file.name;
+      imp.payload = await file.text();
+      imp.error = null;
+      renderTargetPage();
+    } catch (e) {
+      imp.error = "Could not read file: " + e.message;
+      renderTargetPage();
+    }
+  });
+
+  const err = el("p", "error", imp.error || "");
+  err.setAttribute("role", "alert");
+  err.hidden = !imp.error;
+
+  const submit = btn(imp.busy ? "Importing…" : "Import scope", "primary small", () => {});
+  submit.type = "submit";
+  submit.disabled = imp.busy;
+  submit.dataset.focusKey = "tscope-import:submit";
+  const cancel = btn("Cancel", "small", () => { tp.importScope = null; renderTargetPage(); });
+  cancel.disabled = imp.busy;
+
+  add(panel,
+    add(el("div", "form-row"), add(el("label"), document.createTextNode("Format "), fmtSel), pickBtn, fileInput),
+    add(el("label", "field"), el("span", "", "Scope payload (JSON or CSV)"), payloadArea),
+    err,
+    add(el("div", "form-row"), submit, cancel));
+
+  panel.addEventListener("submit", async (ev) => {
+    ev.preventDefault();
+    const built = C.scopeImportBody(imp.format, imp.payload);
+    if (built.error) { imp.error = built.error; renderTargetPage(); return; }
+    imp.busy = true;
+    imp.error = null;
+    renderTargetPage();
+    try {
+      const res = await api("POST", `/api/targets/${encodeURIComponent(tp.name)}/import-scope`, built.body);
+      tp.importScope = null;
+      toast(C.formatScopeImport(res));
+      await loadTargetPage();
+      loadTargets();
+    } catch (e) {
+      if (tp.importScope) {
+        tp.importScope.busy = false;
+        tp.importScope.error = e.message;
+      }
+      renderTargetPage();
+    }
+  });
+  return panel;
+}
+
 function scopeEditor(tp) {
   const box = el("section", "tscope");
   box.setAttribute("aria-label", "Scope and settings");
@@ -9157,7 +9887,14 @@ function scopeEditor(tp) {
     }
     box.append(cols);
     if (tp.cfg.notes) box.append(el("p", "dim tnotes", tp.cfg.notes));
-    head.append(btn("Edit settings", "small", () => {
+    const importBtn = btn("Import scope JSON…", "small", () => {
+      tp.importScope = tp.importScope ? null : { format: "auto", payload: "", fileName: "", busy: false, error: null };
+      renderTargetPage();
+    });
+    importBtn.dataset.focusKey = "tscope:import";
+    importBtn.setAttribute("aria-expanded", String(!!tp.importScope));
+    const editBtn = btn("Edit settings", "small", () => {
+      tp.importScope = null;
       tp.edit = {
         scope: C.scopeText(tp.cfg.scope),
         exclude: C.scopeText(tp.cfg.exclude),
@@ -9168,7 +9905,9 @@ function scopeEditor(tp) {
         busy: false,
       };
       renderTargetPage();
-    }));
+    });
+    head.append(add(el("span", "tscope-head-actions"), importBtn, editBtn));
+    if (tp.importScope) box.append(scopeImportPanel(tp));
     return box;
   }
   const f = el("form", "form tscope-form");

@@ -130,13 +130,15 @@
 //! quote by lines recorded as stored, with its blank ends left out, and each of its four refusals;
 //! `render_report` full, minimal, and cut.
 
-use ferret_core::event::{ChildOutcome, Termination};
+use ferret_core::event::{ChildOutcome, Record, Termination};
+use ferret_core::file_coverage::{self, SourceCoverageSummary};
 use ferret_core::ledger::{GoalMetStatus, LedgerState, ObligationKind, StepStatus};
 use ferret_core::observe;
 use ferret_core::{BlobId, BlobStore};
 use ferret_tools::outputs::{self, Unopened};
 use ferret_tools::ToolCtx;
 use serde::{Deserialize, Serialize};
+use std::path::Path;
 
 pub struct YieldCtx<'a> {
     pub termination: Termination,
@@ -804,6 +806,52 @@ pub fn render_report(input: &ReportInput<'_>) -> String {
     sections.join("\n\n")
 }
 
+/// Threshold below which [`format_source_coverage_for_judge`] lists sample uninspected in-scope
+/// files so a read-only finish verifier/judge can spot completion bias immediately.
+pub const LOW_COVERAGE_SAMPLE_THRESHOLD_PCT: f64 = 50.0;
+const JUDGE_UNINSPECTED_SAMPLE_MAX: usize = 10;
+
+/// Render a factual, information-only [`SourceCoverageSummary`] section for the finish
+/// verifier/judge brief. Returns `None` when the workspace has no in-scope source files.
+pub fn format_source_coverage_for_judge(summary: &SourceCoverageSummary) -> Option<String> {
+    if summary.total_in_scope == 0 {
+        return None;
+    }
+    let cap = if summary.truncated { "+" } else { "" };
+    let cap_note = if summary.truncated { ", enumeration capped" } else { "" };
+    let sweep = if summary.deterministic_sweep_ran { "yes" } else { "no" };
+    let mut lines = vec![
+        "Workspace source-file coverage (harness-tracked, informational):".to_string(),
+        format!(
+            "- Source files opened via `read`: {}/{}{cap} ({:.1}%{cap_note})",
+            summary.files_read, summary.total_in_scope, summary.coverage_pct
+        ),
+        format!("- Source files matched/listed via `grep`/`glob`: {}", summary.files_matched_or_listed),
+        format!("- Deterministic sweep search/script ran: {sweep}"),
+    ];
+    if summary.coverage_pct < LOW_COVERAGE_SAMPLE_THRESHOLD_PCT && !summary.uninspected_sample.is_empty() {
+        let shown: Vec<String> = summary
+            .uninspected_sample
+            .iter()
+            .take(JUDGE_UNINSPECTED_SAMPLE_MAX)
+            .map(|p| {
+                let clean: String = p.chars().map(|c| if c == '\n' || c == '\r' { ' ' } else { c }).collect();
+                format!("  - {}", ferret_core::tagsafe::neutralize(&clean))
+            })
+            .collect();
+        lines.push(format!("- Sample uninspected in-scope files ({} shown):", shown.len()));
+        lines.extend(shown);
+    }
+    Some(lines.join("\n"))
+}
+
+/// Analyze `workspace` against `records` and format the informational coverage block for the
+/// finish verifier/judge, or `None` when no in-scope source files exist.
+pub fn source_coverage_for_judge(workspace: &Path, records: &[Record]) -> Option<String> {
+    let summary = file_coverage::analyze_workspace_coverage(workspace, records);
+    format_source_coverage_for_judge(&summary)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -871,6 +919,8 @@ mod tests {
             claims: vec![
                 Claim {
                     assets: Vec::new(),
+                    branches_from: Vec::new(),
+                    challenges: Vec::new(),
                     id: "c1".into(),
                     text: "settled".into(),
                     status: ClaimStatus::Supported,
@@ -879,6 +929,8 @@ mod tests {
                 },
                 Claim {
                     assets: Vec::new(),
+                    branches_from: Vec::new(),
+                    challenges: Vec::new(),
                     id: "c3".into(),
                     text: "Parser handles nesting".into(),
                     status: ClaimStatus::Open,
@@ -1589,5 +1641,41 @@ The agent's own words follow, unverified. Every line of them starts with \">\"; 
         assert!(e.contains("is empty"), "{e}");
         let e = check_quotes(&ctx, &[q(&h, 0, 2, "beta line two")]).await.err().unwrap_or_default();
         assert!(e.contains("not valid"), "{e}");
+    }
+
+    #[test]
+    fn source_coverage_for_judge_formats_low_and_high_coverage_cleanly() {
+        let empty = SourceCoverageSummary::default();
+        assert_eq!(format_source_coverage_for_judge(&empty), None);
+
+        let low = SourceCoverageSummary {
+            total_in_scope: 148,
+            files_read: 12,
+            files_matched_or_listed: 35,
+            coverage_pct: 8.1,
+            uninspected_sample: (0..12).map(|i| format!("src/mod_{i:02}.rs")).collect(),
+            deterministic_sweep_ran: false,
+            truncated: false,
+        };
+        let low_text = format_source_coverage_for_judge(&low).expect("expected coverage block");
+        assert!(low_text.contains("Source files opened via `read`: 12/148 (8.1%)"), "{low_text}");
+        assert!(low_text.contains("Source files matched/listed via `grep`/`glob`: 35"), "{low_text}");
+        assert!(low_text.contains("Deterministic sweep search/script ran: no"), "{low_text}");
+        assert!(low_text.contains("Sample uninspected in-scope files (10 shown):"), "{low_text}");
+        assert!(low_text.contains("  - src/mod_09.rs") && !low_text.contains("src/mod_10.rs"), "{low_text}");
+
+        let high = SourceCoverageSummary {
+            total_in_scope: 10,
+            files_read: 8,
+            files_matched_or_listed: 10,
+            coverage_pct: 80.0,
+            uninspected_sample: vec!["src/z1.rs".into(), "src/z2.rs".into()],
+            deterministic_sweep_ran: true,
+            truncated: false,
+        };
+        let high_text = format_source_coverage_for_judge(&high).expect("expected coverage block");
+        assert!(high_text.contains("Source files opened via `read`: 8/10 (80.0%)"), "{high_text}");
+        assert!(high_text.contains("Deterministic sweep search/script ran: yes"), "{high_text}");
+        assert!(!high_text.contains("Sample uninspected"), "{high_text}");
     }
 }

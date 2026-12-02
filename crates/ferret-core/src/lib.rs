@@ -15,18 +15,21 @@
 //! - [`journal`] sealed append-only journal that stores ledger ops
 //! - [`observe`] what the model has been shown: coverage, repetition, staleness, quote checks
 //! - [`sarif`]   SARIF 2.1.0 export for structured security findings and surface coverage
+//! - [`advisory`] deterministic GHSA Markdown and ASF plain-text vulnerability advisory export
 //! - [`scorecard`] what a session's work took: steps, malformed calls, refusals, verdicts
 //! - [`lineage`] a model profile's family, alignment and data recipient
 //! - [`config`]  configuration file and on-disk layout
 //! - [`ingest`]  pure-Rust parsers for bounty scopes, OpenAPI/Swagger, GraphQL introspection, and JS sourcemaps
 
 pub mod admit;
+pub mod advisory;
 pub mod blob;
 pub mod compaction;
 pub mod config;
 pub mod creds;
 pub mod estimate;
 pub mod event;
+pub mod file_coverage;
 pub mod har;
 pub mod ids;
 pub mod image;

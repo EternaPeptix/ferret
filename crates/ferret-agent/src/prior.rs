@@ -691,6 +691,8 @@ mod tests {
     fn claim(id: &str, text: &str, status: ClaimStatus, evidence: &[&str]) -> Claim {
         Claim {
             assets: Vec::new(),
+            branches_from: Vec::new(),
+            challenges: Vec::new(),
             id: id.into(),
             text: text.into(),
             status,
@@ -739,7 +741,16 @@ mod tests {
                 note: String::new(),
                 evidence: vec![],
             }],
-            dead_ends: vec![DeadEnd { id: "x1".into(), what: "tried mmap".into(), why: "segfaults".into(), n: 1 }],
+            dead_ends: vec![DeadEnd {
+                id: "x1".into(),
+                what: "tried mmap".into(),
+                why: "segfaults".into(),
+                surface: None,
+                parent_claim: None,
+                failed_assumption: None,
+                remaining_gap: None,
+                n: 1,
+            }],
             reflections: vec![Reflection {
                 id: "r1".into(),
                 ruled_out: "a".into(),
@@ -973,8 +984,22 @@ mod tests {
         };
         let asset_id = asset.id().unwrap();
         let state = through_ops(vec![
-            LedgerOp::DeadEnd { what: "login form".into(), why: "needs a credential".into() },
-            LedgerOp::DeadEnd { what: "admin panel".into(), why: "needs the admin role".into() },
+            LedgerOp::DeadEnd {
+                what: "login form".into(),
+                why: "needs a credential".into(),
+                surface: None,
+                parent_claim: None,
+                failed_assumption: None,
+                remaining_gap: None,
+            },
+            LedgerOp::DeadEnd {
+                what: "admin panel".into(),
+                why: "needs the admin role".into(),
+                surface: None,
+                parent_claim: None,
+                failed_assumption: None,
+                remaining_gap: None,
+            },
             LedgerOp::Security(SecurityOp::AssetUpsert { asset }),
             LedgerOp::Security(SecurityOp::BlockedOn {
                 target: "x1".into(),

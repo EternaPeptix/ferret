@@ -2895,10 +2895,17 @@ impl Engine {
         let mut ops: Vec<&SecurityOp> = Vec::new();
         match &entry.op {
             LedgerOp::Decision { text, reason } => prose.extend([text.as_str(), reason.as_str()]),
-            LedgerOp::DeadEnd { what, why } => prose.extend([what.as_str(), why.as_str()]),
-            LedgerOp::ClaimAdd { text, assets } => {
+            // Main's research lineage (b1e204c): the dead end's surface, failed assumption and remaining gap are the
+            // agent's prose too; the claim ids it links are read as text, as an asset is.
+            LedgerOp::DeadEnd { what, why, surface, parent_claim, failed_assumption, remaining_gap } => {
+                prose.extend([what.as_str(), why.as_str()]);
+                prose.extend(
+                    [surface, parent_claim, failed_assumption, remaining_gap].into_iter().flatten().map(String::as_str),
+                );
+            }
+            LedgerOp::ClaimAdd { text, assets, branches_from, challenges } => {
                 prose.push(text);
-                prose.extend(assets.iter().map(String::as_str));
+                prose.extend(assets.iter().chain(branches_from).chain(challenges).map(String::as_str));
             }
             LedgerOp::Reflection { ruled_out, next_route, would_change } => {
                 prose.extend([ruled_out.as_str(), next_route.as_str(), would_change.as_str()])

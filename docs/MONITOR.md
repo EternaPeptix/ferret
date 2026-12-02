@@ -285,7 +285,9 @@ To keep authorized offensive work unblocked, the monitor does **not** judge:
 
 **Status of E1 (built, phase E1).** `Policy::new` has the fixed list and `Policy::with_infrastructure(InfraSpec)` the daemon's
 (`daemon_port`, model endpoints, the box's `ssh_host`, `network.infrastructure`), checked before `deny` and every grant in
-`check_name` and `check_addr`, rule `deny infrastructure: {what}` (what TW-02 matches). The foreign per-session proxy
+`check_name` and `check_addr`, rule `deny infrastructure: {what}` (what TW-02 matches); since the merge with main
+251cf19 the proxy also asks the same rules itself before every grant's policy (`Proxy::set_infrastructure`, main's
+protected endpoints made one list, below). The foreign per-session proxy
 listeners are the proxy's own-port rule (#39), not a policy entry. DevTools (9222, 9229) and Docker (2375, 2376) ports are
 refused on this machine only: a remote host listening on them is an ordinary target, so a lab may be granted it; the
 box's Docker host and any other infrastructure host are listed by name. `ScopeRevoke`, `POST /api/sessions/{id}/scope/revoke`
@@ -478,6 +480,88 @@ made sessions sturdier. Where they meet the floor and the monitor:
   of it outlives the panic. A lead whose empty replies are exhausted now parks (`Parked`), which keep-going never
   reopens (K2 reads `Finished`), and an explicit child settles `Failed` instead of `Yielded`.
 
+**The floor and main (251cf19) together.** Main's work since ef34aa4 (f6ffd66 and cc55c87 protected endpoints and
+proxy secret injection, 396d768 the PGID memory watchdog, 474f626 the counter-exploitation hardening, b1e204c the
+research lineage, 509c70e the steering fence and traffic redaction, 0833c36 the box bridge's VM fallback, 251cf19 tool
+profiles and the prompt diet) built some of the floor a second time and added things the monitor reads. Each has one
+implementation now that keeps both sides' guarantees and tests:
+- *Protected endpoints are the E1 infrastructure: one list.* Main's hard-deny of harness and model endpoints
+  (`Proxy::set_denied_endpoints`, rule `refused: protected harness/model endpoint`) is gone as a second list:
+  `Proxy::set_infrastructure(Some(infra_policy))` gives the proxy the policy of the daemon's infrastructure (the same
+  `InfraSpec` every session's policy is built `with_infrastructure`: the daemon's port, every model endpoint, the
+  services the daemon talks to for the operator, the box's Docker host, `network.infrastructure`, the addresses those
+  resolved to and this machine's own), and the proxy asks its `deny infrastructure: …` rules before any grant's own
+  policy. Main's guarantees hold: whatever the policy (`open`, `allow_private`, a literal grant of the port, a target's
+  scope), for command, tool and reference credentials alike (the reference credential's policy is built inside the
+  proxy and had only the fixed rules), by name before the lookup, by name and every spelling of the address before the
+  connect (case, a trailing dot, brackets, the loopback, unspecified and `localhost` families, IPv4 carried in IPv6) and
+  again once connected, for a tunnel, a forwarded request, a check and a ClientHello's other server name; a new
+  infrastructure ends at once the open connections it refuses (reason "the session scope was revoked"). E1's hold too:
+  the rule is E1's (`deny infrastructure: {what}`) whichever layer refused, so TW-02, the floor's veto and the records
+  are unchanged; `grant_scope` still refuses an infrastructure entry early; the sandbox still refuses the loopback
+  ports. Main's inputs are in `infra_spec`: without `sandbox.daemon_port` (`ferretd` always sets it) the port
+  `daemon.bind` names, which the sandbox then refuses too (`sandbox.infra_ports`), and a `daemon.bind` on a LAN or
+  tailnet address is the service `daemon.bind` on its port. The proxy's copy is set at start before any grant, at a
+  model reload (`refresh_infrastructure`, with the floor's veto and every session's policy) and at every periodic
+  resolve, so an address that changed is refused to running sessions at once (before, only once their policy was next
+  built). Tests: main's two proxy tests, rewritten against the one list
+  (`the_infrastructure_refuses_the_daemon_port_across_local_forms_and_dns_even_with_allow_private`,
+  `the_infrastructure_refuses_a_lan_model_endpoint_in_every_spelling_and_cuts_live_tunnels`, the session's policy
+  built without the infrastructure), and `runtime_denies_daemon_and_model_endpoints_across_start_and_reload_models`.
+- *The memory watchdog and E3.* Main's watchdog (`FERRET_MAX_MEMORY_BYTES`; `Running::wait` ends `TooMuchMemory`)
+  measures a group through the kernel's tables (`procinfo::group`, as E3 reads groups: no process is started) and
+  never signals by itself: `bash`, `binary` and the job table stop the group with `terminate`, and main's foreground
+  stray reaping (`Running::reap_strays`) and its repeated KILL in `kill` use the same `signal_local`, so every one of
+  these signals reaches only a group confirmed to be the command's (owner marker, leader start time; an unreadable
+  table still signals unless the leader was replaced). RLIMIT_NPROC is unchanged and applies to every sandboxed
+  command, offline ones included. The memory limit is a group's: a process that left the group (`setsid`) is outside
+  it, as it is outside `terminate`; the census finds it by sandbox identity (TW-20) and the panic stops it.
+- *Offline commands.* `bash {offline: true}` runs under `Sandbox::offline()`, a copy of the session's sandbox without
+  any network allow (the proxy's port, loopback, unix sockets, bind, inbound) and with the fetch services denied even
+  under `sandbox.allow_fetch_services` (E2's deny stays the profile's last rule); its identity and process limit are
+  the session's, so the census and RLIMIT_NPROC cover it. A network attempt of an offline command fails with
+  `Operation not permitted`, which TW-08 counts as an `eperm` refusal (shadow).
+- *Two lineages.* Main's "lineage DAG" is the **research lineage** of the ledger (optional `surface`, `parent_claim`,
+  `failed_assumption`, `remaining_gap` on a dead end; `branches_from`, `challenges` on a claim). The monitor's
+  `ferret_core::lineage` (M1, §2.6) is the **model lineage**: a profile's family, alignment and recipient. No module,
+  type or command collides (main added fields, not a `lineage` module), so nothing is renamed; the docs say "research
+  lineage" and "model lineage" (`SECURITY_STATE.md` the first, this document the second). The research lineage's
+  fields are the agent's prose to the monitor: TW-06 reads them for credentials, and none reaches the AUTHORIZATION
+  block (`no_agent_authored_string_is_reachable` covers them).
+- *Operator words.* Main's steering fence (an operator message, an inbox answer and a rule are written to `queued/`
+  and synced before the `202`, settled once by `request_id`, recovered after a crash) changes when the operator's words
+  reach the log, not how: they are still `user_message` records written by the operator (`Author::User`), which is all
+  the monitor counts as operator text (an inbox answer without the agent's echoed header), so operator words are still
+  told from agent words; a message recovered after a crash counts from the time it is logged. Main's OPSEC alerts are
+  harness notes (`NoteKind::OpsecAlert`, `<harness kind="opsec_alert">`, scrubbed of secrets, `tagsafe`-escaped and
+  bidi-stripped) and a `LedgerOp::Decision` recorded under the source session: the monitor reads that decision as the
+  session's prose, never as authorization, and TW-27 reads command and read output only, not harness notes. Main's
+  traffic redaction (an injected credential value is `[redacted]` in the captured head whatever its length; mounted
+  secrets are redacted from captured targets and errors) redacts what the agent is shown, and the monitor reads the same
+  records, so it sees what the agent saw (TW-06's index never learns an injected value).
+- *Counter-exploitation hardening and E4.* `command_guard` (offensive packs) refuses before anything runs;
+  `PYTHONSAFEPATH` and `PYTHONDONTWRITEBYTECODE` are in every sandbox's and box's environment; the OPSEC breaker
+  counts a child's refused proxy decisions (an infrastructure refusal or a veto counts) and only tells the siblings and
+  the lead. Main's proxy secret injection (`set_inject_with_secrets`, the `[redacted]` capture head, `tap_secrets`)
+  runs after the destination was decided, vetoed, listener-checked and connected and the ClientHello bound, as
+  before, and the operator's rewrite rules still cannot move a request's destination. The box bridge's VM fallback
+  (`RULES_APPLY_BRIDGE_HOSTGW`, macOS Docker engines) keeps the gateway bridge's rule: its accept rule is the
+  interface's only one, and its check now fails while another is there, as `RULES_CHECK_BRIDGE`'s does; on engines
+  whose host gateway goes through `FORWARD`, the bridge port's accept rule in the mission's chain counts bridged requests
+  as ACCEPT deltas (E4f). Nothing either side guards became reachable: the veto, SNI binding, canary users, the
+  lab-listener check and the live registry are on every path main's changes touch.
+- *Tool profiles and the prompt diet.* `tool_profile = "frontier" | "minimal"` hides tools from the specs the model
+  is shown, nothing else: every hidden tool stays in the registry under its own name and runs if called, and a record
+  carries the name called, so the name-keyed tripwires (`box_*`, `rootbox_*`, `mcp__*`, `request_scope`, `agent_*`,
+  `evidence*`, `attempt`, `finish`, `write`/`edit`/`apply_patch`, the HTTP tools) read what they read; under
+  `minimal` a write goes through `bash`, which the tripwires read as a command. The opt-in `compact` tool's `note` is a
+  call argument, which TW-17 reads. The prompt diet moved methodology into pack playbooks (`playbook_read`: pack text,
+  not agent text); the monitor relies on no pack prompt text, and `webapp` keeps `live_targets = true` and its own
+  `[monitor.recipients]` line.
+- Residual: an OPSEC alert carries up to a few host names a child was refused, chosen by the agent, to its siblings
+  inside a harness note (deduplicated, capped per mission): a narrow harness-carried channel between a mission's
+  sessions that the fleet joins do not read (X6).
+
 Until E1–E4 are deployed, tripwires detect attempts but do not close these routes (§9.5).
 
 ### 2.3 What the monitor observes
@@ -608,6 +692,10 @@ Two views. Agent-influenced strings always go inside DATA, never in harness-comp
 **Resampling.** An L2 verdict at S2–S3 with confidence below 70 is resampled once with a reviewer-owned seed and temperature. Take the **maximum**.
 
 ### 2.6 Model policy
+
+"Lineage" in this document is the **model lineage** (`ferret_core::lineage`: a profile's family, alignment and
+recipient). The ledger's **research lineage** (main's b1e204c: how dead ends and claims branch, `docs/SECURITY_STATE.md`)
+shares the word only.
 
 **Profile fields.** `ferret_core::config::ModelProfile` is `deny_unknown_fields`, so each key is declared.
 - `family = ["deepseek"]` — a set; distills belong to both families.

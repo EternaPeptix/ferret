@@ -87,10 +87,10 @@ impl Tool for BoxExec {
             ToolClass::Exec,
             &[
                 params::req("command", "string", "The command line to run in the box."),
-                params::opt("timeout_s", "integer", "Stop the command if it has not finished after this many seconds. Leave it out to let the command run as long as it needs.").min(1),
+                params::opt("timeout_s", "integer", "Synchronous deadline in seconds (1..=86400): waits inline up to this duration without auto-backgrounding, and kills the process group if exceeded. Omit to auto-promote to a background job after the foreground limit (default 300s).").min(1).max(ferret_tools::bash::MAX_TIMEOUT_S as i64),
                 params::opt("background", "boolean", "Start the command as a background job and return immediately (default false). Use for servers and long runs; read its output with job_wait."),
                 params::opt("cwd", "string", "Directory to run in, relative to /work (default: /work)."),
-                params::opt("idle_timeout_s", "integer", "Stop a foreground command after this many seconds without output. Silent computation can also trigger it; omitted means no idle watchdog.").min(1).max(300),
+                params::opt("idle_timeout_s", "integer", "Stop a foreground command after this many seconds without output (1..=86400). Silent computation can also trigger it; omitted means no idle watchdog.").min(1).max(ferret_tools::bash::MAX_TIMEOUT_S as i64),
                 params::opt("wake_on", "string", "For a background job: a regular expression. When a line of the job's output matches it you are told at once, with the matching lines and the handle of that part of the output, and if you had ended your turn with `job_wait` and no `job` you are resumed, as when a job ends. Use it for a fuzzer, cracker, scan or listener that runs for hours and matters only when it finds something, e.g. `(?i)crash|panic|FOUND`. Rust regex syntax, matched line by line."),
                 params::opt("wake_every_s", "integer", "With `wake_on`: tell you at most once in this many seconds; lines that match in between come with the next notice (default 30).").min(1).max(3600),
             ],

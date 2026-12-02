@@ -77,6 +77,8 @@ link-local addresses are refused unless `allow_private` lists them. Every decisi
   its own copy, with a check command the harness runs in every copy. Nothing reaches the workspace
   until the researcher adopts one scout's changes with `agent_adopt`. A check that ran in a copy is
   not a check of the workspace: the researcher re-runs it after adopting, and cites that run.
+- **Escalation before suppression.** Before shelving a low-impact observation as P3 or closing a blocked probe as `ruled_out`, `researcher` and `scout` check whether it is a bridge primitive (external URL/media fetch into downstream parsers/codecs, self-only sink chainable via auth flows, WAF-blocked input with parser differentials, or minor info leak unlocking a stronger boundary) and track follow-ups with linked `claim` (`branches_from` / `challenges`) and `dead_end` `note` (`remaining_gap`) records. Anti-slop discipline stays intact: if escalation fails or defenses hold, unescalated P3 items remain suppressed in `note` and never enter `fn-*` findings.
+- **Progressive-disclosure playbooks.** Optional `playbooks/*.md` guides (`client-parser-escalation`, `deterministic-sink-sweep`, `source-audit-and-repro`, `triage-and-prioritization`) are exposed to roles granted `playbook_read` (`researcher`, `scout` — not read-only `judge` or `chat`) as a compact static catalog in the frozen prompt header, preserving KV-cache prefixes while loading full playbook bodies on demand at the conversation tail via `playbook_read`.
 - **Long runs.** A fuzzer or a listener is a background job with `wake_on`: the session is resumed
   when its output has a matching line, instead of polling it.
 
@@ -111,7 +113,7 @@ ferret down && ferret up
 ferret run --pack vr -w <workspace> "…"
 ```
 
-The pack is self-contained (`pack.toml`, `harness.md`, `roles/*.md`; the daemon reads nothing in
+The pack is self-contained (`pack.toml`, `harness.md`, `roles/*.md`, and optional `playbooks/*.md`; the daemon reads nothing in
 `workspace/`). The daemon loads every directory
 under `~/.ferret/packs/` that holds a `pack.toml`, and refuses to start if one is invalid; the error is in
 `~/.ferret/logs/ferretd.log` (or on the terminal for `ferret daemon`). Loading checks every key and file, and

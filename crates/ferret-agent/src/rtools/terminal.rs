@@ -2,14 +2,21 @@
 //!
 //! CONTRACT.
 //!
-//! Security acceptance: mandatory asset coverage must be tested or explicitly deferred before either
-//! conclusion or finish, except after an operator release. For `require_oracle` roles, a met-goal
-//! conclusion and finish must cite attested execution evidence whose actual mission producer is
+//! Security acceptance: mandatory asset coverage must be tested or explicitly deferred, cleared surfaces
+//! must carry attested `run`-grade execution evidence, `reported` surfaces must be backed by an active
+//! structured `Finding` or a `run`-backed `Supported` claim (`SecurityState::unbacked_reports`), open
+//! `needs_follow_up` entries must be resolved, and high-confidence findings must carry attested supporting
+//! `run` evidence on a live claim before either conclusion or finish, except after an operator release.
+//! For `require_oracle` roles, a met-goal
+//! conclusion and finish must cite attested execution evidence (on an open or supported claim — never a
+//! `Refuted` or `Withdrawn` claim) whose actual mission producer is
 //! `oracle_check` in an independent child of the configured verifier role. Its stored root JSON must
 //! say passed=true and name the current operator contract digest. A printed banner, self-verification,
-//! another role/mission, or an older contract never qualifies. Negative conclusions do not run/load an
-//! oracle. Optional verdict disqualifiers synthesize objections and force rejection; existing output-
-//! opening and running-work checks still apply. Omitted disqualifiers preserve the old payload shape.
+//! another role/mission, or an older contract never qualifies. `auto_conclude_on_finish` likewise
+//! refuses evidence whose parent `Claim` is `Refuted` or `Withdrawn`. Negative conclusions do not
+//! run/load an oracle. Optional verdict disqualifiers synthesize objections and force rejection;
+//! existing output-opening and running-work checks still apply. Omitted disqualifiers preserve the old
+//! payload shape.
 //!
 //! These tools decide nothing by themselves about the loop: they record, then leave an
 //! [`Effect`](super::Effect) in `Shared` for the step loop. A tool that returns an error leaves no
@@ -274,6 +281,7 @@ use ferret_core::event::{
     ToolClass, ToolSpec, ToolStatus, TurnEndReason, META_OF_BLOB, META_REFUSAL, META_VERIFIED, REFUSAL_CEREMONY,
     REFUSAL_QUOTE, REFUSAL_VERIFIER,
 };
+use ferret_core::file_coverage::{self, SourceCoverageSummary};
 use ferret_core::ids::new_item_id;
 use ferret_core::ledger::{
     ClaimStatus, Evidence, EvidenceInput, EvidenceKind, GoalMetStatus, LedgerOp, LedgerState, ObligationKind,
@@ -340,6 +348,10 @@ async fn is_valid_oracle_blob(
 
 /// A successful security conclusion cites an actual oracle output from this lead's independently
 /// spawned, named verifier role. Printed JSON and another mission's receipts cannot satisfy it.
+fn claim_is_live(state: &LedgerState, claim_id: &str) -> bool {
+    state.claim_is_live(claim_id)
+}
+
 async fn check_mechanical_oracle(
     shared: &Shared,
     ctx: &ToolCtx,
@@ -357,11 +369,13 @@ async fn check_mechanical_oracle(
         "This role requires a mechanical oracle but has no named verifier. Correct the pack before accepting a security result.".to_string())?;
     let digest = ferret_tools::oracle::contract_digest(ctx)?;
     for id in evidence {
-        let Some(e) = state
-            .evidence
-            .iter()
-            .find(|e| &e.id == id && e.input.attested && e.input.supports && e.input.kind == EvidenceKind::Execution)
-        else {
+        let Some(e) = state.evidence.iter().find(|e| {
+            &e.id == id
+                && e.input.attested
+                && e.input.supports
+                && e.input.kind == EvidenceKind::Execution
+                && claim_is_live(state, &e.input.claim)
+        }) else {
             continue;
         };
         let Some(blob) = e.input.blob.as_ref() else {
@@ -393,7 +407,7 @@ fn check_security_coverage(state: &LedgerState) -> Result<(), String> {
             pending.join(", ")
         ));
     }
-    if state.security.has_open_coverage_gaps(&state.evidence) {
+    if state.security.has_open_coverage_gaps_with(state) {
         let unbacked = state.security.unbacked_clears(&state.evidence);
         if !unbacked.is_empty() {
             let items: Vec<String> = unbacked
@@ -402,6 +416,15 @@ fn check_security_coverage(state: &LedgerState) -> Result<(), String> {
                 .collect();
             return Err(format!(
                 "Security coverage clearances lack attested run-grade execution evidence: {}. Run the target and attach attested execution evidence with security_record coverage_update (or reopen as needs_follow_up) before finishing.",
+                items.join(", ")
+            ));
+        }
+        let unbacked_reports = state.security.unbacked_reports(state);
+        if !unbacked_reports.is_empty() {
+            let items: Vec<String> =
+                unbacked_reports.iter().map(|c| format!("{} ({} / {})", c.id, c.surface, c.risk_area)).collect();
+            return Err(format!(
+                "Reported security coverage entries lack an active structured finding or run-backed supported claim: {}. Record a finding with security_record finding_record, attach attested run-grade execution evidence to a supported claim via coverage_update, or reclassify the outcome before finishing.",
                 items.join(", ")
             ));
         }
@@ -415,7 +438,7 @@ fn check_security_coverage(state: &LedgerState) -> Result<(), String> {
             ));
         }
     }
-    let unbacked_findings = state.security.unbacked_high_confidence_findings(&state.evidence);
+    let unbacked_findings = state.security.unbacked_high_confidence_findings_with(state);
     if !unbacked_findings.is_empty() {
         let items: Vec<String> = unbacked_findings.iter().map(|f| format!("{} ({})", f.id, f.title)).collect();
         return Err(format!(
@@ -510,6 +533,22 @@ pub fn finish_brief_limited(
     evidence: &[String],
     blobs: Option<&BlobStore>,
     limits_of: &dyn Fn(&BlobId) -> Vec<String>,
+) -> Brief {
+    finish_brief_with_coverage(ledger, answer, quotes, not_established, evidence, blobs, limits_of, None)
+}
+
+/// [`finish_brief_limited`] that also includes an informational, harness-tracked workspace
+/// [`SourceCoverageSummary`] so the finish verifier/judge can immediately spot completion bias.
+#[allow(clippy::too_many_arguments)]
+pub fn finish_brief_with_coverage(
+    ledger: &LedgerState,
+    answer: &str,
+    quotes: &[crate::gate::VerifiedQuote],
+    not_established: Option<&str>,
+    evidence: &[String],
+    blobs: Option<&BlobStore>,
+    limits_of: &dyn Fn(&BlobId) -> Vec<String>,
+    source_coverage: Option<&SourceCoverageSummary>,
 ) -> Brief {
     let goal = ledger.goal.as_deref().unwrap_or("(no goal recorded)");
     let mut parts = vec![format!("Goal (set by the operator):\n{goal}")];
@@ -659,6 +698,10 @@ pub fn finish_brief_limited(
         .collect();
     if !limited.is_empty() {
         parts.push(format!("Cited outputs that did not cover everything (their limits):\n{}", limited.join("\n")));
+    }
+
+    if let Some(cov) = source_coverage.and_then(gate::format_source_coverage_for_judge) {
+        parts.push(cov);
     }
 
     let question = if unreachable.is_some() {
@@ -919,6 +962,12 @@ impl Finish {
                     "Cannot conclude the goal: `{id}` is not attested supporting evidence in this mission."
                 )));
             };
+            if !claim_is_live(state, &ev.input.claim) {
+                return Err(err_out(format!(
+                    "Evidence {id} belongs to claim {}, which was refuted or withdrawn, so it cannot back the goal-met conclusion. Cite attested, supporting execution evidence on an open or supported claim.",
+                    ev.input.claim
+                )));
+            }
             if ev.input.kind == EvidenceKind::Execution && ev.n > min_n {
                 existing_has_fresh_run = true;
             } else if ev.input.kind != EvidenceKind::Execution {
@@ -988,7 +1037,15 @@ impl Finish {
         if !verified.is_empty() {
             let summary = cut_chars(answer.trim(), 240);
             let (_, st) = s
-                .ledger_append(false, LedgerOp::ClaimAdd { text: summary.clone(), assets: Vec::new() })
+                .ledger_append(
+                    false,
+                    LedgerOp::ClaimAdd {
+                        text: summary.clone(),
+                        assets: Vec::new(),
+                        branches_from: Vec::new(),
+                        challenges: Vec::new(),
+                    },
+                )
                 .map_err(err_out)?;
             let claim_id =
                 st.claims.last().map(|c| c.id.clone()).ok_or_else(|| {
@@ -1148,10 +1205,14 @@ impl Finish {
                 let why = format!("the role `{}` has no verifier role in its pack", s.role.name);
                 return self.hold_unverified(&why, None);
             };
+            let source_coverage = read_records(&s.log_path)
+                .ok()
+                .map(|report| file_coverage::analyze_workspace_coverage(&ctx.workspace, &report.records))
+                .filter(|summary| summary.total_in_scope > 0);
             let req = SpawnReq {
                 role,
                 mode: SpawnMode::Fresh,
-                brief: finish_brief_limited(
+                brief: finish_brief_with_coverage(
                     &state,
                     answer,
                     verified,
@@ -1159,6 +1220,7 @@ impl Finish {
                     &evidence,
                     Some(&ctx.blobs),
                     &|b| s.output_limits(b),
+                    source_coverage.as_ref(),
                 ),
                 budget: Budget {
                     max_steps: Some(s.agents.child_max_steps),
@@ -1170,6 +1232,7 @@ impl Finish {
                 harness: true,
                 prerequisite: None,
                 workspace: Workspace::Shared,
+                verifying_finding: None,
             };
             // A verifier that cannot be run is a fault of the harness: it is retried with a fresh one, and when
             // it still cannot be run the finish is held, never escalated and never delivered as verified.
@@ -2422,7 +2485,12 @@ mod tests {
 
     fn observed_evidence(r: &Rig, body: &str, tool: &str, session: &str, role: Option<&str>) -> String {
         r.user_op(LedgerOp::GoalSet { text: "fixture goal".into() });
-        r.model_op(LedgerOp::ClaimAdd { text: "fixture observation".into(), assets: Vec::new() });
+        r.model_op(LedgerOp::ClaimAdd {
+            text: "fixture observation".into(),
+            assets: Vec::new(),
+            branches_from: Vec::new(),
+            challenges: Vec::new(),
+        });
         let blob = r.env.ctx.blobs.put_bytes(body.as_bytes()).unwrap();
         r.orch.produced(&blob, session, "oracle-call", tool, ToolClass::Exec);
         if let Some(role) = role {
@@ -2918,7 +2986,12 @@ mod tests {
     #[tokio::test]
     async fn lead_finish_with_open_items_is_refused() {
         let r = lead();
-        r.model_op(LedgerOp::ClaimAdd { text: "the parser is fixed".into(), assets: Vec::new() });
+        r.model_op(LedgerOp::ClaimAdd {
+            text: "the parser is fixed".into(),
+            assets: Vec::new(),
+            branches_from: Vec::new(),
+            challenges: Vec::new(),
+        });
         let res = r.call("finish", json!({"answer": "all done"})).await;
         assert_eq!(res.status, Status::Error);
         assert!(res.text.contains("still has open items"), "{}", res.text);
@@ -3037,7 +3110,12 @@ mod tests {
     /// Record a run of the target: a supported claim with attested execution evidence. Returns the evidence id.
     fn record_run(r: &Rig) -> String {
         let claim = format!("c{}", r.shared.ledger().unwrap().claims.len() + 1);
-        r.model_op(LedgerOp::ClaimAdd { text: "the target runs".into(), assets: Vec::new() });
+        r.model_op(LedgerOp::ClaimAdd {
+            text: "the target runs".into(),
+            assets: Vec::new(),
+            branches_from: Vec::new(),
+            challenges: Vec::new(),
+        });
         r.model_op(LedgerOp::EvidenceAdd(EvidenceInput {
             claim: claim.clone(),
             kind: EvidenceKind::Execution,
@@ -3061,7 +3139,12 @@ mod tests {
     /// it fails if the evidence tool records a scan as a run. Returns the evidence id.
     async fn record_analysis(r: &Rig) -> String {
         let claim = format!("c{}", r.shared.ledger().unwrap().claims.len() + 1);
-        r.model_op(LedgerOp::ClaimAdd { text: "the target has a vulnerable dependency".into(), assets: Vec::new() });
+        r.model_op(LedgerOp::ClaimAdd {
+            text: "the target has a vulnerable dependency".into(),
+            assets: Vec::new(),
+            branches_from: Vec::new(),
+            challenges: Vec::new(),
+        });
         let h = r.output_graded(
             "pkg:cargo/time@0.1.44 RUSTSEC-2020-0071 reachable\n",
             "dep_scan",
@@ -3268,7 +3351,14 @@ mod tests {
         let id = asset.id().unwrap();
         r.model_op(LedgerOp::Security(SecurityOp::AssetUpsert { asset }));
         r.model_op(LedgerOp::PlanAdd { text: "try the other parser".into() });
-        r.model_op(LedgerOp::DeadEnd { what: "regex parser".into(), why: "no recursion".into() });
+        r.model_op(LedgerOp::DeadEnd {
+            what: "regex parser".into(),
+            why: "no recursion".into(),
+            surface: None,
+            parent_claim: None,
+            failed_assumption: None,
+            remaining_gap: None,
+        });
         let before = r.shared.ledger().unwrap();
         let res = r.call("finish", json!({"answer": "No result."})).await;
         assert_eq!(res.status, Status::Error, "{}", res.text);
@@ -3434,7 +3524,12 @@ mod tests {
         assert_eq!(spawn_count(&r), 1);
         assert_eq!(open_objections(&r), 2);
         // Static evidence and unattested records settle nothing; an execution record after them does.
-        r.model_op(LedgerOp::ClaimAdd { text: "read the source".into(), assets: Vec::new() });
+        r.model_op(LedgerOp::ClaimAdd {
+            text: "read the source".into(),
+            assets: Vec::new(),
+            branches_from: Vec::new(),
+            challenges: Vec::new(),
+        });
         r.model_op(LedgerOp::EvidenceAdd(EvidenceInput {
             claim: "c2".into(),
             kind: EvidenceKind::Static,
@@ -4712,6 +4807,8 @@ mod tests {
     fn brief_lists_supported_claims_and_cuts_long_quotes() {
         let claim = |id: &str, text: &str, status| ferret_core::ledger::Claim {
             assets: Vec::new(),
+            branches_from: Vec::new(),
+            challenges: Vec::new(),
             id: id.into(),
             text: text.into(),
             status,
@@ -4760,6 +4857,8 @@ mod tests {
         let st = LedgerState {
             claims: vec![ferret_core::ledger::Claim {
                 assets: Vec::new(),
+                branches_from: Vec::new(),
+                challenges: Vec::new(),
                 id: "c1".into(),
                 text: "it works".into(),
                 status: ClaimStatus::Supported,
@@ -4792,7 +4891,12 @@ mod tests {
     #[tokio::test]
     async fn finish_gives_the_verifier_the_handles_of_the_evidence_it_rests_on() {
         let r = lead();
-        r.model_op(LedgerOp::ClaimAdd { text: "the parser is fixed".into(), assets: Vec::new() });
+        r.model_op(LedgerOp::ClaimAdd {
+            text: "the parser is fixed".into(),
+            assets: Vec::new(),
+            branches_from: Vec::new(),
+            challenges: Vec::new(),
+        });
         let h = r.output("line one\nline two\n", "bash", ToolClass::Exec);
         r.model_op(LedgerOp::EvidenceAdd(EvidenceInput {
             claim: "c1".into(),
@@ -4975,7 +5079,12 @@ mod tests {
 
         // Once concluded, an open claim causes check_finish_lead refusal tagged REFUSAL_CEREMONY.
         conclude_met(&r_std).await;
-        r_std.model_op(LedgerOp::ClaimAdd { text: "left open".into(), assets: Vec::new() });
+        r_std.model_op(LedgerOp::ClaimAdd {
+            text: "left open".into(),
+            assets: Vec::new(),
+            branches_from: Vec::new(),
+            challenges: Vec::new(),
+        });
         let open_ref = r_std.call("finish", json!({"answer": "Done"})).await;
         assert_eq!(open_ref.status, Status::Error);
         assert_eq!(open_ref.meta.get(META_REFUSAL), Some(&json!(REFUSAL_CEREMONY)));
@@ -5080,7 +5189,7 @@ mod tests {
     /// A supported claim with attested execution evidence from `call-0`; returns the evidence id.
     fn claim_about(r: &Rig, text: &str, assets: Vec<String>) -> String {
         let claim = format!("c{}", r.shared.ledger().unwrap().claims.len() + 1);
-        r.model_op(LedgerOp::ClaimAdd { text: text.into(), assets });
+        r.model_op(LedgerOp::ClaimAdd { text: text.into(), assets, branches_from: Vec::new(), challenges: Vec::new() });
         r.model_op(LedgerOp::EvidenceAdd(EvidenceInput {
             claim: claim.clone(),
             kind: EvidenceKind::Execution,
@@ -5205,7 +5314,12 @@ mod tests {
 
         // 2. Security state with static-only `ruled_out` clear -> finish refused naming the cv-* ID.
         let r = crate::rtools::testkit::rig_with(core_lead, false, true, ferret_core::config::AgentsCfg::default());
-        r.model_op(LedgerOp::ClaimAdd { text: "surface check".into(), assets: vec![] });
+        r.model_op(LedgerOp::ClaimAdd {
+            text: "surface check".into(),
+            assets: vec![],
+            branches_from: Vec::new(),
+            challenges: Vec::new(),
+        });
         let read_blob = r.env.ctx.blobs.put_bytes(b"fn check_auth() {}\n").unwrap();
         r.model_op(LedgerOp::EvidenceAdd(EvidenceInput {
             claim: "c1".into(),
@@ -5228,6 +5342,8 @@ mod tests {
             reason: None,
             control: Some("check_auth".into()),
             location: Some("src/auth.rs:1".into()),
+            control_sha256: None,
+            control_commit: None,
             evidence: vec!["e1".into()],
             asset: None,
         }));
@@ -5243,6 +5359,8 @@ mod tests {
             reason: Some("need runtime test".into()),
             control: None,
             location: None,
+            control_sha256: None,
+            control_commit: None,
             evidence: vec![],
         }));
         let blocked_fu = r.call("finish", json!({"answer": "still open"})).await;
@@ -5271,6 +5389,8 @@ mod tests {
             reason: None,
             control: Some("check_auth".into()),
             location: Some("src/auth.rs:1".into()),
+            control_sha256: None,
+            control_commit: None,
             evidence: vec!["e2".into()],
         }));
 
@@ -5350,5 +5470,175 @@ mod tests {
         });
         let ok = r.call("finish", json!({"answer": "all verified with execution evidence"})).await;
         assert_eq!(ok.status, Status::Ok, "{}", ok.text);
+    }
+
+    #[tokio::test]
+    async fn auto_conclude_on_finish_rejects_evidence_on_refuted_or_withdrawn_claim() {
+        for dead_status in [ClaimStatus::Refuted, ClaimStatus::Withdrawn] {
+            let cfg =
+                ferret_core::config::AgentsCfg { compact_tools: true, verify_finish: false, ..Default::default() };
+            let r = rig_with(core_role("lead"), false, true, cfg);
+            r.user_op(LedgerOp::GoalSet { text: "verify service behaviour".into() });
+            let run_handle = r.output("PASS: smoke check ok\n", "bash", ToolClass::Exec);
+            let run_blob = r.env.ctx.blobs.resolve(&run_handle).unwrap();
+            r.model_op(LedgerOp::ClaimAdd {
+                text: "initial hypothesis".into(),
+                assets: vec![],
+                branches_from: Vec::new(),
+                challenges: Vec::new(),
+            });
+            r.model_op(LedgerOp::EvidenceAdd(EvidenceInput {
+                claim: "c1".into(),
+                kind: EvidenceKind::Execution,
+                supports: true,
+                session: r.shared.session.clone(),
+                call_id: ferret_core::CallId::from("call-1"),
+                blob: Some(run_blob),
+                lines: Some((1, 1)),
+                quote: Some("PASS: smoke check ok".into()),
+                note: "ran smoke".into(),
+                attested: true,
+                tool: Some("bash".into()),
+                grade: Some(EvidenceGrade::Run),
+            }));
+            r.model_op(LedgerOp::ClaimUpdate {
+                id: "c1".into(),
+                status: dead_status,
+                note: "hypothesis discarded".into(),
+            });
+            let entries_before = r.shared.ledger().unwrap().entries;
+            let res = r
+                .call(
+                    "finish",
+                    json!({
+                        "answer": "service behaviour verified",
+                        "evidence": ["e1"]
+                    }),
+                )
+                .await;
+            assert_eq!(res.status, Status::Error, "{dead_status:?}: {}", res.text);
+            assert!(
+                res.text.contains("refuted or withdrawn") && res.text.contains("c1"),
+                "{dead_status:?}: {}",
+                res.text
+            );
+            assert_eq!(
+                r.shared.ledger().unwrap().entries,
+                entries_before,
+                "failed auto_conclude_on_finish must leave no partial journal entries"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn finish_gate_blocks_unbacked_reported_surfaces_until_backed_by_finding_or_run_claim() {
+        use ferret_core::security_state::{SecurityOp, SurfaceOutcome};
+
+        let mut role = crate::rtools::testkit::core_role("lead");
+        role.verify_finish = false;
+        let r = crate::rtools::testkit::rig_with(role, false, true, ferret_core::config::AgentsCfg::default());
+        r.model_op(LedgerOp::ClaimAdd {
+            text: "SQLi on /api/users".into(),
+            assets: vec![],
+            branches_from: Vec::new(),
+            challenges: Vec::new(),
+        });
+        let read_blob = r.env.ctx.blobs.put_bytes(b"SELECT * FROM users\n").unwrap();
+        r.model_op(LedgerOp::EvidenceAdd(EvidenceInput {
+            claim: "c1".into(),
+            kind: EvidenceKind::Static,
+            supports: true,
+            session: r.shared.session.clone(),
+            call_id: "call-read".into(),
+            blob: Some(read_blob.id),
+            lines: Some((1, 1)),
+            quote: Some("SELECT * FROM users".into()),
+            note: "read handler".into(),
+            attested: true,
+            tool: Some("read".into()),
+            grade: Some(EvidenceGrade::Read),
+        }));
+        let st = r.model_op(LedgerOp::Security(SecurityOp::CoverageRecord {
+            surface: "GET https://api.acme.test/api/users".into(),
+            risk_area: "SQLi".into(),
+            outcome: SurfaceOutcome::Reported,
+            reason: None,
+            control: None,
+            location: None,
+            control_sha256: None,
+            control_commit: None,
+            evidence: vec!["e1".into()],
+            asset: None,
+        }));
+        let cov_id = st.security.surface_coverage.keys().next().unwrap().clone();
+
+        // Static Read evidence with no active Finding and Open claim is blocked naming cov_id.
+        let blocked = r.call("finish", json!({"answer": "reported from static read"})).await;
+        assert_eq!(blocked.status, Status::Error, "{}", blocked.text);
+        assert!(
+            blocked.text.contains(&cov_id) && blocked.text.contains("Reported security coverage"),
+            "{}",
+            blocked.text
+        );
+
+        // Attaching attested Run evidence and promoting c1 to Supported backs the Reported surface and unblocks finish.
+        let run_blob = r.env.ctx.blobs.put_bytes(b"HTTP/1.1 500 SQL syntax error\n").unwrap();
+        r.model_op(LedgerOp::EvidenceAdd(EvidenceInput {
+            claim: "c1".into(),
+            kind: EvidenceKind::Execution,
+            supports: true,
+            session: r.shared.session.clone(),
+            call_id: "call-run".into(),
+            blob: Some(run_blob.id),
+            lines: Some((1, 1)),
+            quote: Some("HTTP/1.1 500 SQL syntax error".into()),
+            note: "confirmed SQLi live".into(),
+            attested: true,
+            tool: Some("http_send".into()),
+            grade: Some(EvidenceGrade::Run),
+        }));
+        r.model_op(LedgerOp::ClaimUpdate {
+            id: "c1".into(),
+            status: ClaimStatus::Supported,
+            note: "reproduced".into(),
+        });
+        r.model_op(LedgerOp::Security(SecurityOp::CoverageUpdate {
+            id: cov_id,
+            outcome: SurfaceOutcome::Reported,
+            reason: None,
+            control: None,
+            location: None,
+            control_sha256: None,
+            control_commit: None,
+            evidence: vec!["e2".into()],
+        }));
+
+        let ok = r.call("finish", json!({"answer": "confirmed with run-backed supported claim"})).await;
+        assert_eq!(ok.status, Status::Ok, "{}", ok.text);
+    }
+
+    #[tokio::test]
+    async fn finish_brief_includes_workspace_source_coverage_for_judge() {
+        let ledger = LedgerState { goal: Some("Audit workspace".into()), ..LedgerState::default() };
+        let summary = SourceCoverageSummary {
+            total_in_scope: 20,
+            files_read: 2,
+            files_matched_or_listed: 5,
+            coverage_pct: 10.0,
+            uninspected_sample: vec!["src/auth.rs".into(), "src/crypto.rs".into()],
+            deterministic_sweep_ran: false,
+            truncated: false,
+        };
+        let brief =
+            finish_brief_with_coverage(&ledger, "Audit done", &[], None, &[], None, &|_| Vec::new(), Some(&summary));
+        let ctx = brief.context.as_deref().unwrap_or("");
+        assert!(ctx.contains("Workspace source-file coverage (harness-tracked, informational):"), "{ctx}");
+        assert!(ctx.contains("Source files opened via `read`: 2/20 (10.0%)"), "{ctx}");
+        assert!(ctx.contains("Sample uninspected in-scope files (2 shown):"), "{ctx}");
+        assert!(ctx.contains("  - src/auth.rs"), "{ctx}");
+
+        // Without coverage summary, existing finish_brief_limited stays unchanged.
+        let plain = finish_brief_limited(&ledger, "Audit done", &[], None, &[], None, &|_| Vec::new());
+        assert!(!plain.context.as_deref().unwrap_or("").contains("Workspace source-file coverage"));
     }
 }

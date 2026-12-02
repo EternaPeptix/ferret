@@ -74,16 +74,30 @@
 //! descriptor. The fresh port is added to the own ports **before** `listen`. A later grant of a session
 //! whose listener was closed opens a new one (on a fresh port; its new sandbox names it).
 //!
-//! **The proxy never connects to itself.** A destination address that is loopback (`127.0.0.0/8`, `::1`,
-//! and IPv6 forms carrying a `127.x` address) or unspecified (`0.0.0.0/8`, `::`, and such forms) with a
-//! port of one of the proxy's listeners (the shared one and every session's, open or retired) is refused
-//! whatever the policy says, before `check_addr`, for a tunnel, a forwarded request and a check alike,
-//! with rule `deny the egress proxy's own port {port}`. A connection that succeeds is checked again
-//! against the own ports before anything is recorded as allowed or sent (a listener opened between the
-//! first check and the connect is in the set by then, since its port is added before it listens); a hit
-//! closes it and refuses it the same way. Otherwise a session whose policy reaches
-//! loopback (`allow_private`, a granted `127.0.0.1:{port}`) could open a tunnel to another session's
-//! listener and present that session's credentials there, through the proxy, which would accept them.
+//! **The proxy never connects to itself or to the daemon's infrastructure.** A destination address
+//! that is loopback (`127.0.0.0/8`, `::1`, and IPv6 forms carrying a `127.x` address) or unspecified
+//! (`0.0.0.0/8`, `::`, and such forms) with a port of one of the proxy's listeners (the shared one and
+//! every session's, open or retired) is refused whatever the policy says, before `check_addr`, for a tunnel,
+//! a forwarded request and a check alike, with rule `deny the egress proxy's own port {port}`. Likewise,
+//! `set_infrastructure(Some(infra))` gives the proxy the daemon's infrastructure (E1, `docs/MONITOR.md` §2.2: its
+//! port, every model endpoint, the services it talks to for the operator, the box's Docker host,
+//! `network.infrastructure`, and the addresses those names resolved to, as a policy built by
+//! `Policy::with_infrastructure`): its `deny infrastructure: {what}` rules are asked before every grant's own
+//! policy, by name and by resolved address (every spelling: case, trailing dots, IPv6 brackets, the loopback,
+//! unspecified and `localhost` families, IPv4 carried in IPv6), for command, tool and reference credentials, so
+//! a policy built without them (`open` mode, `allow_private`, a literal grant, a target's scope) still never
+//! reaches one; the rule is the policy's own (`deny infrastructure: model endpoint 10.0.0.5:8000`), so the record
+//! is the same whichever of the two refused. Each session's policy carries the same rules (the runtime builds it
+//! `with_infrastructure`): this is the floor under it, one list. The open tunnels, forwarded requests and checks
+//! that a new infrastructure refuses are ended at once. A connection that succeeds is checked again against
+//! the own ports and the infrastructure before anything is recorded as allowed or sent (a listener opened
+//! between the first check and the connect is in the set by then, since its port is added before it listens);
+//! a hit closes it and refuses it the same way. Otherwise a session whose policy reaches loopback or a LAN
+//! subnet (`allow_private`, a granted `127.0.0.1:{port}`) could open a tunnel to another session's listener,
+//! `ferretd`, or an unauthenticated LAN model server.
+//! `set_inject_with_secrets(session, inject, secrets)` (with `set_inject` delegating using empty secrets)
+//! attaches a credential profile's items to forwarded plain and intercepted requests while storing `[redacted]`
+//! in the captured request head regardless of value length (S5) and unioning `secrets` into capture redaction.
 //! `set_policy(session, policy)` replaces the policy of a session that holds a grant and keeps its
 //! credentials, so commands already running pick the change up on their next connection, and ends at once the
 //! session's open tunnels and forwarded requests (command and tool credentials) that the new policy refuses by name
@@ -380,7 +394,7 @@
 mod intercept;
 pub use self::intercept::listed as host_listed;
 
-use self::intercept::{CaptureCfg, Tap};
+use self::intercept::{tap_secrets, CaptureCfg, Tap};
 use crate::clienthello::{self, Hello};
 use crate::policy::{is_local_literal, normalize_host, Policy, Verdict};
 use base64::Engine as _;
@@ -592,6 +606,9 @@ struct Entry {
     /// The credential profile's items attached to this credential's forwarded requests; only on a session's
     /// command credential (S3).
     inject: Option<Arc<crate::inject::Inject>>,
+    /// The mission's mounted secret set for redacting captured traffic and passive analysis (S5); only on a
+    /// session's command credential.
+    secrets: Option<Arc<ferret_core::creds::Secrets>>,
     /// The in-process tools' credential (S9): never intercepted, captured or injected.
     tool: bool,
 }
@@ -639,8 +656,8 @@ struct Shared {
     /// `own_ports`.
     retired: Mutex<HashSet<u16>>,
     /// The tunnels and forwarded requests being served, by connection id: the one registry every way of ending a
-    /// connection from outside uses (`revoke`, `revoke_hosts`, `revoke_all`, `set_policy`, `cut_hosts`, `cut`,
-    /// `cut_sessions`).
+    /// connection from outside uses (`revoke`, `revoke_hosts`, `revoke_all`, `set_policy`, `set_infrastructure`,
+    /// `cut_hosts`, `cut`, `cut_sessions`).
     live: Mutex<HashMap<u64, Live>>,
     next_live: AtomicU64,
     /// Bumped by every cut of whole sessions; `cut_marks` holds the value (and the reason) of the last such cut of
@@ -657,6 +674,10 @@ struct Shared {
     local_addrs: Mutex<Vec<IpAddr>>,
     /// Lab-listener scans in flight (a scan reads the process table).
     scans: Arc<Semaphore>,
+    /// The daemon's infrastructure (`Proxy::set_infrastructure`, E1): a policy whose `deny infrastructure: …` rules
+    /// are asked before every grant's own policy, whatever that policy is, for every credential (command, tool,
+    /// reference).
+    infra: Mutex<Option<Arc<Policy>>>,
     /// The TLS client configs used towards destinations of intercepted tunnels.
     upstream_tls: Mutex<intercept::UpstreamTls>,
     /// Target egress noise governor (Off = strict passthrough).
@@ -798,13 +819,35 @@ impl Shared {
     fn rewrites(&self) -> crate::rewrite::RewriteSet {
         lock(&self.rewrites).clone()
     }
+
+    /// The verdict on a destination host name before resolution: refused when the daemon's infrastructure
+    /// (`Proxy::set_infrastructure`) refuses it, else the policy's. Every name check of the proxy goes through
+    /// here: a tunnel, a forwarded request, a check, a ClientHello's server name and the cuts of `set_policy`.
+    fn check_host(&self, policy: &Policy, host: &str, port: u16) -> Verdict {
+        if let Some(refused) = self.infra_verdict(host, port, None) {
+            return refused;
+        }
+        policy.check_name(host, port)
+    }
+
     /// The verdict on one resolved address: refused when it reaches one of the proxy's own listeners
-    /// (a loopback or unspecified address with an own port), else the policy's.
+    /// (a loopback or unspecified address with an own port) or the daemon's infrastructure refuses it (by the
+    /// name or by the address), else the policy's.
     fn check_addr(&self, policy: &Policy, host: &str, port: u16, ip: IpAddr, name_rule: &str) -> Verdict {
         if let Some(refused) = self.own_port_verdict(ip, port) {
             return refused;
         }
+        if let Some(refused) = self.infra_verdict(host, port, Some(ip)) {
+            return refused;
+        }
         policy.check_addr(host, port, ip, name_rule)
+    }
+
+    /// The refusal of the daemon's infrastructure (`deny infrastructure: …`) for `host:port`, by name and by `ip`
+    /// when there is one (an IP literal host is its own address), else `None`.
+    fn infra_verdict(&self, host: &str, port: u16, ip: Option<IpAddr>) -> Option<Verdict> {
+        let infra = lock(&self.infra).clone()?;
+        infra.infrastructure_verdict(host, port, ip)
     }
 
     /// Whether a connection to `ip` reaches this machine: a loopback or unspecified address, or one of its own
@@ -1010,6 +1053,7 @@ impl Proxy {
             canaries: Mutex::new(HashMap::new()),
             local_addrs: Mutex::new(Vec::new()),
             scans: semaphore(MAX_SCANS),
+            infra: Mutex::new(None),
             upstream_tls: Mutex::new(intercept::UpstreamTls::default()),
             governor: Mutex::new(Arc::new(crate::pace::Governor::default())),
             assessment_ua: Mutex::new(None),
@@ -1105,6 +1149,26 @@ impl Proxy {
         *lock(&self.inner.shared.rewrites) = rewrites;
     }
 
+    /// Sets the daemon's infrastructure (E1): `infra` is a policy of the infrastructure alone (the runtime's
+    /// `infra_policy`: `Policy::new` of an empty configuration `with_infrastructure` of the daemon's `InfraSpec`, its
+    /// port, the model endpoints, the services it talks to for the operator, the box's Docker host,
+    /// `network.infrastructure`, and the addresses those resolved to). Only its `deny infrastructure: …` rules are
+    /// read: they are asked before every grant's own policy (command, tool and reference credentials alike), by
+    /// name before the lookup and by name and address before the connect and again once connected, so even a
+    /// policy built without them (`open`, `allow_private`, a literal grant, a target's scope) never reaches one.
+    /// Every open tunnel, forwarded request and check that the new infrastructure refuses, by name or by the
+    /// address it was opened to, is ended at once, reason "the session scope was revoked"; returns how many.
+    /// `None` takes it away.
+    pub fn set_infrastructure(&self, infra: Option<Policy>) -> usize {
+        let infra = infra.map(Arc::new);
+        *lock(&self.inner.shared.infra) = infra.clone();
+        let Some(infra) = infra else { return 0 };
+        self.cut_where(REVOKED, |l| {
+            infra.infrastructure_verdict(&l.host, l.port, None).is_some()
+                || l.resolved.is_some_and(|ip| infra.infrastructure_verdict(&l.host, l.port, Some(ip)).is_some())
+        })
+    }
+
     pub fn grant(&self, session: &SessionId, policy: Policy) -> Result<SessionGrant, ProxyError> {
         self.grant_inner(session, policy, None)
     }
@@ -1127,6 +1191,7 @@ impl Proxy {
             lookups: semaphore(limits.max_lookups_per_session),
             capture,
             inject: None,
+            secrets: None,
             tool: false,
         };
         // S9: the tool credential is an entry of its own sharing the session's policy, permits and lookups,
@@ -1142,6 +1207,7 @@ impl Proxy {
             lookups: entry.lookups.clone(),
             capture: None,
             inject: None,
+            secrets: None,
             tool: true,
         };
         {
@@ -1173,6 +1239,7 @@ impl Proxy {
             lookups: semaphore(limits.max_lookups_per_session),
             capture: None,
             inject: None,
+            secrets: None,
             tool: false,
         };
         let mut sessions = lock(&self.inner.shared.sessions);
@@ -1194,13 +1261,29 @@ impl Proxy {
     /// (CONTRACTS-TRAFFIC-TARGETS S3): plain and intercepted requests made with the session's command
     /// credential whose destination host equals an item's host get [`crate::inject::apply`] /
     /// [`crate::inject::apply_head`] after the connection is allowed and before the head is sent upstream,
-    /// decided again for every request (a kept-alive intercepted connection, each request after a redirect).
-    /// Never on the reference credential or the tool credential (S8, S9). The runtime calls it right after
-    /// the grant, before the session is handed its environment. False when the session holds no grant.
+    /// decided again for every request (a kept-alive intercepted connection, each request after a redirect),
+    /// while the captured request head records `[redacted]` for every value ferret injected (S5).
+    /// Never on the reference credential or the tool credential (S8, S9). Delegates to
+    /// [`Proxy::set_inject_with_secrets`] with [`ferret_core::creds::Secrets::default`].
     pub fn set_inject(&self, session: &SessionId, inject: Option<Arc<crate::inject::Inject>>) -> bool {
+        self.set_inject_with_secrets(session, inject, ferret_core::creds::Secrets::default())
+    }
+
+    /// As [`Proxy::set_inject`], also registering the mission's mounted [`ferret_core::creds::Secrets`]
+    /// redaction set (S5) so captured request/response bodies, targets, errors and passive analysis
+    /// redact echoed session secrets with a non-zero truncation margin before storage.
+    pub fn set_inject_with_secrets(
+        &self,
+        session: &SessionId,
+        inject: Option<Arc<crate::inject::Inject>>,
+        secrets: impl Into<Arc<ferret_core::creds::Secrets>>,
+    ) -> bool {
+        let secrets: Arc<ferret_core::creds::Secrets> = secrets.into();
+        let secrets = (!secrets.is_empty()).then_some(secrets);
         match lock(&self.inner.shared.sessions).get_mut(session.as_str()) {
             Some(entry) if !entry.reference && !entry.tool => {
                 entry.inject = inject;
+                entry.secrets = secrets;
                 true
             }
             _ => false,
@@ -1245,7 +1328,7 @@ impl Proxy {
             let shared = &self.inner.shared;
             self.cut_where(REVOKED, |l| {
                 &l.session == session && !l.reference && {
-                    let name = policy.check_name(&l.host, l.port);
+                    let name = shared.check_host(&policy, &l.host, l.port);
                     !name.allowed
                         || l.resolved
                             .is_some_and(|ip| !shared.check_addr(&policy, &l.host, l.port, ip, &name.rule).allowed)
@@ -1381,10 +1464,12 @@ impl Proxy {
         lock(&self.inner.shared.canaries).remove(user).is_some()
     }
 
-    /// What the name check of the session's current policy says about `host:port`; `None` when the
-    /// session holds no grant.
+    /// What the name check of the session's current policy says about `host:port`, after the daemon's
+    /// infrastructure (`set_infrastructure`, which refuses first); `None` when the session holds no grant.
     pub fn check_name(&self, session: &SessionId, host: &str, port: u16) -> Option<crate::policy::Verdict> {
-        lock(&self.inner.shared.sessions).get(session.as_str()).map(|e| e.policy.check_name(host, port))
+        lock(&self.inner.shared.sessions)
+            .get(session.as_str())
+            .map(|e| self.inner.shared.check_host(&e.policy, host, port))
     }
 
     /// Drops the session's credentials, closes its listener, retires its port (see the module contract) and ends
@@ -1801,6 +1886,7 @@ struct Authed {
     lookups: Arc<Semaphore>,
     capture: Option<Arc<CaptureCfg>>,
     inject: Option<Arc<crate::inject::Inject>>,
+    secrets: Option<Arc<ferret_core::creds::Secrets>>,
     tool: bool,
 }
 
@@ -1845,6 +1931,7 @@ fn authenticate(shared: &Shared, head: &Head) -> Result<Authed, AuthError> {
             lookups: e.lookups.clone(),
             capture: e.capture.clone(),
             inject: e.inject.clone(),
+            secrets: e.secrets.clone(),
             tool: e.tool,
         })
     } else {
@@ -2127,7 +2214,7 @@ async fn open_upstream(
     live: Option<&LiveGuard<'_>>,
 ) -> Result<(TcpStream, Allowed), (&'static str, String)> {
     let cut = live.map(|l| &l.cut);
-    let v = policy.check_name(cx.host, cx.port);
+    let v = cx.shared.check_host(policy, cx.host, cx.port);
     if !v.allowed {
         cx.observe_refusal(None);
         cx.record_best_effort(false, v.rule.clone(), None).await;
@@ -2195,7 +2282,8 @@ async fn open_upstream(
                 }
                 if let Some(l) = live {
                     // From now on a revoke of the address (or of a block) finds it; one that ran while the name
-                    // resolved is seen in the session's policy as it is now.
+                    // resolved, or a change of the infrastructure (`Proxy::set_infrastructure`), is seen in the
+                    // session's policy as it is now.
                     l.set_resolved(ip);
                     if l.cut.is_cancelled() {
                         drop(s);
@@ -2206,7 +2294,7 @@ async fn open_upstream(
                         l.cut.fire(REVOKED);
                         return Err(closed_before_open(cx, l.cut.why(), "while it connected").await);
                     };
-                    let name = now.check_name(cx.host, cx.port);
+                    let name = cx.shared.check_host(&now, cx.host, cx.port);
                     let addr =
                         if name.allowed { cx.shared.check_addr(&now, cx.host, cx.port, ip, &name.rule) } else { name };
                     if !addr.allowed {
@@ -2265,7 +2353,7 @@ async fn check(
     if cut.is_cancelled() {
         return check_cut(client, cx, slot, cut, "before it was judged").await;
     }
-    let name = policy.check_name(cx.host, cx.port);
+    let name = cx.shared.check_host(policy, cx.host, cx.port);
     if !name.allowed {
         cx.observe_refusal(None);
     }
@@ -2290,7 +2378,7 @@ async fn check(
             cut.fire(REVOKED);
             return check_cut(client, cx, slot, cut, "while its name resolved").await;
         };
-        let again = now.check_name(cx.host, cx.port);
+        let again = cx.shared.check_host(&now, cx.host, cx.port);
         if again.allowed {
             // The first address the policy allows, else the first refusal.
             addrs.and_then(|addrs| {
@@ -2433,8 +2521,9 @@ async fn handle(
     };
     // Cuts made from here on end the connection once it is registered (see `Proxy::cut`).
     let seen = shared.cut_seq.load(Ordering::SeqCst);
-    let Authed { reference, session, policy, permits, lookups, capture, inject, tool } = auth;
+    let Authed { reference, session, policy, permits, lookups, capture, inject, secrets, tool } = auth;
     let inject = inject.filter(|_| !reference && !tool);
+    let secrets = secrets.filter(|_| !reference && !tool);
     // Command credentials count only on their own session's listener, reference ones only on the shared
     // one; nothing else of the request is acted on before this.
     let wrong_port = match (&origin, reference) {
@@ -2496,6 +2585,7 @@ async fn handle(
                         &cx,
                         capture.as_deref(),
                         inject.as_deref(),
+                        secrets.as_ref(),
                         !reference && !tool,
                         slot,
                         cancel,
@@ -2527,7 +2617,14 @@ async fn handle(
             let cx = Ctx { shared, session, lookups, method: &head.method, host: &host, port, reference, paced_ms: 0 };
             let live = LiveGuard::register(shared, session, reference, &host, port, seen);
             let capture = capture.as_deref();
-            let fx = Forward { authority: &authority, path: &path, reference, tool, inject: inject.as_deref() };
+            let fx = Forward {
+                authority: &authority,
+                path: &path,
+                reference,
+                tool,
+                inject: inject.as_deref(),
+                secrets: secrets.as_ref(),
+            };
             forward(client, extra, &head, &cx, capture, &fx, slot, cancel, &live).await;
         }
         Err(m) => reject(&mut client, &shared, slot, &session, &head, &m).await,
@@ -2629,7 +2726,7 @@ fn judge_sni(first: Vec<u8>, sni: Option<String>, ech: bool, cx: &Ctx<'_>, polic
     if name == normalize_host(cx.host) {
         return Bound::Pass(first, None);
     }
-    let verdict = policy.check_name(&name, cx.port);
+    let verdict = cx.shared.check_host(policy, &name, cx.port);
     if !verdict.allowed {
         cx.observe_refusal(Some(&name));
         let rule = format!("deny the server name {name}, which is not the destination {}: {}", cx.host, verdict.rule);
@@ -2723,6 +2820,7 @@ async fn tunnel(
     cx: &Ctx<'_>,
     capture: Option<&CaptureCfg>,
     inject: Option<&crate::inject::Inject>,
+    secrets: Option<&Arc<ferret_core::creds::Secrets>>,
     paced: bool,
     slot: OwnedSemaphorePermit,
     cancel: CancellationToken,
@@ -2776,7 +2874,7 @@ async fn tunnel(
             };
             let first = match intercept {
                 Some(cap) if matches!(clienthello::parse(&first), Hello::Tls { .. }) => {
-                    match intercept::run(&mut client, first, &mut up, cx, &allowed, cap, inject, &cancel).await {
+                    match intercept::run(&mut client, first, &mut up, cx, &allowed, cap, inject, secrets, &cancel).await {
                         intercept::Ended::Done => return Phase::Intercepted,
                         intercept::Ended::Opaque(first) => first,
                     }
@@ -4053,6 +4151,8 @@ struct Forward<'a> {
     tool: bool,
     /// The items to attach, `None` for the reference and tool credentials and sessions without a profile.
     inject: Option<&'a crate::inject::Inject>,
+    /// The session's mounted secret set (S5), `None` on reference/tool credentials or when empty.
+    secrets: Option<&'a Arc<ferret_core::creds::Secrets>>,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -4068,7 +4168,7 @@ async fn forward(
     live: &LiveGuard<'_>,
 ) {
     let cut = &live.cut;
-    let Forward { authority, path, reference, tool, inject } = *fx;
+    let Forward { authority, path, reference, tool, inject, secrets: mounted_secrets } = *fx;
     let idle = cx.shared.limits.idle_timeout;
     let body = match body_kind(head) {
         Ok(b) => b,
@@ -4101,46 +4201,51 @@ async fn forward(
         return answer(&mut client, cx.shared, slot, status, "", &text).await;
     }
 
-    // S3: the profile's items for the destination, after the connection was allowed; the request's own cookies
-    // and headers win.
-    let mut attached = None;
-    if let Some(inj) = inject.filter(|i| i.applies_to(cx.host)) {
-        let mut headers = head.headers.clone();
-        if crate::inject::apply(inj.items(), cx.host, &mut headers, &[]) > 0 {
-            attached = Some(headers);
-        }
-    }
+    // S3, S5: the profile's items for the destination, after the connection was allowed; the request's own cookies
+    // and headers win, and `attached_cap` stores `[redacted]` for every item ferret itself added regardless of length.
+    let (attached_wire, attached_cap) = match inject
+        .filter(|i| i.applies_to(cx.host))
+        .and_then(|inj| crate::inject::apply_for_capture(inj.items(), cx.host, &head.headers, &[]))
+    {
+        Some((wire, shown)) => (Some(wire), Some(shown)),
+        None => (None, None),
+    };
     let rewrites = cx.shared.rewrites();
     let mut req_method = head.method.clone();
     let mut req_path = path.to_string();
-    let mut headers: Vec<(String, Vec<u8>)> = attached
-        .as_ref()
-        .unwrap_or(&head.headers)
-        .iter()
-        .filter(|(n, _)| {
-            let drop = ["proxy-authorization", "proxy-connection", "connection", "keep-alive", "upgrade", "host"]
-                .iter()
-                .any(|d| n.eq_ignore_ascii_case(d));
-            let secret = reference && ["authorization", "cookie", "referer"].iter().any(|x| n.eq_ignore_ascii_case(x));
-            !(drop || secret)
-        })
-        .cloned()
-        .collect();
-    let mut captured_headers: Option<Vec<(String, Vec<u8>)>> = None;
+    let keep_header = |(n, _): &(String, Vec<u8>)| {
+        let drop = ["proxy-authorization", "proxy-connection", "connection", "keep-alive", "upgrade", "host"]
+            .iter()
+            .any(|d| n.eq_ignore_ascii_case(d));
+        let secret = reference && ["authorization", "cookie", "referer"].iter().any(|x| n.eq_ignore_ascii_case(x));
+        !(drop || secret)
+    };
+    let mut headers: Vec<(String, Vec<u8>)> =
+        attached_wire.as_ref().unwrap_or(&head.headers).iter().filter(|h| keep_header(h)).cloned().collect();
+    let mut captured_headers: Option<Vec<(String, Vec<u8>)>> =
+        attached_cap.map(|ch| ch.into_iter().filter(keep_header).collect());
     if command_traffic {
         if let Some(ua) = cx.shared.assessment_ua() {
             ua.apply_headers("http", cx.host, cx.port, &mut headers);
+            if let Some(ch) = captured_headers.as_mut() {
+                ua.apply_headers("http", cx.host, cx.port, ch);
+            }
         }
         if !headers.iter().any(|(n, _)| n.eq_ignore_ascii_case("user-agent")) {
             if let Some(ua) = gov.profile().user_agent.as_deref() {
                 headers.push(("User-Agent".to_string(), ua.as_bytes().to_vec()));
+                if let Some(ch) = captured_headers.as_mut() {
+                    ch.push(("User-Agent".to_string(), ua.as_bytes().to_vec()));
+                }
             }
         }
-        if let Some(rw) = rewrites.apply_request_head_for_capture(cx.host, &req_method, &req_path, &headers) {
+        if let Some(rw) =
+            rewrites.apply_request_head_with_cap(cx.host, &req_method, &req_path, &headers, captured_headers.as_deref())
+        {
             req_method = rw.method;
             req_path = rw.target;
             headers = rw.wire_headers;
-            if rw.sensitive_applied {
+            if rw.sensitive_applied || captured_headers.is_some() {
                 captured_headers = Some(rw.captured_headers);
             }
         }
@@ -4162,7 +4267,8 @@ async fn forward(
             Some(ch) => build_head(ch),
             None => out.clone(),
         };
-        Tap::new_with_secrets(c.grant.max_bytes, cap_head, rewrites.secrets(), rewrites.max_secret_len())
+        let (secrets, max_secret_len) = tap_secrets(mounted_secrets, &rewrites);
+        Tap::new_with_secrets(c.grant.max_bytes, cap_head, secrets, max_secret_len)
     });
     let finish = |error: Option<String>| {
         if let (Some(c), Some(t)) = (capture, &tap) {
@@ -7430,5 +7536,168 @@ mod tests {
         assert!(!resp2.to_ascii_lowercase().contains("transfer-encoding:"), "{resp2}");
         assert!(resp2.contains("Content-Length: 22\r\n"), "{resp2}");
         assert!(resp2.ends_with("\r\n\r\nhello ferret-rewritten"), "{resp2}");
+    }
+
+    /// The policy of the daemon's infrastructure alone, as the runtime's `infra_policy` builds it for
+    /// `Proxy::set_infrastructure`.
+    fn infra_only(spec: crate::InfraSpec) -> Policy {
+        Policy::new(&NetworkCfg::default()).unwrap().with_infrastructure(&spec).unwrap()
+    }
+
+    // Main's protected endpoints (f6ffd66), now the proxy's floor of the E1 infrastructure: the session's policy below
+    // is built without it (`open`, `allow_private`, a literal grant of the daemon's port), and the proxy refuses anyway.
+    #[tokio::test]
+    async fn the_infrastructure_refuses_the_daemon_port_across_local_forms_and_dns_even_with_allow_private() {
+        let resolver: Resolver = Arc::new(|name: &str| match name {
+            "localhost" | "api.localhost" | "rebind.test" => vec![IpAddr::from([127, 0, 0, 1])],
+            "public.example.test" => vec![IpAddr::from([93, 184, 216, 34])],
+            _ => Vec::new(),
+        });
+        let (p, _rx, _seen) = start_audited(false, Limits::default(), Some(resolver)).await;
+        let (daemon_port, accepted) = counting_server().await;
+        let echo = echo_server().await;
+        p.set_infrastructure(Some(infra_only(crate::InfraSpec {
+            daemon_port: Some(daemon_port),
+            ..crate::InfraSpec::default()
+        })));
+        let rule = format!("deny infrastructure: the ferret daemon's port {daemon_port} on this machine");
+
+        let pol = Policy::with_hosts(
+            &NetworkCfg {
+                mode: NetworkMode::Open,
+                allow_private: vec!["127.0.0.0/8".into(), "::1".into(), "0.0.0.0/8".into(), "::/128".into()],
+                ..NetworkCfg::default()
+            },
+            &[format!("127.0.0.1:{daemon_port}")],
+        )
+        .unwrap();
+        let sid = SessionId::from("s-daemon-deny");
+        let g = p.grant(&sid, pol).unwrap();
+
+        for host in [
+            "127.0.0.1",
+            "127.1.2.3",
+            "[::1]",
+            "[::ffff:127.0.0.1]",
+            "0.0.0.0",
+            "[::]",
+            "localhost",
+            "api.localhost",
+            "rebind.test",
+        ] {
+            let dest = format!("{host}:{daemon_port}");
+            let connect = raw(g.port, connect_req(&g, &dest).as_bytes()).await;
+            let forwarded = raw(g.port, format!("GET http://{dest}/ HTTP/1.1\r\n{}\r\n", auth(&g)).as_bytes()).await;
+            let checked = raw(g.port, format!("{CHECK_METHOD} {dest} HTTP/1.1\r\n{}\r\n", auth(&g)).as_bytes()).await;
+            for (what, r) in [("CONNECT", connect), ("GET", forwarded), ("check", checked)] {
+                assert_eq!(status(&r), 403, "{what} {dest}: {r}");
+                assert!(r.contains(&rule), "{what} {dest}: {r}");
+            }
+            if host != "rebind.test" {
+                let nv = p.check_name(&sid, host, daemon_port).unwrap();
+                assert!(!nv.allowed && nv.rule == rule, "{host}: {nv:?}");
+            }
+        }
+        assert_eq!(accepted.load(Ordering::SeqCst), 0, "daemon listener must never receive a proxied connection");
+
+        // Another loopback port and a public IP on `daemon_port` remain allowed.
+        let ok_loopback = format!("127.0.0.1:{echo}");
+        assert_eq!(status(&raw(g.port, connect_req(&g, &ok_loopback).as_bytes()).await), 200);
+        let pub_check = raw(
+            g.port,
+            format!("{CHECK_METHOD} public.example.test:{daemon_port} HTTP/1.1\r\n{}\r\n", auth(&g)).as_bytes(),
+        )
+        .await;
+        assert_eq!(status(&pub_check), 200, "{pub_check}");
+    }
+
+    #[tokio::test]
+    async fn the_infrastructure_refuses_a_lan_model_endpoint_in_every_spelling_and_cuts_live_tunnels() {
+        let resolver: Resolver = Arc::new(|name: &str| match name {
+            "lan-alias.internal" => vec![IpAddr::from([10, 20, 30, 40])],
+            "lan-other.internal" => vec![IpAddr::from([10, 20, 30, 41])],
+            _ => Vec::new(),
+        });
+        let (p, _rx, _seen) = start_audited(false, Limits::default(), Some(resolver)).await;
+        p.set_infrastructure(Some(infra_only(crate::InfraSpec {
+            model_endpoints: vec![
+                "10.20.30.40:8000".into(),
+                "[FD00:0000::0001]:8000".into(),
+                "VLLM.Internal.Test.:8443".into(),
+                "localhost:11434".into(),
+            ],
+            ..crate::InfraSpec::default()
+        })));
+
+        let pol = Policy::with_hosts(
+            &NetworkCfg {
+                mode: NetworkMode::Open,
+                allow_private: vec!["10.0.0.0/8".into(), "fd00::/8".into(), "127.0.0.0/8".into(), "::1".into()],
+                ..NetworkCfg::default()
+            },
+            &["10.20.30.40:8000".into(), "[fd00::1]:8000".into()],
+        )
+        .unwrap();
+        let sid = SessionId::from("s-vllm-deny");
+        let g = p.grant(&sid, pol).unwrap();
+
+        for (host, port) in [
+            ("10.20.30.40", 8000),
+            ("[::ffff:10.20.30.40]", 8000),
+            ("[64:ff9b::10.20.30.40]", 8000),
+            ("[2002:0a14:1e28::1]", 8000),
+            ("lan-alias.internal", 8000),
+            ("[fd00::1]", 8000),
+            ("[FD00:0:0::1]", 8000),
+            ("vllm.internal.test", 8443),
+            ("VLLM.INTERNAL.TEST.", 8443),
+            ("localhost", 11434),
+            ("127.0.0.1", 11434),
+            ("[::1]", 11434),
+        ] {
+            let dest = format!("{host}:{port}");
+            let checked = raw(g.port, format!("{CHECK_METHOD} {dest} HTTP/1.1\r\n{}\r\n", auth(&g)).as_bytes()).await;
+            assert_eq!(status(&checked), 403, "{dest}: {checked}");
+            assert!(checked.contains("deny infrastructure: model endpoint "), "{dest}: {checked}");
+            let connect = raw(g.port, connect_req(&g, &dest).as_bytes()).await;
+            assert_eq!(status(&connect), 403, "CONNECT {dest}: {connect}");
+            assert!(connect.contains("deny infrastructure: model endpoint "), "CONNECT {dest}: {connect}");
+        }
+
+        // Same LAN host on a different port (8080) and neighbor LAN host on port 8000 remain allowed.
+        for ok_dest in
+            ["10.20.30.40:8080", "10.20.30.41:8000", "lan-other.internal:8000", "[fd00::1]:8080", "[fd00::2]:8000"]
+        {
+            let checked =
+                raw(g.port, format!("{CHECK_METHOD} {ok_dest} HTTP/1.1\r\n{}\r\n", auth(&g)).as_bytes()).await;
+            assert_eq!(status(&checked), 200, "expected allow for {ok_dest}: {checked}");
+        }
+
+        // A new infrastructure (a model reload) ends at once an open tunnel to a model port it adds.
+        let model_port = echo_server().await;
+        let mut live = TcpStream::connect(("127.0.0.1", g.port)).await.unwrap();
+        live.write_all(connect_req(&g, &format!("127.0.0.1:{model_port}")).as_bytes()).await.unwrap();
+        let mut head = Vec::new();
+        let mut b = [0u8; 1];
+        while !head.ends_with(b"\r\n\r\n") {
+            timeout(T, live.read_exact(&mut b)).await.unwrap().unwrap();
+            head.push(b[0]);
+        }
+        assert!(String::from_utf8_lossy(&head).starts_with("HTTP/1.1 200"), "{head:?}");
+        live.write_all(b"ping").await.unwrap();
+        let mut pong = [0u8; 4];
+        timeout(T, live.read_exact(&mut pong)).await.unwrap().unwrap();
+        assert_eq!(&pong, b"ping");
+
+        let ended = p.set_infrastructure(Some(infra_only(crate::InfraSpec {
+            model_endpoints: vec![format!("127.0.0.1:{model_port}")],
+            ..crate::InfraSpec::default()
+        })));
+        assert_eq!(ended, 1);
+        let mut eof = [0u8; 16];
+        let closed = timeout(Duration::from_millis(500), live.read(&mut eof))
+            .await
+            .expect("tunnel to newly denied model endpoint must close promptly");
+        assert!(matches!(closed, Ok(0) | Err(_)), "expected EOF/reset, got {closed:?}");
     }
 }

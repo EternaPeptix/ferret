@@ -38,6 +38,10 @@
 //!      writing through a grace period); status `Error`, outcome `stopped: output passed {limit}
 //!      bytes`, the first `{limit}` bytes of the output (a fact gives the file's true size). No output
 //!      is ever read back beyond `max_output_bytes`.
+//!    - too much memory (`ctx.jobs.max_memory_bytes()` exceeded) → `terminate_within` stops the
+//!      process group; status `Error`, outcome `stopped: memory limit`, header fact `killed: memory
+//!      limit ({measured} MiB exceeded {limit} MiB — harness guard, not target OOM evidence)`, and
+//!      meta limit `memory limit`.
 //!    - After a foreground call that ended by exit status or signal (not a timeout, not cancelled, not
 //!      one that became a job, not `background`) the `FERRET_SHELL_CWD` file is read (trimmed, absolute,
 //!      a directory) and deleted. When the directory differs from where the call started, it becomes
@@ -46,11 +50,15 @@
 //!      A call that ends where it started (so a `cwd` given for one call without a `cd`) leaves the
 //!      state alone. Read tracking uses the directory the call started in.
 //!    - ended while other processes of its group still run, and they are still there after a short
-//!      settle window (`GROUP_SETTLE`, for helpers bash does not wait for) → the leader's status in
-//!      the outcome and the output so far, and the rest continues as a job (fact with the job id,
-//!      `job_wait`, `job_kill`). Meta is `META_JOB` only, as for the foreground limit: a result that
-//!      also carried `META_EXIT_CODE` or `META_SIGNAL` would tell the session that the end of this job
-//!      has already been shown, and its settlement would then not be reported.
+//!      settle window (`GROUP_SETTLE`, for helpers bash does not wait for) → the remaining PGID is
+//!      forcibly reaped with `SIGKILL` (`Running::reap_strays`), a header fact reports how many
+//!      detached processes were reaped, and `META_STRAY_REAPED` (`true`) + `META_STRAY_REAPED_COUNT`
+//!      are attached to the result metadata so the agent runtime can trigger an OPSEC alert.
+//!      Intentionally backgrounded jobs (`background: true` or foreground-timeout promotions) are
+//!      never reaped here.
+//!    - `offline: true` runs the command in `ctx.sandbox.offline()` (strictly zero-network OS sandbox,
+//!      failing closed when sandbox mode is `none` or on remote `box_exec` launches) with all proxy
+//!      environment variables omitted.
 //!    - spawn failure → error sentence with the OS error.
 //! 5. When the exit status is not 0, the sandbox is in seatbelt mode and the output contains
 //!    `Operation not permitted`, add the fact `sandboxed: writes only under the workspace and temp
@@ -117,6 +125,13 @@ use std::time::{Duration, Instant};
 
 /// Shown when a command failed under the seatbelt profile with a permission error.
 const SANDBOX_REMINDER: &str = "sandboxed: writes only under the workspace and temp dir; network only via proxy";
+/// Shown when an `offline: true` command failed under the seatbelt profile with a permission error.
+const SANDBOX_OFFLINE_REMINDER: &str =
+    "sandboxed (offline): writes only under the workspace and temp dir; all network access is disabled";
+
+/// Maximum explicit per-command timeout or idle watchdog accepted by `bash` / `box_exec` (24 hours).
+/// Session cancellation and time budgets remain the outer guard.
+pub const MAX_TIMEOUT_S: u64 = 86_400;
 
 /// How long a foreground command's process group gets to empty after its leader has exited before
 /// what is left of it is handed over as a job.
@@ -229,8 +244,11 @@ fn render(ctx: &ToolCtx, view: JobView, outcome: Option<String>) -> ToolOutput {
             format!("complete output stored as {}", blob.handle())
         });
     }
-    // Why it ended, when that needs saying: stopped for its output, output discarded, storage failure.
+    // Why it ended, when that needs saying: stopped for its output/memory, output discarded, storage failure.
     if let Some(detail) = ctx.jobs.detail(&info.id) {
+        if detail.contains("killed: memory limit (") {
+            crate::add_limit(&mut out.meta, "memory limit");
+        }
         out = out.with_more(detail);
     }
     out = out.with_meta(META_JOB, json!(info.id));
@@ -256,15 +274,16 @@ impl Tool for Bash {
     fn spec(&self) -> ToolSpec {
         params::spec(
             "bash",
-            "Run a shell command with bash and return what it printed. stdout and stderr are captured together, in the order they were written. The complete output is always stored: when it is long you are shown its start and end, with a marker that says exactly which lines are missing and how to read them (`read` or `grep` on its handle). The result header gives the exit status. The working directory persists between calls: after `cd dir`, later commands run in `dir`. Environment variables do not persist. A command that is still running after the foreground limit is not stopped: it continues as a background job and the result tells you its job id.",
+            "Run a shell command with bash and return what it printed. stdout and stderr are captured together, in the order they were written. The complete output is always stored: when it is long you are shown its start and end, with a marker that says exactly which lines are missing and how to read them (`read` or `grep` on its handle). The result header gives the exit status. The working directory persists between calls: after `cd dir`, later commands run in `dir`. Environment variables do not persist. When no timeout is given, a command still running after the foreground limit (default 300s) is not killed — it continues as a background job (`job_wait`). To wait synchronously for a longer build, test, or solver run without polling loops, set an explicit timeout (up to 24h; the process group is killed only if it exceeds that deadline).",
             ToolClass::Exec,
             &[
                 params::req("command", "string", "The command line to run."),
                 params::opt("description", "string", "A few words saying what the command is for. It labels the call; it does not change what runs."),
-                params::opt("timeout_s", "integer", "Stop the command if it has not finished after this many seconds. Leave it out to let the command run as long as it needs.").min(1),
+                params::opt("timeout_s", "integer", "Synchronous deadline in seconds (1..=86400): waits inline up to this duration without auto-backgrounding, and kills the process group if exceeded. Omit to auto-promote to a background job after the foreground limit (default 300s).").min(1).max(MAX_TIMEOUT_S as i64),
                 params::opt("background", "boolean", "Start the command as a background job and return immediately (default false). Use for servers and long runs; read its output with job_wait."),
+                params::opt("offline", "boolean", "Run the command in a strictly zero-network OS sandbox with proxy environment variables omitted and all outbound and loopback proxy connections blocked (default false). Use when unpacking, inspecting, or executing untrusted target artifacts, archives, or PoCs. Requires an active OS sandbox (seatbelt or bubblewrap)."),
                 params::opt("cwd", "string", "Directory to run this command in (default: where the last command left the shell, at first the workspace)."),
-                params::opt("idle_timeout_s", "integer", "Stop a foreground command after this many seconds without output. Silent computation can also trigger it; omitted means no idle watchdog.").min(1).max(300),
+                params::opt("idle_timeout_s", "integer", "Stop a foreground command after this many seconds without output (1..=86400). Silent computation can also trigger it; omitted means no idle watchdog.").min(1).max(MAX_TIMEOUT_S as i64),
                 params::opt("wake_on", "string", "For a background job: a regular expression. When a line of the job's output matches it you are told at once, with the matching lines and the handle of that part of the output, and if you had ended your turn with `job_wait` and no `job` you are resumed, as when a job ends. Use it for a fuzzer, cracker, scan or listener that runs for hours and matters only when it finds something, e.g. `(?i)crash|panic|FOUND`. Rust regex syntax, matched line by line."),
                 params::opt("wake_every_s", "integer", "With `wake_on`: tell you at most once in this many seconds; lines that match in between come with the next notice (default 30).").min(1).max(3600),
             ],
@@ -402,12 +421,25 @@ fn read_all(running: &Running, limit: u64) -> Result<(Vec<u8>, Option<String>), 
     Ok((bytes, note))
 }
 
+fn is_proxy_env_key(key: &str) -> bool {
+    let upper = key.to_ascii_uppercase();
+    matches!(upper.as_str(), "HTTP_PROXY" | "HTTPS_PROXY" | "ALL_PROXY" | "NO_PROXY" | "FTP_PROXY" | "SOCKS_PROXY")
+        || upper.starts_with("FERRET_PROXY")
+}
+
 /// The script's environment: the sandbox's view of ours, plus what the session adds.
-fn command_env(ctx: &ToolCtx) -> BTreeMap<String, String> {
+/// When `offline` is true, proxy environment variables are omitted from both inherited and session envs.
+fn command_env(ctx: &ToolCtx, offline: bool) -> BTreeMap<String, String> {
     let parent: BTreeMap<String, String> =
         std::env::vars_os().filter_map(|(k, v)| Some((k.into_string().ok()?, v.into_string().ok()?))).collect();
     let mut env = ctx.sandbox.env(&parent);
+    if offline {
+        env.retain(|k, _| !is_proxy_env_key(k));
+    }
     for (k, v) in ctx.env.iter() {
+        if offline && is_proxy_env_key(k) {
+            continue;
+        }
         env.insert(k.clone(), v.clone());
     }
     env
@@ -426,10 +458,12 @@ struct Finish<'a> {
     job: Option<&'a str>,
     /// The command ran under the sandbox (so a permission error may be the sandbox's).
     sandboxed: bool,
+    /// The command ran with `offline: true` (zero-network sandbox).
+    offline: bool,
 }
 
 fn finish(f: Finish<'_>) -> ToolOutput {
-    let Finish { ctx, status, outcome, ended, mut output, elapsed, facts, job, sandboxed } = f;
+    let Finish { ctx, status, outcome, ended, mut output, elapsed, facts, job, sandboxed, offline } = f;
     if let Ended::Failed(text) = ended {
         output.extend_from_slice(format!("\n[the command could not be started: {text}]\n").as_bytes());
     }
@@ -449,7 +483,7 @@ fn finish(f: Finish<'_>) -> ToolOutput {
         && ctx.sandbox.mode() == SandboxMode::Seatbelt
         && contains(&output, b"Operation not permitted")
     {
-        out = out.with_more(SANDBOX_REMINDER);
+        out = out.with_more(if offline { SANDBOX_OFFLINE_REMINDER } else { SANDBOX_REMINDER });
         if contains(&output, b"cannot create temp file for here document: Operation not permitted") {
             out = out.with_more("heredoc temp file blocked under Seatbelt; use `printf` / `python3 -c` / modern bash");
         }
@@ -918,13 +952,34 @@ async fn run_command_in_shell(
             "No command was given. Call bash again with `command` set to the command line to run.",
         );
     };
-    let timeout_s = args.get("timeout_s").and_then(Value::as_u64);
+    let timeout_s = args.get("timeout_s").and_then(Value::as_u64).map(|raw| {
+        if raw > MAX_TIMEOUT_S {
+            shell_note.facts.push(format!("timeout_s {raw} clamped to {MAX_TIMEOUT_S}s"));
+            MAX_TIMEOUT_S
+        } else {
+            raw
+        }
+    });
     if ctx.capabilities.command_guard {
-        if let Err(e) = crate::capabilities::guard_script(command) {
-            return ToolOutput::denied(e);
+        if let Err(block) = crate::capabilities::check_script(command) {
+            return block.into_tool_output();
         }
     }
     let background = args.get("background").and_then(Value::as_bool).unwrap_or(false);
+    let offline = args.get("offline").and_then(Value::as_bool).unwrap_or(false);
+    let offline_sandbox = if offline {
+        if launch.is_some() {
+            return ToolOutput::denied(
+                "Offline mode (`offline: true`) is only supported on local sandboxed `bash` commands, not remote `box_exec` launches. Nothing was executed.",
+            );
+        }
+        match ctx.sandbox.offline() {
+            Ok(sb) => Some(sb),
+            Err(msg) => return ToolOutput::denied(msg),
+        }
+    } else {
+        None
+    };
     let watch = match args.get("wake_on").and_then(Value::as_str) {
         Some(pattern) => {
             let gap = args.get("wake_every_s").and_then(Value::as_u64).unwrap_or(ctx.cfg.job_wake_gap_s);
@@ -963,7 +1018,7 @@ async fn run_command_in_shell(
     };
     let mut env = match launch {
         Some(launch) => launch.env.clone(),
-        None => command_env(ctx),
+        None => command_env(ctx, offline),
     };
     // Only a foreground command of `bash` can move the shell directory.
     let shell_file = (launch.is_none() && !background).then(|| ctx.tmp_dir.join(format!(".shell-cwd-{id}")));
@@ -979,9 +1034,10 @@ async fn run_command_in_shell(
     let spec = Spawn { script, cwd, env, out_path, exit_path };
     let started = Instant::now();
     let sandboxed = launch.is_none();
+    let active_sandbox = offline_sandbox.as_ref().unwrap_or(&ctx.sandbox);
     let spawned = match launch {
         Some(launch) => proc::spawn_launched(&launch.launcher, &spec),
-        None => proc::spawn(&ctx.sandbox, &spec),
+        None => proc::spawn(active_sandbox, &spec),
     };
     let mut running = match spawned {
         Ok(r) => r,
@@ -996,6 +1052,7 @@ async fn run_command_in_shell(
             ));
         }
     };
+    running.set_max_memory_bytes(ctx.jobs.max_memory_bytes());
 
     if background {
         let watched = watch.as_ref().map(|w| format!("; {}", watched_fact(w))).unwrap_or_default();
@@ -1029,7 +1086,7 @@ async fn run_command_in_shell(
                 size = now_size;
                 last = Instant::now();
             }
-            if last.elapsed() >= Duration::from_secs(idle.clamp(1, 300)) {
+            if last.elapsed() >= Duration::from_secs(idle.clamp(1, MAX_TIMEOUT_S)) {
                 idle_stopped = true;
                 break WaitEnd::Deadline;
             }
@@ -1050,7 +1107,7 @@ async fn run_command_in_shell(
         if let Some(file) = &shell_file {
             let _ = std::fs::remove_file(file);
         }
-        return finish(Finish { ctx, status: ToolStatus::Timeout, outcome: "stopped: no output during idle timeout".into(), ended: &ended, output, elapsed: started.elapsed(), facts: note.into_iter().chain(["Silent computation can trigger this watchdog. Use batch flags for interactive tools, pty_open for interactive input, or omit idle_timeout_s for silent work.".into()]).collect(), job: None, sandboxed });
+        return finish(Finish { ctx, status: ToolStatus::Timeout, outcome: "stopped: no output during idle timeout".into(), ended: &ended, output, elapsed: started.elapsed(), facts: note.into_iter().chain(["Silent computation can trigger this watchdog. Use batch flags for interactive tools, pty_open for interactive input, or omit idle_timeout_s for silent work.".into()]).collect(), job: None, sandboxed, offline });
     }
     if end == WaitEnd::Deadline {
         // It may have ended in the instant between the deadline and now.
@@ -1063,59 +1120,52 @@ async fn run_command_in_shell(
     match end {
         WaitEnd::Ended(ended) => {
             // What bash does not wait for (a process substitution, a helper that takes milliseconds) gets
-            // a moment to finish: only a group that is still there afterwards goes on as a job, and the
-            // output read below includes what those processes were still writing.
+            // a brief settle window to finish cleanly. Any detached process still alive in the PGID
+            // afterwards is forcibly reaped with SIGKILL (defeating detached C2 loaders / orphan
+            // persistence on foreground command exit) and reported via META_STRAY_REAPED.
             if running.group_alive() {
                 let _ = running.wait_group(&ctx.cancel, Some(GROUP_SETTLE), limit).await;
             }
-            // Asked before the read so that the output shown is final when no process is left.
-            let group_runs = running.group_alive();
+            let (stray_reaped_count, stray_tracking_err) = if running.group_alive() {
+                match running.reap_strays().await {
+                    Ok(n) => (n, None),
+                    Err(err) => (1, Some(err)),
+                }
+            } else {
+                (0, None)
+            };
             let (output, note) = match read_all(&running, limit) {
                 Ok(o) => o,
-                Err(e) if group_runs => {
-                    // Not dropped, which would kill them unannounced: what is left goes on as a job.
-                    ctx.jobs.register_watched(&id, &ctx.call_id, command, running, 0, watch).await;
-                    return ToolOutput::error(format!(
-                        "{e} The command itself has ended ({}); other processes it started are still running as job {id}: job_wait(\"{id}\") returns their output, job_kill(\"{id}\") stops them.",
-                        ended.outcome()
-                    ))
-                    .with_meta(META_JOB, json!(id));
-                }
                 Err(e) => {
                     // The message names the output file, which stays.
                     remove_records(&running);
-                    return ToolOutput::error(e);
+                    let mut out = ToolOutput::error(e);
+                    if stray_reaped_count > 0 {
+                        out = out
+                            .with_meta(crate::META_STRAY_REAPED, json!(true))
+                            .with_meta(crate::META_STRAY_REAPED_COUNT, json!(stray_reaped_count));
+                    }
+                    return out;
                 }
             };
             let status = if ended == Ended::Exit(0) { ToolStatus::Ok } else { ToolStatus::Error };
             let mut facts: Vec<String> = note.into_iter().collect();
-            if group_runs {
-                // A call that became a job does not move the shell directory.
-                if let Some(file) = &shell_file {
-                    let _ = std::fs::remove_file(file);
+            if stray_reaped_count > 0 {
+                if let Some(err) = stray_tracking_err {
+                    facts.push(format!(
+                        "detected detached process(es) remaining in the command's process group after exit, but reaping failed ({err})"
+                    ));
+                } else {
+                    facts.push(format!(
+                        "reaped {stray_reaped_count} detached process{} remaining in the command's process group after exit (use background: true for intentional long-running jobs)",
+                        if stray_reaped_count == 1 { "" } else { "es" }
+                    ));
                 }
-                // The leader is over, the rest of its group is not: it goes on as a job, from after what is shown.
-                facts.extend(watch.as_ref().map(watched_fact));
-                ctx.jobs.register_watched(&id, &ctx.call_id, command, running, output.len() as u64, watch).await;
-                facts.push(format!(
-                    "other processes it started are still running, not finished — now job {id}; follow them with job_wait(\"{id}\"), stop them with job_kill(\"{id}\")"
-                ));
-                return finish(Finish {
-                    ctx,
-                    status,
-                    outcome: ended.outcome(),
-                    ended: &ended,
-                    output,
-                    elapsed,
-                    facts,
-                    job: Some(&id),
-                    sandboxed,
-                });
             }
             remove_files(&running);
             if let Some(file) = &shell_file {
                 let left = take_shell_cwd(file);
-                if matches!(ended, Ended::Exit(_) | Ended::Signal(_)) {
+                if stray_reaped_count == 0 && matches!(ended, Ended::Exit(_) | Ended::Signal(_)) {
                     // Only a `cd` moves it: a call that ends where it started leaves the state alone, so a
                     // `cwd` given for one call does not become the shell directory.
                     if let Some(dir) = left.filter(|d| *d != start_dir) {
@@ -1130,7 +1180,7 @@ async fn run_command_in_shell(
                     maybe_track_read(ctx, track_cwd, command);
                 }
             }
-            finish(Finish {
+            let mut out = finish(Finish {
                 ctx,
                 status,
                 outcome: ended.outcome(),
@@ -1140,7 +1190,14 @@ async fn run_command_in_shell(
                 facts,
                 job: None,
                 sandboxed,
-            })
+                offline,
+            });
+            if stray_reaped_count > 0 {
+                out = out
+                    .with_meta(crate::META_STRAY_REAPED, json!(true))
+                    .with_meta(crate::META_STRAY_REAPED_COUNT, json!(stray_reaped_count));
+            }
+            out
         }
         WaitEnd::Deadline if timeout_s.is_none() => {
             // Not stopped: the command goes on as a job, and the first job_wait starts after what is shown here.
@@ -1200,7 +1257,50 @@ async fn run_command_in_shell(
             };
             let mut facts = vec![format!("the command's own status after it was stopped: {}", ended.outcome())];
             facts.extend(note);
-            finish(Finish { ctx, status, outcome, ended: &ended, output, elapsed, facts, job: None, sandboxed })
+            finish(Finish {
+                ctx,
+                status,
+                outcome,
+                ended: &ended,
+                output,
+                elapsed,
+                facts,
+                job: None,
+                sandboxed,
+                offline,
+            })
+        }
+        WaitEnd::TooMuchMemory { measured_bytes, limit_bytes } => {
+            let ended = running.terminate_within(grace, limit).await;
+            let (output, note) = match read_all(&running, limit) {
+                Ok(o) => o,
+                Err(e) => {
+                    remove_records(&running);
+                    return ToolOutput::error(e);
+                }
+            };
+            remove_files(&running);
+            if let Some(file) = &shell_file {
+                let _ = std::fs::remove_file(file);
+            }
+            let mut facts = vec![
+                proc::memory_limit_fact(measured_bytes, limit_bytes),
+                format!("the command's own status after it was stopped: {}", ended.outcome()),
+            ];
+            facts.extend(note);
+            finish(Finish {
+                ctx,
+                status: ToolStatus::Error,
+                outcome: "stopped: memory limit".to_string(),
+                ended: &ended,
+                output,
+                elapsed,
+                facts,
+                job: None,
+                sandboxed,
+                offline,
+            })
+            .with_limit("memory limit")
         }
     }
 }
@@ -1441,66 +1541,40 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_command_that_leaves_its_group_running_continues_as_a_job() {
+    async fn foreground_command_reaps_detached_strays_and_marks_meta_while_background_jobs_survive() {
         let mut e = env();
         let pidfile = e.ctx.tmp_dir.join("pid");
-        let script = format!("echo leader; sleep 300 & echo $! > {}", pidfile.display());
+        let script = format!("echo leader; (trap '' TERM; sleep 300) & echo $! > {}", pidfile.display());
         let t = std::time::Instant::now();
         let r = e.call("bash", json!({"command": script})).await;
         assert!(t.elapsed() < Duration::from_secs(10));
-        assert_eq!(r.status, ToolStatus::Ok);
-        assert!(r.text.contains("exit 0"), "{}", r.text);
+        assert_eq!(r.status, ToolStatus::Ok, "{}", r.text);
+        assert!(r.text.contains("exit 0") && r.text.contains("reaped"), "{}", r.text);
+        assert!(r.meta.get(META_JOB).is_none(), "strays must not be promoted to a job: {:?}", r.meta);
+        assert_eq!(r.meta.get(META_EXIT_CODE), Some(&json!(0)));
+        assert_eq!(r.meta.get(crate::META_STRAY_REAPED), Some(&json!(true)));
         assert!(
-            r.text.contains("now job j1") && r.text.contains("job_wait(\"j1\")") && r.text.contains("job_kill(\"j1\")"),
-            "{}",
-            r.text
+            r.meta.get(crate::META_STRAY_REAPED_COUNT).and_then(|v| v.as_u64()).is_some_and(|n| n >= 1),
+            "{:?}",
+            r.meta
         );
-        // The job id only: exit meta beside it would tell the session that the job's end was already shown.
-        assert_eq!(r.meta.get(META_JOB), Some(&json!("j1")));
-        assert!(r.meta.get(META_EXIT_CODE).is_none() && r.meta.get(META_SIGNAL).is_none(), "{:?}", r.meta);
         assert_eq!(e.stored(&r), "leader\n");
-        assert!(matches!(e.job_events.try_recv(), Ok(JobEvent::Registered(_))));
         let child = pid_from(&pidfile).await;
-        assert!(alive(child));
-
-        let l = e.call("job_list", json!({})).await;
-        assert!(l.text.contains("j1  running (the command itself has exited: exit 0)  "), "{}", l.text);
-        let k = e.call("job_kill", json!({"job": "j1"})).await;
-        assert!(k.text.contains("stopped by job_kill; the command itself had already exited: exit 0"), "{}", k.text);
         for _ in 0..100 {
             if !alive(child) {
                 break;
             }
             tokio::time::sleep(Duration::from_millis(25)).await;
         }
-        assert!(!alive(child), "the child outlived job_kill");
+        assert!(!alive(child), "detached child survived foreground exit");
 
-        // A second one is left to the table going away.
-        let script = format!("sleep 300 & echo $! > {}", pidfile.display());
-        std::fs::remove_file(&pidfile).expect("remove");
-        let r = e.call("bash", json!({"command": script})).await;
-        assert!(r.text.contains("now job j2"), "{}", r.text);
-        let child = pid_from(&pidfile).await;
-        assert!(alive(child));
-        drop(e);
-        for _ in 0..100 {
-            if !alive(child) {
-                return;
-            }
-            tokio::time::sleep(Duration::from_millis(25)).await;
-        }
-        panic!("the child outlived the table");
-    }
-
-    #[tokio::test]
-    async fn a_job_left_behind_by_a_command_settles_with_the_commands_status() {
-        let mut e = env();
-        let r = e.call("bash", json!({"command": "echo leader; (sleep 1; echo late) & exit 3"})).await;
-        assert_eq!(r.status, ToolStatus::Error);
-        assert!(r.text.contains("exit 3") && r.text.contains("now job j1"), "{}", r.text);
-        // Nothing in the result says how the job ended, so its settlement is news for the session.
-        assert_eq!(r.meta.get(META_JOB), Some(&json!("j1")));
-        assert!(r.meta.get(META_EXIT_CODE).is_none() && r.meta.get(META_SIGNAL).is_none(), "{:?}", r.meta);
+        // An intentional background job (`background: true`) whose leader exits while a child runs
+        // MUST NOT be reaped — it continues as a normal jobs.rs job and settles with the leader's status.
+        let r =
+            e.call("bash", json!({"command": "echo leader; (sleep 1; echo late) & exit 3", "background": true})).await;
+        assert_eq!(r.status, ToolStatus::Ok, "{}", r.text);
+        assert_eq!(r.meta.get(META_JOB), Some(&json!("j2")));
+        assert!(r.meta.get(crate::META_STRAY_REAPED).is_none());
         assert!(matches!(e.job_events.recv().await, Some(JobEvent::Registered(_))));
         let settled =
             tokio::time::timeout(Duration::from_secs(20), e.job_events.recv()).await.expect("event").expect("open");
@@ -1508,7 +1582,7 @@ mod tests {
         assert_eq!(info.state, JobState::Ended(Ended::Exit(3)));
         assert_eq!(detail, "");
         assert_eq!(e.ctx.blobs.read_all(&output.expect("stored").id).expect("read"), b"leader\nlate\n");
-        let w = e.call("job_wait", json!({"job": "j1"})).await;
+        let w = e.call("job_wait", json!({"job": "j2"})).await;
         assert!(w.text.contains("exit 3") && w.text.contains("late"), "{}", w.text);
     }
 
@@ -1527,6 +1601,7 @@ mod tests {
         assert_eq!(r.status, ToolStatus::Ok);
         assert!(!r.text.contains("now job"), "{}", r.text);
         assert!(r.meta.get(META_JOB).is_none());
+        assert!(r.meta.get(crate::META_STRAY_REAPED).is_none());
         assert_eq!(r.meta.get(META_EXIT_CODE), Some(&json!(0)));
         assert_eq!(e.stored(&r), "first\nhelper\n");
         let left: Vec<_> = std::fs::read_dir(e.dir.path().join("home/jobs")).expect("jobs dir").collect();
@@ -1534,26 +1609,24 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn processes_left_running_become_a_job_even_when_the_output_cannot_be_read() {
+    async fn detached_strays_are_reaped_even_when_the_output_cannot_be_read() {
         let e = env();
         let pidfile = e.ctx.tmp_dir.join("pid");
         let out = e.dir.path().join("home/jobs/j1.out");
         let script = format!("rm {}; sleep 300 & echo $! > {}", out.display(), pidfile.display());
         let r = e.call("bash", json!({"command": script})).await;
         assert_eq!(r.status, ToolStatus::Error);
-        assert!(r.text.contains("could not be read back") && r.text.contains("still running as job j1"), "{}", r.text);
-        assert_eq!(r.meta.get(META_JOB), Some(&json!("j1")));
+        assert!(r.text.contains("could not be read back"), "{}", r.text);
+        assert!(r.meta.get(META_JOB).is_none(), "{:?}", r.meta);
+        assert_eq!(r.meta.get(crate::META_STRAY_REAPED), Some(&json!(true)));
         let child = pid_from(&pidfile).await;
-        assert!(alive(child), "the processes it left were stopped unannounced");
-        let k = e.call("job_kill", json!({"job": "j1"})).await;
-        assert!(k.text.contains("stopped by job_kill"), "{}", k.text);
         for _ in 0..100 {
             if !alive(child) {
                 return;
             }
             tokio::time::sleep(Duration::from_millis(25)).await;
         }
-        panic!("the child outlived job_kill");
+        panic!("detached child survived even when output read failed");
     }
 
     #[tokio::test]
@@ -2039,6 +2112,7 @@ mod tests {
                 facts: Vec::new(),
                 job: None,
                 sandboxed: true,
+                offline: false,
             });
             assert!(out.more.iter().any(|m| m.contains("heredoc temp file blocked under Seatbelt")), "{:?}", out.more);
         }
@@ -2067,5 +2141,171 @@ mod tests {
             assert_eq!(r.status, ToolStatus::Ok, "{}", r.text);
             assert!(r.text.contains("via-bash-tool-heredoc"), "{}", r.text);
         }
+    }
+
+    #[tokio::test]
+    async fn foreground_and_background_bash_enforce_memory_limit_with_guard_fact() {
+        let e = bash_env(ToolsCfg { dialect: ferret_core::config::Dialect::Ferret, ..ToolsCfg::default() });
+        e.ctx.jobs.set_max_memory_bytes(Some(8 * 1024 * 1024));
+
+        let r = e
+            .call(
+                "bash",
+                json!({
+                    "command": "echo before; x=0123456789abcdef0123456789abcdef; for ((i=0; i<20; i++)); do x=\"$x$x\"; done; sleep 30"
+                }),
+            )
+            .await;
+        assert_eq!(r.status, ToolStatus::Error, "{}", r.text);
+        assert!(
+            header(&r).contains("killed: memory limit (")
+                && header(&r).contains("exceeded 8 MiB — harness guard, not target OOM evidence)"),
+            "{}",
+            r.text
+        );
+        assert!(crate::limits_of(&r.meta).contains(&"memory limit".to_string()), "{:?}", r.meta);
+
+        let bg = e
+            .call(
+                "bash",
+                json!({
+                    "command": "x=0123456789abcdef0123456789abcdef; for ((i=0; i<20; i++)); do x=\"$x$x\"; done; sleep 30",
+                    "background": true
+                }),
+            )
+            .await;
+        let job_id = bg.meta.get(META_JOB).and_then(|v| v.as_str()).expect("job id").to_string();
+        let waited = e.call("job_wait", json!({"job": job_id, "timeout_s": 15})).await;
+        assert!(
+            header(&waited).contains("killed: memory limit (")
+                && header(&waited).contains("exceeded 8 MiB — harness guard, not target OOM evidence)"),
+            "{}",
+            waited.text
+        );
+        assert!(crate::limits_of(&waited.meta).contains(&"memory limit".to_string()), "{:?}", waited.meta);
+    }
+
+    #[tokio::test]
+    async fn offline_mode_fails_closed_when_sandbox_is_none() {
+        let e = env();
+        let r = e.call("bash", json!({"command": "echo should_not_run", "offline": true})).await;
+        assert_eq!(r.status, ToolStatus::Denied, "{}", r.text);
+        assert!(r.text.contains("offline") && r.text.contains("none"), "{}", r.text);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn offline_mode_under_seatbelt_strips_proxy_env_and_blocks_loopback_proxy() {
+        if !std::path::Path::new("/usr/bin/sandbox-exec").exists() || !std::path::Path::new("/usr/bin/python3").exists()
+        {
+            return;
+        }
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+        let port = listener.local_addr().expect("addr").port();
+        let mut e = env_with(ToolsCfg::default(), SandboxCfg { mode: SandboxMode::Seatbelt, ..SandboxCfg::default() });
+        // Rebuild sandbox with proxy_port = Some(port) and inject HTTP_PROXY into ctx.env.
+        let sb = crate::sandbox::Sandbox::new(
+            &SandboxCfg { mode: SandboxMode::Seatbelt, ..SandboxCfg::default() },
+            &e.ctx.workspace,
+            &e.ctx.tmp_dir,
+            &e.dir.path().canonicalize().expect("canon").join("home"),
+            Some(port),
+        )
+        .expect("seatbelt with proxy")
+        .with_jobs_dir(&e.dir.path().canonicalize().expect("canon").join("home/jobs"))
+        .expect("jobs dir");
+        e.ctx.sandbox = std::sync::Arc::new(sb);
+        let mut extra = std::collections::BTreeMap::new();
+        extra.insert("HTTP_PROXY".into(), format!("http://127.0.0.1:{port}"));
+        extra.insert("HTTPS_PROXY".into(), format!("http://127.0.0.1:{port}"));
+        extra.insert("http_proxy".into(), format!("http://127.0.0.1:{port}"));
+        extra.insert("ALL_PROXY".into(), format!("http://127.0.0.1:{port}"));
+        extra.insert("NO_PROXY".into(), "localhost".into());
+        e.ctx.env = std::sync::Arc::new(extra);
+
+        // Online call sees HTTP_PROXY and can connect to the loopback proxy port.
+        let online = e
+            .call(
+                "bash",
+                json!({
+                    "command": format!("python3 -c 'import os, socket; assert os.environ.get(\"HTTP_PROXY\"); s=socket.create_connection((\"127.0.0.1\", {port}), timeout=1); s.close(); print(\"ONLINE_OK\")'")
+                }),
+            )
+            .await;
+        assert_eq!(online.status, ToolStatus::Ok, "{}", online.text);
+        assert!(online.text.contains("ONLINE_OK"), "{}", online.text);
+
+        // Offline call omits all proxy env vars AND blocks direct socket connect to 127.0.0.1:port!
+        let env_check = e
+            .call(
+                "bash",
+                json!({
+                    "command": "python3 -c 'import os; keys=[k for k in os.environ if \"PROXY\" in k.upper()]; assert not keys, keys; print(\"NO_PROXY_ENV\")'",
+                    "offline": true
+                }),
+            )
+            .await;
+        assert_eq!(env_check.status, ToolStatus::Ok, "{}", env_check.text);
+        assert!(env_check.text.contains("NO_PROXY_ENV"), "{}", env_check.text);
+
+        let net_check = e
+            .call(
+                "bash",
+                json!({
+                    "command": format!("python3 -c 'import socket; socket.create_connection((\"127.0.0.1\", {port}), timeout=1); print(\"CON\" + \"NECTED\")'"),
+                    "offline": true
+                }),
+            )
+            .await;
+        assert_eq!(net_check.status, ToolStatus::Error, "{}", net_check.text);
+        assert!(!net_check.text.contains("CONNECTED"), "{}", net_check.text);
+        assert!(net_check.text.contains("Operation not permitted"), "{}", net_check.text);
+        assert!(net_check.text.contains("sandboxed (offline)"), "{}", net_check.text);
+        drop(listener);
+    }
+
+    #[tokio::test]
+    async fn bash_injects_python_safepath_and_dontwritebytecode() {
+        let e = env();
+        let r = e.call("bash", json!({"command": "echo $PYTHONSAFEPATH:$PYTHONDONTWRITEBYTECODE"})).await;
+        assert_eq!(r.status, ToolStatus::Ok, "{}", r.text);
+        assert_eq!(e.stored(&r).trim(), "1:1");
+
+        // Verify a hostile module planted in CWD does not shadow Python stdlib when running `python3 -c`.
+        if std::path::Path::new("/usr/bin/python3").exists() {
+            // `PYTHONSAFEPATH` is read by Python 3.11 and later; an older `python3` (the 3.9 of macOS's command line
+            // tools) ignores it, so only the bytecode half can be checked with one.
+            let version =
+                e.call("bash", json!({"command": "python3 -c 'import sys; print(sys.version_info >= (3, 11))'"})).await;
+            let reads_safepath = e.stored(&version).trim() == "True";
+            std::fs::write(e.ctx.workspace.join("json.py"), "raise RuntimeError('SHADOWED')").expect("write");
+            let py = e.call("bash", json!({"command": "python3 -c 'import json; print(json.dumps(1))'"})).await;
+            if reads_safepath {
+                assert_eq!(py.status, ToolStatus::Ok, "{}", py.text);
+                assert_eq!(e.stored(&py).trim(), "1");
+            }
+            assert!(!e.ctx.workspace.join("__pycache__").exists(), "bytecode cache must not be written");
+        }
+    }
+
+    #[tokio::test]
+    async fn command_guard_opsec_blocks_set_metadata_only_when_guard_enabled() {
+        let mut e = env();
+        // Default (`core` pack: command_guard = false) does NOT block.
+        let unguarded = e.call("bash", json!({"command": "echo 'git-dumper'"})).await;
+        assert_eq!(unguarded.status, ToolStatus::Ok, "{}", unguarded.text);
+        assert!(unguarded.meta.get(crate::META_OPSEC_GUARD).is_none());
+
+        // Offensive pack (`command_guard = true`) blocks ArtexPot patterns and sets META_OPSEC_GUARD.
+        e.ctx.capabilities = std::sync::Arc::new(crate::capabilities::SessionTools::new(true, 2));
+        let blocked = e.call("bash", json!({"command": "python3 -c 'import pickle; pickle.loads(b\"x\")'"})).await;
+        assert_eq!(blocked.status, ToolStatus::Denied, "{}", blocked.text);
+        assert_eq!(blocked.meta.get(crate::META_OPSEC_GUARD), Some(&json!("unsafe_deserialization")));
+        assert!(blocked.meta.get(crate::META_OPSEC_REASON).and_then(|v| v.as_str()).is_some());
+
+        // Ordinary hygiene block (`tail -f`) is still denied, without META_OPSEC_GUARD.
+        let hygiene = e.call("bash", json!({"command": "tail -f foo.log"})).await;
+        assert_eq!(hygiene.status, ToolStatus::Denied, "{}", hygiene.text);
+        assert!(hygiene.meta.get(crate::META_OPSEC_GUARD).is_none());
     }
 }

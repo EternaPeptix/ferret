@@ -653,6 +653,8 @@ pub enum NoteKind {
     Assignment,
     /// The session has gone a while without recorded progress.
     Stall,
+    /// Cross-worker OPSEC advisory (possible honeypot or hostile target artifact).
+    OpsecAlert,
     Info,
 }
 
@@ -674,6 +676,7 @@ impl NoteKind {
             NoteKind::Arrival => "arrival",
             NoteKind::Assignment => "assignment",
             NoteKind::Stall => "stall",
+            NoteKind::OpsecAlert => "opsec_alert",
             NoteKind::Info => "info",
         }
     }

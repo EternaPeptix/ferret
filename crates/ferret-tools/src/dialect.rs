@@ -64,7 +64,7 @@
 //! keys silent and ferret keys silent in both dialects; `present` byte-stable across calls and a golden
 //! test of the six presented schemas; a name that maps to a tool the role lacks.
 
-use ferret_core::config::Dialect;
+use ferret_core::config::{Dialect, ToolProfile};
 use ferret_core::event::ToolSpec;
 use serde_json::{json, Map, Value};
 
@@ -312,10 +312,11 @@ fn rows(tool: &str) -> Option<Vec<(&'static str, Src)>> {
             (
                 "timeout",
                 Own(
-                    json!({"type": "integer", "minimum": 1, "description": "Stop the command if it has not finished after this many milliseconds (a value under 1000 is read as seconds). Leave it out to let the command run as long as it needs."}),
+                    json!({"type": "integer", "minimum": 1, "description": "Synchronous deadline in milliseconds (values under 1000 are read as seconds; `timeout_s` is also accepted in seconds, 1..=86400). Waits inline up to this duration without auto-backgrounding, and kills the process group if exceeded. Omit to auto-promote to a background job after the foreground limit (default 300s)."}),
                 ),
             ),
             ("run_in_background", Internal("background")),
+            ("offline", Internal("offline")),
             ("cwd", Internal("cwd")),
             ("idle_timeout_s", Internal("idle_timeout_s")),
             ("wake_on", Internal("wake_on")),
@@ -366,10 +367,27 @@ fn in_presented_names(tool: &str, text: &str) -> String {
 
 /// The spec as the model is shown it. See the module contract.
 pub fn present(spec: &ToolSpec, dialect: Dialect) -> ToolSpec {
+    present_for_profile(spec, dialect, ToolProfile::Full)
+}
+
+/// The spec as the model is shown it under a specific [`ToolProfile`].
+///
+/// Under `ToolProfile::Frontier` / `ToolProfile::Minimal`, `bash` presents unambiguous `timeout_s`
+/// (seconds, 1..=86400) instead of ms/sec-overloaded `timeout`, eliminating the seconds-as-ms trap
+/// while `adapt` continues to accept `timeout`, `timeout_ms`, and `timeout_s`.
+pub fn present_for_profile(spec: &ToolSpec, dialect: Dialect, profile: ToolProfile) -> ToolSpec {
     if dialect == Dialect::Ferret {
         return spec.clone();
     }
-    let Some(rows) = rows(&spec.name) else { return spec.clone() };
+    let Some(mut rows) = rows(&spec.name) else { return spec.clone() };
+    let unambiguous_bash_timeout = spec.name == "bash" && profile != ToolProfile::Full;
+    if unambiguous_bash_timeout {
+        for row in &mut rows {
+            if row.0 == "timeout" {
+                *row = ("timeout_s", Src::Internal("timeout_s"));
+            }
+        }
+    }
     let internal = spec.parameters.get("properties").and_then(Value::as_object);
     let internal_required: Vec<&str> = spec
         .parameters
@@ -377,6 +395,13 @@ pub fn present(spec: &ToolSpec, dialect: Dialect) -> ToolSpec {
         .and_then(Value::as_array)
         .map(|r| r.iter().filter_map(Value::as_str).collect())
         .unwrap_or_default();
+    let rename_text = |text: &str| {
+        if unambiguous_bash_timeout {
+            text.replace("`background`", "`run_in_background`")
+        } else {
+            in_presented_names(&spec.name, text)
+        }
+    };
     let mut props = Map::new();
     let mut required = Vec::new();
     for (name, src) in rows {
@@ -385,7 +410,7 @@ pub fn present(spec: &ToolSpec, dialect: Dialect) -> ToolSpec {
                 let Some(Value::Object(p)) = internal.and_then(|m| m.get(from)) else { continue };
                 let mut p = p.clone();
                 if let Some(Value::String(d)) = p.get("description") {
-                    let d = in_presented_names(&spec.name, d);
+                    let d = rename_text(d);
                     p.insert("description".into(), Value::String(d));
                 }
                 props.insert(name.to_string(), Value::Object(p));
@@ -403,12 +428,7 @@ pub fn present(spec: &ToolSpec, dialect: Dialect) -> ToolSpec {
         m.insert("properties".into(), Value::Object(props));
         m.insert("required".into(), Value::Array(required));
     }
-    ToolSpec {
-        name: spec.name.clone(),
-        description: in_presented_names(&spec.name, &spec.description),
-        parameters,
-        class: spec.class,
-    }
+    ToolSpec { name: spec.name.clone(), description: rename_text(&spec.description), parameters, class: spec.class }
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -1057,12 +1077,22 @@ fn bash_args(c: &mut Conv) -> Step {
             continue;
         }
         let ms = key == "timeout_ms" || n >= 1000.0;
-        let secs = if ms { (n / 1000.0).ceil() } else { n.ceil() }.max(1.0) as i64;
+        let max_s = crate::bash::MAX_TIMEOUT_S as i64;
+        let raw_secs = if ms { (n / 1000.0).ceil() } else { n.ceil() }.max(1.0) as i64;
+        let clamped = raw_secs > max_s;
+        let secs = raw_secs.min(max_s);
         c.map.insert("timeout_s".into(), json!(secs));
-        if !ms {
+        if clamped {
+            c.note(format!("`{key}` {} clamped to {max_s} seconds", fmt_num(n)));
+        } else if !ms {
             c.note(format!("`{key}` {} read as {secs} seconds (values under 1000 are seconds)", fmt_num(n)));
         } else if key == "timeout_ms" || c.dialect == Dialect::Ferret {
             c.note(format!("argument `{key}` read as `{shown}` ({} milliseconds is {secs} seconds)", fmt_num(n)));
+        } else if key == "timeout" && n < 10_000.0 && !(n.round() as u64).is_multiple_of(1000) {
+            c.note(format!(
+                "`timeout` {} read as {secs} seconds (milliseconds; pass `timeout_s` for seconds or multiply by 1000)",
+                fmt_num(n)
+            ));
         }
     }
     Ok(())
@@ -1489,6 +1519,34 @@ mod tests {
         let a = run("Bash", json!({"command": "ls", "timeout": 600000}));
         assert_eq!(a.args["timeout_s"], json!(600));
         assert!(!a.notes.iter().any(|n| n.contains("timeout")), "{:?}", a.notes);
+        // Seconds-as-ms ambiguity trap (e.g., 1800 intending 30m) gets an explicit note.
+        let a = run("Bash", json!({"command": "ls", "timeout": 1800}));
+        assert_eq!(a.args["timeout_s"], json!(2));
+        assert!(
+            a.notes.iter().any(|n| n.contains("pass `timeout_s` for seconds")),
+            "expected ms/sec warning note for 1800: {:?}",
+            a.notes
+        );
+        // Above MAX_TIMEOUT_S is clamped and reported.
+        let a = run("Bash", json!({"command": "ls", "timeout_ms": 90_000_000}));
+        assert_eq!(a.args["timeout_s"], json!(crate::bash::MAX_TIMEOUT_S));
+        assert!(a.notes.iter().any(|n| n.contains("clamped")), "{:?}", a.notes);
+    }
+
+    #[test]
+    fn frontier_profile_presents_unambiguous_bash_timeout_s() {
+        use crate::Tool;
+        let bash_spec = crate::bash::Bash.spec();
+        let full = present_for_profile(&bash_spec, Dialect::Trained, ToolProfile::Full);
+        assert!(full.parameters["properties"].get("timeout").is_some());
+        assert!(full.parameters["properties"].get("timeout_s").is_none());
+
+        for profile in [ToolProfile::Frontier, ToolProfile::Minimal] {
+            let p = present_for_profile(&bash_spec, Dialect::Trained, profile);
+            assert!(p.parameters["properties"].get("timeout_s").is_some(), "expected timeout_s for {profile:?}");
+            assert!(p.parameters["properties"].get("timeout").is_none(), "expected no ms timeout for {profile:?}");
+            assert!(p.parameters["properties"].get("run_in_background").is_some());
+        }
     }
 
     #[test]

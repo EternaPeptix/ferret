@@ -13,6 +13,10 @@ escalation_model = "strong"
 alloy_models = ["fast", "alternative"]
 max_exec_calls = 12
 flag_regex = 'FLAG\{[^}]+\}'
+# Optional frontier-autonomy overrides (default: inherit from selected `[models.<profile>]`):
+# tool_profile = "frontier"   # "full" (default) | "frontier" | "minimal"
+# model_compact = true        # expose opt-in verified `compact` (+ `pin`) tool (`reason = "model"`)
+# context_meter = true        # append advice-free Meter line to ephemeral `<harness-state>` tail
 
 [roles.dispatcher]
 require_distinct_verifier_profile = true

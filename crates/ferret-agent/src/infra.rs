@@ -30,9 +30,10 @@
 //! - `local_addresses()`: this machine's interface addresses from `getifaddrs`, empty when the call fails.
 //!
 //! The runtime resolves once at start and again every `RESOLVE_EVERY`; a session's policy carries the
-//! last resolution at the time it is built (a spawn, a grant, a revoke), so an address that changed
-//! since is refused to a running session only after its next rebuild. A failed lookup keeps what the
-//! previous resolution found for nothing: names that do not resolve add no address.
+//! last resolution at the time it is built (a spawn, a grant, a revoke), and the proxy's own copy of the
+//! infrastructure (`Proxy::set_infrastructure`, asked before every grant's policy) takes every resolution at once, so
+//! an address that changed since is refused to running sessions too, and their open connections to it are cut. A
+//! failed lookup keeps what the previous resolution found for nothing: names that do not resolve add no address.
 //!
 //! Tests required: `docker_host_of` for a bare host, `user@host`, `ssh://user@host:2222`, `host:22`,
 //! `[::1]:22`, `user@10.0.0.5` and empty; `ssh_hostname` for the usual output; `resolve` for an alias

@@ -5,7 +5,10 @@
 //! read where unambiguous, each with a note; early role refusals; exact-shape guidance on a refusal),
 //! then resolves security-ID prefixes/aliases, checks actual session capabilities, synthesizes any
 //! inline `out:<handle>` (or `{handle, start?, end?, quote?}`) evidence references into attested
-//! `EvidenceAdd` records after shape/auth/preflight checks pass, then appends one sealed op. The core checks all evidence and
+//! `EvidenceAdd` records (attaching to the caller's latest `Open` claim or synthesizing an `Open`
+//! observation claim; falling back to a `Supported` claim only for a `read_only` verifier barred from
+//! `ClaimAdd`, and never attaching to a `Refuted` or `Withdrawn` claim) after shape/auth/preflight
+//! checks pass, then appends one sealed op. The core checks all evidence and
 //! coverage invariants under the journal lock. Batches have the same authorization as individual ops.
 //! A credential's `secret_handle` is opened with `ferret_tools::outputs::open` (only an output of the
 //! session's mission): any failure is ``Use an existing stored out: handle for the credential secret; no
@@ -78,8 +81,9 @@ use ferret_core::ledger::{ClaimStatus, Entry, Evidence, EvidenceInput, EvidenceK
 use ferret_core::observe::{MIN_PARTIAL_QUOTE_CHARS, REF_QUOTE_MAX_CHARS, REF_QUOTE_MAX_LINES};
 use ferret_core::sarif::resolve_evidence_provenance;
 use ferret_core::security_state::{
-    Condition, ConditionKind, CoverageDisposition, FindingSeverity, FindingStatus, SecurityOp, SecurityState,
-    SurfaceOutcome,
+    check_location_staleness, extract_relative_location_path, hash_control_location, validate_git_commit, Condition,
+    ConditionKind, CoverageDisposition, FindingSeverity, FindingStatus, SecurityOp, SecurityState, StaleControl,
+    SurfaceOutcome, VerificationStatus,
 };
 use ferret_core::{BlobId, MissionId};
 use ferret_tools::outputs;
@@ -197,6 +201,7 @@ fn resolve_op(state: &SecurityState, op: &mut SecurityOp) -> Result<(), String> 
             }
         }
         SecurityOp::FindingUpdate { update } => resolve(&mut update.id)?,
+        SecurityOp::FindingVerify { id, .. } => resolve(id)?,
         SecurityOp::FactRetract { id, .. } => resolve(id)?,
         SecurityOp::AliasAdd { target, .. } => resolve(target)?,
         SecurityOp::RelationAdd { relation } => {
@@ -489,30 +494,27 @@ fn pick_target_claim(shared: &Shared, state: &LedgerState) -> Result<Option<Stri
                 .into(),
         );
     }
-    if !shared.is_child() || judge_evidence {
+    if judge_evidence {
         let picked = state
             .claims
             .iter()
             .rev()
             .find(|c| c.status == ClaimStatus::Open)
-            .or_else(|| state.claims.last())
+            .or_else(|| state.claims.iter().rev().find(|c| c.status == ClaimStatus::Supported))
             .map(|c| c.id.clone());
-        if picked.is_none() && judge_evidence {
-            return Err(
-                "No claim exists in the ledger yet; the mission lead must add a claim before a read-only verifier \
-                 can attach evidence."
-                    .into(),
-            );
-        }
-        return Ok(picked);
+        return picked.map(Some).ok_or_else(|| {
+            "No claim exists in the ledger yet (or all claims are refuted or withdrawn); the mission lead must add an \
+             active claim before a read-only verifier can attach evidence."
+                .into()
+        });
     }
-    let own = |only_open: bool| {
-        state.claims.iter().enumerate().rev().find_map(|(i, c)| {
-            let owned = state.claim_sessions.get(i).is_some_and(|s| *s == shared.session);
-            (owned && (!only_open || c.status == ClaimStatus::Open)).then(|| c.id.clone())
-        })
-    };
-    Ok(own(true).or_else(|| own(false)))
+    if !shared.is_child() {
+        return Ok(state.claims.iter().rev().find(|c| c.status == ClaimStatus::Open).map(|c| c.id.clone()));
+    }
+    Ok(state.claims.iter().enumerate().rev().find_map(|(i, c)| {
+        let owned = state.claim_sessions.get(i).is_some_and(|s| *s == shared.session);
+        (owned && c.status == ClaimStatus::Open).then(|| c.id.clone())
+    }))
 }
 
 fn format_batch_err(elem_index: Option<(usize, usize, &'static str)>, msg: String) -> String {
@@ -643,8 +645,12 @@ async fn synthesize_inline_evidence(
     // Preflight all synthesized records and the SecurityOp against a cloned LedgerState so a core
     // validation failure never leaves stray ClaimAdd / EvidenceAdd entries in the real journal.
     let mut staged = state.clone();
-    let auto_claim_op =
-        LedgerOp::ClaimAdd { text: "Observed mission output for security evidence.".into(), assets: Vec::new() };
+    let auto_claim_op = LedgerOp::ClaimAdd {
+        text: "Observed mission output for security evidence.".into(),
+        assets: Vec::new(),
+        branches_from: Vec::new(),
+        challenges: Vec::new(),
+    };
     let staged_claim_id = match &target_claim {
         Some(id) => id.clone(),
         None => {
@@ -734,6 +740,154 @@ fn replace_inline_slots(op: &mut SecurityOp, ids: &[String]) {
     }
 }
 
+/// Check that `rel` inside `ctx.workspace` resolves inside the workspace root and is readable by the sandbox.
+fn sandbox_can_read_rel(ctx: &ToolCtx, rel: &str) -> bool {
+    let Ok(canon_ws) = std::fs::canonicalize(&ctx.workspace) else { return false };
+    let candidate = ctx.workspace.join(rel);
+    match std::fs::canonicalize(&candidate) {
+        Ok(real) => real.starts_with(&canon_ws) && ctx.sandbox.check_read(&real).is_ok(),
+        Err(_) => false,
+    }
+}
+
+/// Read a small UTF-8 file strictly inside `workspace` (no symlink escape, sandbox-checked, bounded bytes).
+fn read_bounded_workspace_file(
+    workspace: &std::path::Path,
+    sandbox: &ferret_tools::sandbox::Sandbox,
+    rel: &std::path::Path,
+    max_bytes: u64,
+) -> Option<String> {
+    if rel.is_absolute()
+        || rel.components().any(|c| !matches!(c, std::path::Component::Normal(_)))
+        || rel.components().next().is_none()
+    {
+        return None;
+    }
+    let canon_ws = std::fs::canonicalize(workspace).ok()?;
+    let full = workspace.join(rel);
+    let real = std::fs::canonicalize(&full).ok()?;
+    if !real.starts_with(&canon_ws) || sandbox.check_read(&real).is_err() {
+        return None;
+    }
+    let meta = std::fs::metadata(&real).ok()?;
+    if !meta.is_file() || meta.len() > max_bytes {
+        return None;
+    }
+    let bytes = std::fs::read(&real).ok()?;
+    if bytes.len() as u64 > max_bytes {
+        return None;
+    }
+    String::from_utf8(bytes).ok()
+}
+
+/// Bounded, sandbox-safe Git HEAD commit lookup strictly inside `workspace/.git` (no subprocesses).
+fn read_workspace_git_head(workspace: &std::path::Path, sandbox: &ferret_tools::sandbox::Sandbox) -> Option<String> {
+    let head_raw = read_bounded_workspace_file(workspace, sandbox, std::path::Path::new(".git/HEAD"), 4096)?;
+    let trimmed = head_raw.trim();
+    if let Some(ref_name) = trimmed.strip_prefix("ref:").map(str::trim) {
+        let ref_rel = std::path::Path::new(".git").join(ref_name);
+        if let Some(val) = read_bounded_workspace_file(workspace, sandbox, &ref_rel, 4096) {
+            if let Ok(commit) = validate_git_commit(val.trim()) {
+                return Some(commit);
+            }
+        }
+        if let Some(packed) =
+            read_bounded_workspace_file(workspace, sandbox, std::path::Path::new(".git/packed-refs"), 1024 * 1024)
+        {
+            for line in packed.lines() {
+                let line = line.trim();
+                if line.is_empty() || line.starts_with('#') || line.starts_with('^') {
+                    continue;
+                }
+                if let Some((hash, name)) = line.split_once(char::is_whitespace) {
+                    if name.trim() == ref_name {
+                        if let Ok(commit) = validate_git_commit(hash.trim()) {
+                            return Some(commit);
+                        }
+                    }
+                }
+            }
+        }
+        None
+    } else {
+        validate_git_commit(trimmed).ok()
+    }
+}
+
+/// Auto-capture `control_sha256` and `control_commit` for `ruled_out` coverage ops pointing to a
+/// sandbox-readable workspace file. Non-workspace locations (URLs, symbols) are left untouched.
+fn anchor_ruled_out_controls(ctx: &ToolCtx, op: &mut SecurityOp) {
+    match op {
+        SecurityOp::Batch { operations } => {
+            for elem in operations {
+                anchor_ruled_out_controls(ctx, elem);
+            }
+        }
+        SecurityOp::CoverageRecord { outcome, location, control_sha256, control_commit, .. }
+        | SecurityOp::CoverageUpdate { outcome, location, control_sha256, control_commit, .. } => {
+            if *outcome != SurfaceOutcome::RuledOut {
+                return;
+            }
+            if control_sha256.is_none() {
+                if let Some(loc) = location.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                    if let Some(rel) = extract_relative_location_path(loc) {
+                        if sandbox_can_read_rel(ctx, &rel) {
+                            if let Ok((_, sha)) = hash_control_location(&ctx.workspace, loc) {
+                                *control_sha256 = Some(sha);
+                            }
+                        }
+                    }
+                }
+            }
+            if control_commit.is_none() && control_sha256.is_some() {
+                *control_commit = read_workspace_git_head(&ctx.workspace, &ctx.sandbox);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Check staleness of active `ruled_out` controls in `state` strictly within `ctx.workspace` and `ctx.sandbox`.
+pub(crate) fn sandbox_safe_stale_controls(ctx: &ToolCtx, state: &SecurityState) -> Vec<StaleControl> {
+    let canon_ws = std::fs::canonicalize(&ctx.workspace).ok();
+    let mut out = Vec::new();
+    for entry in state.surface_coverage.values() {
+        if entry.outcome != SurfaceOutcome::RuledOut {
+            continue;
+        }
+        let (Some(sha), Some(loc)) = (
+            entry.control_sha256.as_deref().map(str::trim).filter(|s| !s.is_empty()),
+            entry.location.as_deref().map(str::trim).filter(|s| !s.is_empty()),
+        ) else {
+            continue;
+        };
+        let Some(rel) = extract_relative_location_path(loc) else { continue };
+        // If the file exists, ensure sandbox allows reading it before hashing (never probe protected paths).
+        let candidate = ctx.workspace.join(&rel);
+        if candidate.exists() {
+            let Ok(real) = std::fs::canonicalize(&candidate) else { continue };
+            if canon_ws.as_ref().is_none_or(|ws| !real.starts_with(ws)) || ctx.sandbox.check_read(&real).is_err() {
+                continue;
+            }
+        }
+        if let Ok(Some(stale)) = check_location_staleness(&ctx.workspace, loc, sha) {
+            out.push(StaleControl {
+                coverage_id: entry.id.clone(),
+                surface: entry.surface.clone(),
+                risk_area: entry.risk_area.clone(),
+                control: entry.control.clone().unwrap_or_default(),
+                location: loc.to_string(),
+                file_path: stale.file_path,
+                recorded_sha256: sha.to_string(),
+                current_sha256: stale.current_sha256,
+                control_commit: entry.control_commit.clone(),
+                reason: stale.reason,
+            });
+        }
+    }
+    out
+}
+
 #[async_trait]
 impl Tool for SecurityRecord {
     fn spec(&self) -> ToolSpec {
@@ -807,6 +961,7 @@ impl Tool for SecurityRecord {
         if let Err(e) = prepared {
             return ToolOutput::error(e);
         }
+        anchor_ruled_out_controls(ctx, &mut op);
         let inline_ctx = InlineContext { shared: &self.0, mission, ctx, prefix: &prefix, specs: &inline_specs };
         if let Err(e) = synthesize_inline_evidence(&inline_ctx, &state, &mut op, &mut notes).await {
             return ToolOutput::error(e);
@@ -1106,9 +1261,30 @@ async fn coverage_view(shared: &Shared, ledger: &LedgerState, args: &Map<String,
         .map(|c| json!({ "session": c.id, "role": c.role }))
         .collect();
 
+    let unbacked_reports: Vec<Value> = state
+        .unbacked_reports(ledger)
+        .into_iter()
+        .map(|entry| {
+            let grades: Vec<&str> = entry
+                .evidence
+                .iter()
+                .filter_map(|id| ev_by_id.get(id.as_str()).map(|e| e.input.grade_or_kind().as_str()))
+                .collect();
+            json!({
+                "id": entry.id,
+                "surface": entry.surface,
+                "risk_area": entry.risk_area,
+                "outcome": entry.outcome.as_str(),
+                "evidence_grades": grades,
+            })
+        })
+        .collect();
+
     let mandatory_open = state.mandatory_open();
     let complete = needs_follow_up.is_empty()
         && mandatory_open.is_empty()
+        && unbacked_clears.is_empty()
+        && unbacked_reports.is_empty()
         && silent_children.is_empty()
         && ledger.release.is_none();
 
@@ -1137,6 +1313,7 @@ async fn coverage_view(shared: &Shared, ledger: &LedgerState, args: &Map<String,
                 "needs_follow_up": needs_follow_up,
                 "untested_mandatory_assets": mandatory_open,
                 "unbacked_clears": unbacked_clears,
+                "unbacked_reports": unbacked_reports,
                 "silent_children": silent_children,
             },
             "complete": complete,
@@ -1148,6 +1325,8 @@ fn findings_view(ledger: &LedgerState, args: &Map<String, Value>) -> Value {
     let state = &ledger.security;
     let ev_by_id: HashMap<&str, &Evidence> = ledger.evidence.iter().map(|e| (e.id.as_str(), e)).collect();
     let want_severity = args.get("severity").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty());
+    let want_verification =
+        args.get("verification_status").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty());
 
     let mut by_severity: BTreeMap<&'static str, usize> = BTreeMap::from([
         (FindingSeverity::Critical.as_str(), 0),
@@ -1155,6 +1334,11 @@ fn findings_view(ledger: &LedgerState, args: &Map<String, Value>) -> Value {
         (FindingSeverity::Medium.as_str(), 0),
         (FindingSeverity::Low.as_str(), 0),
         (FindingSeverity::Info.as_str(), 0),
+    ]);
+    let mut by_verification: BTreeMap<&'static str, usize> = BTreeMap::from([
+        (VerificationStatus::Verified.as_str(), 0),
+        (VerificationStatus::Unverified.as_str(), 0),
+        (VerificationStatus::Refuted.as_str(), 0),
     ]);
     let mut active_count = 0usize;
     let mut withdrawn_count = 0usize;
@@ -1164,10 +1348,14 @@ fn findings_view(ledger: &LedgerState, args: &Map<String, Value>) -> Value {
         if f.status == FindingStatus::Active {
             active_count += 1;
             *by_severity.entry(f.severity.as_str()).or_default() += 1;
+            *by_verification.entry(f.verification_status.as_str()).or_default() += 1;
         } else {
             withdrawn_count += 1;
         }
         if want_severity.is_some_and(|s| s != f.severity.as_str()) {
+            continue;
+        }
+        if want_verification.is_some_and(|v| v != f.verification_status.as_str()) {
             continue;
         }
         let mut obj = serde_json::to_value(f).unwrap_or_else(|_| json!({}));
@@ -1182,19 +1370,123 @@ fn findings_view(ledger: &LedgerState, args: &Map<String, Value>) -> Value {
         "active_count": active_count,
         "withdrawn_count": withdrawn_count,
         "by_severity": by_severity,
+        "by_verification": by_verification,
         "findings": findings,
+    })
+}
+
+fn dead_ends_view(shared: &Shared, ledger: &LedgerState, args: &Map<String, Value>) -> Value {
+    let want_surface = args.get("surface").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty());
+    let want_lower = want_surface.map(str::to_ascii_lowercase);
+    let mission_dead_ends: Vec<Value> = ledger
+        .dead_ends
+        .iter()
+        .filter(|d| match (want_surface, want_lower.as_deref()) {
+            (Some(raw), Some(low)) => {
+                d.surface.as_deref().is_some_and(|s| {
+                    ferret_core::target::surface_matches(raw, s) || s.to_ascii_lowercase().contains(low)
+                }) || d.what.to_ascii_lowercase().contains(low)
+            }
+            _ => true,
+        })
+        .map(|d| {
+            json!({
+                "id": d.id,
+                "what": d.what,
+                "why": d.why,
+                "surface": d.surface,
+                "parent_claim": d.parent_claim,
+                "failed_assumption": d.failed_assumption,
+                "remaining_gap": d.remaining_gap,
+                "n": d.n,
+                "source": "mission",
+            })
+        })
+        .collect();
+    let target_dead_ends: Vec<Value> = shared
+        .orch
+        .target_dead_ends(&shared.session, want_surface)
+        .into_iter()
+        .map(|d| {
+            json!({
+                "mission": d.mission,
+                "surface": d.surface,
+                "summary": d.summary,
+                "parent_claim": d.parent_claim,
+                "failed_assumption": d.failed_assumption,
+                "remaining_gap": d.remaining_gap,
+                "at_ms": d.at_ms,
+                "source": "target_graph",
+                "unverified": true,
+            })
+        })
+        .collect();
+    json!({
+        "surface_filter": want_surface,
+        "mission_count": mission_dead_ends.len(),
+        "target_count": target_dead_ends.len(),
+        "mission_dead_ends": mission_dead_ends,
+        "target_dead_ends": target_dead_ends,
+    })
+}
+
+fn stale_view(shared: &Shared, ctx: &ToolCtx, ledger: &LedgerState) -> Value {
+    let mission_stale = sandbox_safe_stale_controls(ctx, &ledger.security);
+    let canon_ws = std::fs::canonicalize(&ctx.workspace).ok();
+    let mut target_stale: Vec<Value> = Vec::new();
+    for disp in shared.orch.target_dispositions_with_control_hash(&shared.session) {
+        if !disp.disposition.eq_ignore_ascii_case("ruled_out") {
+            continue;
+        }
+        let (Some(sha), Some(loc)) = (
+            disp.control_sha256.as_deref().map(str::trim).filter(|s| !s.is_empty()),
+            disp.control_location.as_deref().map(str::trim).filter(|s| !s.is_empty()),
+        ) else {
+            continue;
+        };
+        let Some(rel) = extract_relative_location_path(loc) else { continue };
+        let candidate = ctx.workspace.join(&rel);
+        if candidate.exists() {
+            let Ok(real) = std::fs::canonicalize(&candidate) else { continue };
+            if canon_ws.as_ref().is_none_or(|ws| !real.starts_with(ws)) || ctx.sandbox.check_read(&real).is_err() {
+                continue;
+            }
+        }
+        if let Ok(Some(stale)) = check_location_staleness(&ctx.workspace, loc, sha) {
+            target_stale.push(json!({
+                "mission": disp.mission,
+                "surface": disp.surface,
+                "risk_area": disp.risk_area,
+                "disposition": disp.disposition,
+                "note": disp.note,
+                "location": loc,
+                "file_path": stale.file_path,
+                "recorded_sha256": sha,
+                "current_sha256": stale.current_sha256,
+                "reason": stale.reason.as_str(),
+                "source": "target_graph",
+                "unverified": true,
+            }));
+        }
+    }
+    json!({
+        "stale_count": mission_stale.len(),
+        "target_stale_count": target_stale.len(),
+        "stale_controls": mission_stale,
+        "target_stale_controls": target_stale,
     })
 }
 
 #[async_trait]
 impl Tool for SecurityQuery {
     fn spec(&self) -> ToolSpec {
-        spec("security_query", "Read durable security state: the typed records, coverage provenance, structured findings, routes to revisit, and ID resolution. It is a read; nothing it returns is a conclusion drawn by the harness.", ToolClass::State, &[
-            req("view", "string", "The view.").one_of(&["state","assets","coverage","findings","revisit","resolve","target"]),
+        spec("security_query", "Read durable security state: the typed records, coverage provenance, structured findings, dead ends with lineage, stale ruled-out controls, routes to revisit, and ID resolution. It is a read; nothing it returns is a conclusion drawn by the harness.", ToolClass::State, &[
+            req("view", "string", "The view.").one_of(&["state","assets","coverage","findings","revisit","resolve","target","dead_ends","stale"]),
             opt("target", "string", "Exact ID, alias, or unambiguous prefix for resolve."),
             opt("outcome", "string", "View coverage: only per-surface coverage entries with this outcome.").one_of(&["reported","no_issue_found","ruled_out","not_applicable","needs_follow_up"]),
-            opt("surface", "string", "View coverage: case-insensitive substring filter on surface."),
+            opt("surface", "string", "View coverage or dead_ends: case-insensitive surface filter."),
             opt("severity", "string", "View findings: only structured findings with this severity.").one_of(&["critical","high","medium","low","info"]),
+            opt("verification_status", "string", "View findings: only findings with this verification status.").one_of(&["verified","unverified","refuted"]),
             opt("kind", "string", "View target: only nodes of this kind.").one_of(&["domain","host","ip","service","endpoint"]),
             opt("status", "string", "View target: only nodes with this status.").one_of(&["untested","tested","deferred","finding","not_seen"]),
             opt("under", "string", "View target: only this node (an id or a locator) and what belongs to its host or domain."),
@@ -1202,7 +1494,7 @@ impl Tool for SecurityQuery {
             opt("now_ms", "integer", "Expiry evaluation time, default current UTC milliseconds.").min(0),
         ])
     }
-    async fn run(&self, _ctx: &ToolCtx, args: &Map<String, Value>) -> ToolOutput {
+    async fn run(&self, ctx: &ToolCtx, args: &Map<String, Value>) -> ToolOutput {
         let ledger = match self.0.ledger() {
             Ok(s) => s,
             Err(e) => return ToolOutput::error(e),
@@ -1214,6 +1506,8 @@ impl Tool for SecurityQuery {
             "assets" => return output(&state.assets),
             "coverage" => coverage_view(&self.0, &ledger, args).await,
             "findings" => findings_view(&ledger, args),
+            "dead_ends" => dead_ends_view(&self.0, &ledger, args),
+            "stale" => stale_view(&self.0, ctx, &ledger),
             "revisit" => {
                 let now_ms = args.get("now_ms").and_then(Value::as_u64).unwrap_or_else(ferret_core::now_ms);
                 json!({"unlocked_routes":state.newly_unlocked_at(now_ms),"now_ms":now_ms,
@@ -1416,7 +1710,12 @@ mod tests {
         serde_json::Deserializer::from_str(&text[start..]).into_iter::<Value>().next().unwrap().unwrap()
     }
     fn evidence(r: &Rig, handle: &str) {
-        r.model_op(LedgerOp::ClaimAdd { text: "scanner output observed".into(), assets: Vec::new() });
+        r.model_op(LedgerOp::ClaimAdd {
+            text: "scanner output observed".into(),
+            assets: Vec::new(),
+            branches_from: Vec::new(),
+            challenges: Vec::new(),
+        });
         let blob = r.env.ctx.blobs.resolve(handle).unwrap();
         r.model_op(LedgerOp::EvidenceAdd(EvidenceInput {
             claim: "c1".into(),
@@ -1855,7 +2154,12 @@ mod tests {
 
         // Prefers the latest open claim over closed claims, and handles object quote specs + oversized single lines.
         r.model_op(LedgerOp::ClaimUpdate { id: "c1".into(), status: ClaimStatus::Supported, note: "done".into() });
-        r.model_op(LedgerOp::ClaimAdd { text: "second open claim".into(), assets: Vec::new() });
+        r.model_op(LedgerOp::ClaimAdd {
+            text: "second open claim".into(),
+            assets: Vec::new(),
+            branches_from: Vec::new(),
+            challenges: Vec::new(),
+        });
         let big_line =
             format!("{{\"results\":[{{\"url\":\"http://10.0.0.5/api\",\"body\":\"{}\"}}]}}\n", "x".repeat(2500));
         let h2 = r.output(&big_line, "http_send", ToolClass::Exec);
@@ -2233,5 +2537,318 @@ mod tests {
         assert!(body["duplicate_note"].as_str().unwrap().contains("m-previous"), "{body}");
         assert_eq!(body["duplicate_findings"][0]["id"], "fn-prior0001");
         assert_eq!(r.shared.ledger().unwrap().security.findings.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn pick_target_claim_never_attaches_to_refuted_or_withdrawn_claims_and_reserves_supported_fallback_for_judge()
+    {
+        // 1. Lead with Refuted + Withdrawn + Supported claims synthesizes a fresh Open claim rather than attaching to any of them.
+        let lead = rig("lead", false, true);
+        lead.model_op(LedgerOp::ClaimAdd {
+            text: "supported claim".into(),
+            assets: vec![],
+            branches_from: vec![],
+            challenges: vec![],
+        });
+        let run_out = lead.output("200 OK\n", "http_send", ToolClass::Exec);
+        let blob = lead.env.ctx.blobs.resolve(&run_out).unwrap();
+        lead.model_op(LedgerOp::EvidenceAdd(EvidenceInput {
+            claim: "c1".into(),
+            kind: EvidenceKind::Execution,
+            supports: true,
+            session: lead.shared.session.clone(),
+            call_id: "call-1".into(),
+            blob: Some(blob),
+            lines: None,
+            quote: None,
+            note: "ok".into(),
+            attested: true,
+            tool: Some("http_send".into()),
+            grade: Some(EvidenceGrade::Run),
+        }));
+        lead.model_op(LedgerOp::ClaimUpdate { id: "c1".into(), status: ClaimStatus::Supported, note: "done".into() });
+        lead.model_op(LedgerOp::ClaimAdd {
+            text: "refuted hypothesis".into(),
+            assets: vec![],
+            branches_from: vec![],
+            challenges: vec![],
+        });
+        lead.model_op(LedgerOp::ClaimUpdate { id: "c2".into(), status: ClaimStatus::Refuted, note: "nope".into() });
+        lead.model_op(LedgerOp::ClaimAdd {
+            text: "withdrawn hypothesis".into(),
+            assets: vec![],
+            branches_from: vec![],
+            challenges: vec![],
+        });
+        lead.model_op(LedgerOp::ClaimUpdate { id: "c3".into(), status: ClaimStatus::Withdrawn, note: "drop".into() });
+
+        let st_before = lead.shared.ledger().unwrap();
+        assert_eq!(pick_target_claim(&lead.shared, &st_before).unwrap(), None);
+
+        let res = lead
+            .call(
+                "security_record",
+                json!({"operation": {
+                    "action": "asset_upsert",
+                    "kind": "endpoint",
+                    "locator": "https://api.acme.test/v1/health",
+                    "evidence": [run_out]
+                }}),
+            )
+            .await;
+        assert_eq!(res.status, Status::Ok, "{}", res.text);
+        let st_after = lead.shared.ledger().unwrap();
+        assert_eq!(st_after.claims.len(), 4, "lead must synthesize c4 instead of attaching to c1/c2/c3");
+        assert_eq!(st_after.claims[3].status, ClaimStatus::Open);
+        assert_eq!(st_after.evidence.last().unwrap().input.claim, "c4");
+
+        // 2. Writable child with only Refuted/Withdrawn/Supported own claims returns None so it synthesizes its own Open claim.
+        let child = rig("worker", true, true);
+        child.model_op(LedgerOp::ClaimAdd {
+            text: "child hypothesis".into(),
+            assets: vec![],
+            branches_from: vec![],
+            challenges: vec![],
+        });
+        child.model_op(LedgerOp::ClaimUpdate { id: "c1".into(), status: ClaimStatus::Withdrawn, note: "drop".into() });
+        assert_eq!(pick_target_claim(&child.shared, &child.shared.ledger().unwrap()).unwrap(), None);
+
+        // 3. Read-only verifier (`evidence` + `verdict`, barred from `ClaimAdd`) falls back to Supported (`c1`), never Refuted/Withdrawn (`c2`/`c3`).
+        let mut judge_role = core_role("verifier");
+        judge_role.read_only = true;
+        if !judge_role.tools.iter().any(|t| t == "evidence") {
+            judge_role.tools.push("evidence".into());
+        }
+        if !judge_role.tools.iter().any(|t| t == "verdict") {
+            judge_role.tools.push("verdict".into());
+        }
+        let judge = rig_with(judge_role, true, true, AgentsCfg::default());
+        assert_eq!(pick_target_claim(&judge.shared, &st_before).unwrap(), Some("c1".to_string()));
+
+        // When ONLY Refuted/Withdrawn claims exist, even the read-only verifier refuses instead of attaching to them.
+        let mut only_dead = LedgerState::default();
+        only_dead.apply(&Entry {
+            n: 1,
+            ts_ms: 1,
+            session: lead.shared.session.clone(),
+            from_user: false,
+            op: LedgerOp::ClaimAdd { text: "dead".into(), assets: vec![], branches_from: vec![], challenges: vec![] },
+            mac: String::new(),
+        });
+        only_dead.apply(&Entry {
+            n: 2,
+            ts_ms: 2,
+            session: lead.shared.session.clone(),
+            from_user: false,
+            op: LedgerOp::ClaimUpdate { id: "c1".into(), status: ClaimStatus::Refuted, note: "refuted".into() },
+            mac: String::new(),
+        });
+        let err = pick_target_claim(&judge.shared, &only_dead).unwrap_err();
+        assert!(err.contains("refuted or withdrawn") || err.contains("No claim exists"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn coverage_view_surfaces_unbacked_reports_until_active_finding_or_run_claim_backs_surface() {
+        let r = rig("lead", false, true);
+        let read_out = r.output("fn handle_users() {}\n", "read", ToolClass::Read);
+        let run_out = r.output("HTTP/1.1 500 SQL error\n", "http_send", ToolClass::Exec);
+
+        let rec = r
+            .call(
+                "security_record",
+                json!({"operation": {
+                    "action": "coverage_record",
+                    "surface": "GET https://api.acme.test/v1/users",
+                    "risk_area": "SQLi",
+                    "outcome": "reported",
+                    "evidence": [read_out]
+                }}),
+            )
+            .await;
+        assert_eq!(rec.status, Status::Ok, "{}", rec.text);
+
+        let q1 = body_json(&r.call("security_query", json!({"view": "coverage"})).await.text);
+        assert_eq!(q1["machine_observed"]["gaps"]["unbacked_reports"].as_array().unwrap().len(), 1);
+        assert_eq!(q1["machine_observed"]["gaps"]["unbacked_reports"][0]["outcome"], "reported");
+        assert_eq!(q1["machine_observed"]["complete"], false);
+
+        let f_rec = r
+            .call(
+                "security_record",
+                json!({"operation": {
+                    "action": "finding_record",
+                    "title": "SQL Injection on /v1/users",
+                    "description": "Unsanitized filter parameter.",
+                    "impact": "Database read.",
+                    "target": "https://api.acme.test",
+                    "endpoint": "/v1/users",
+                    "method": "GET",
+                    "evidence": [run_out],
+                    "counterevidence": "No parameterized query.",
+                    "confidence": "high",
+                    "severity": "high",
+                    "severity_change_conditions": "None."
+                }}),
+            )
+            .await;
+        assert_eq!(f_rec.status, Status::Ok, "{}", f_rec.text);
+
+        let q2 = body_json(&r.call("security_query", json!({"view": "coverage"})).await.text);
+        assert_eq!(q2["machine_observed"]["gaps"]["unbacked_reports"].as_array().unwrap().len(), 0);
+        assert_eq!(q2["machine_observed"]["complete"], true);
+    }
+
+    #[tokio::test]
+    async fn ruled_out_auto_captures_control_hash_and_git_commit_and_stale_view_detects_drift() {
+        let r = rig("lead", false, true);
+        let ws = &r.env.ctx.workspace;
+        std::fs::create_dir_all(ws.join("src")).unwrap();
+        std::fs::write(ws.join("src/guard.rs"), "pub fn check_auth() -> bool { true }\n").unwrap();
+        // Fake a bounded local .git/HEAD -> refs/heads/main commit strictly inside workspace.
+        std::fs::create_dir_all(ws.join(".git/refs/heads")).unwrap();
+        std::fs::write(ws.join(".git/HEAD"), "ref: refs/heads/main\n").unwrap();
+        let fake_commit = "0123456789abcdef0123456789abcdef01234567";
+        std::fs::write(ws.join(".git/refs/heads/main"), format!("{fake_commit}\n")).unwrap();
+
+        let run_out = r.output("HTTP/1.1 403 Forbidden\n", "http_send", ToolClass::Exec);
+        let rec = r
+            .call(
+                "security_record",
+                json!({"operation": {
+                    "action": "coverage_record",
+                    "surface": "POST /api/admin",
+                    "risk_area": "authz",
+                    "outcome": "ruled_out",
+                    "control": "check_auth",
+                    "location": "src/guard.rs:1",
+                    "evidence": [run_out]
+                }}),
+            )
+            .await;
+        assert_eq!(rec.status, Status::Ok, "{}", rec.text);
+        let st = r.shared.ledger().unwrap();
+        let cov = st.security.surface_coverage.values().next().unwrap();
+        let recorded_sha = cov.control_sha256.clone().expect("control_sha256 auto-captured");
+        assert_eq!(recorded_sha.len(), 64);
+        assert_eq!(cov.control_commit.as_deref(), Some(fake_commit));
+
+        // Fresh workspace -> stale view is empty.
+        let s0 = body_json(&r.call("security_query", json!({"view": "stale"})).await.text);
+        assert_eq!(s0["stale_count"], 0, "{s0}");
+
+        // Modify the backing file -> stale view reports hash_mismatch.
+        std::fs::write(ws.join("src/guard.rs"), "pub fn check_auth() -> bool { false }\n").unwrap();
+        let s1 = body_json(&r.call("security_query", json!({"view": "stale"})).await.text);
+        assert_eq!(s1["stale_count"], 1, "{s1}");
+        assert_eq!(s1["stale_controls"][0]["reason"], "hash_mismatch", "{s1}");
+        assert_eq!(s1["stale_controls"][0]["file_path"], "src/guard.rs", "{s1}");
+
+        // Delete the backing file -> stale view reports missing.
+        std::fs::remove_file(ws.join("src/guard.rs")).unwrap();
+        let s2 = body_json(&r.call("security_query", json!({"view": "stale"})).await.text);
+        assert_eq!(s2["stale_count"], 1, "{s2}");
+        assert_eq!(s2["stale_controls"][0]["reason"], "missing", "{s2}");
+
+        // Non-`ruled_out` target dispositions carrying a control hash must be ignored by `view: stale`,
+        // while `ruled_out` target dispositions whose file is missing/changed are reported.
+        r.orch.target_dispositions.lock().unwrap().push(ferret_core::target::TargetDisposition {
+            mission: "m-prior".into(),
+            surface: "POST /api/other".into(),
+            risk_area: "authz".into(),
+            disposition: "needs_follow_up".into(),
+            note: "still open".into(),
+            control_sha256: Some("a".repeat(64)),
+            control_location: Some("src/guard.rs:1".into()),
+            at_ms: 100,
+        });
+        r.orch.target_dispositions.lock().unwrap().push(ferret_core::target::TargetDisposition {
+            mission: "m-prior".into(),
+            surface: "POST /api/prior-admin".into(),
+            risk_area: "authz".into(),
+            disposition: "ruled_out".into(),
+            note: "guard".into(),
+            control_sha256: Some("b".repeat(64)),
+            control_location: Some("src/guard.rs:1".into()),
+            at_ms: 101,
+        });
+        let s3 = body_json(&r.call("security_query", json!({"view": "stale"})).await.text);
+        assert_eq!(s3["target_stale_count"], 1, "{s3}");
+        assert_eq!(s3["target_stale_controls"][0]["surface"], "POST /api/prior-admin", "{s3}");
+
+        // Traversal path in ruled_out location must NOT capture a hash from outside workspace.
+        let outside = r.env.dir.path().join("outside_secret.txt");
+        std::fs::write(&outside, "SECRET_HOST_FILE\n").unwrap();
+        let trav = r
+            .call(
+                "security_record",
+                json!({"operation": {
+                    "action": "coverage_record",
+                    "surface": "GET /escape",
+                    "risk_area": "traversal",
+                    "outcome": "ruled_out",
+                    "control": "external",
+                    "location": "../outside_secret.txt:1",
+                    "evidence": [run_out]
+                }}),
+            )
+            .await;
+        assert_eq!(trav.status, Status::Ok, "{}", trav.text);
+        let esc = r
+            .shared
+            .ledger()
+            .unwrap()
+            .security
+            .surface_coverage
+            .values()
+            .find(|c| c.surface == "GET /escape")
+            .unwrap()
+            .clone();
+        assert!(esc.control_sha256.is_none(), "traversal location must never hash outside files");
+    }
+
+    #[tokio::test]
+    async fn security_query_dead_ends_and_finding_verify_role_gating() {
+        let r = rig("lead", false, true);
+        r.model_op(LedgerOp::DeadEnd {
+            what: "Tried JWT alg=none".into(),
+            why: "Server enforces RS256".into(),
+            surface: Some("https://api.acme.test/v1/auth".into()),
+            parent_claim: Some("c1".into()),
+            failed_assumption: Some("Assumed unsigned token accepted".into()),
+            remaining_gap: Some("Key confusion with HS256 untested".into()),
+        });
+        r.orch.target_dead_ends.lock().unwrap().push(ferret_core::target::TargetDeadEnd {
+            mission: "m-prior".into(),
+            surface: "https://api.acme.test/v1/auth".into(),
+            summary: "Tried empty bearer: 401".into(),
+            parent_claim: None,
+            failed_assumption: None,
+            remaining_gap: Some("Expired token replay".into()),
+            at_ms: 100,
+        });
+        let de = body_json(
+            &r.call("security_query", json!({"view": "dead_ends", "surface": "https://api.acme.test/v1/auth"}))
+                .await
+                .text,
+        );
+        assert_eq!(de["mission_count"], 1, "{de}");
+        assert_eq!(de["target_count"], 1, "{de}");
+        assert_eq!(de["mission_dead_ends"][0]["failed_assumption"], "Assumed unsigned token accepted");
+        assert_eq!(de["target_dead_ends"][0]["unverified"], true);
+
+        // Non-verifier role (lead without `verdict`) is refused `finding_verify` via `security_record`.
+        let denied = r
+            .call(
+                "security_record",
+                json!({"operation": {
+                    "action": "finding_verify",
+                    "id": "fn-1234",
+                    "status": "verified",
+                    "note": "self-approving"
+                }}),
+            )
+            .await;
+        assert_eq!(denied.status, Status::Error, "{}", denied.text);
+        assert!(denied.text.contains("reserved for independent verifiers/judges"), "{}", denied.text);
     }
 }

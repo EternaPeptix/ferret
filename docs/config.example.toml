@@ -33,6 +33,12 @@ retry_max_delay_s = 30                  # longest pause between retries
 # recipient = "local"                   # this server is on this machine; its loopback address says nothing, so declare it
 text_tool_calls = "any"                 # calls a model writes into its text, taken only at the
                                         # reply's end: any | tool_call | dsml | invoke | fenced_json | off
+tool_profile = "full"                   # "full" (default, best for smaller/local models) | "frontier" (hides thin shell wrappers, uses unambiguous bash timeout_s) | "minimal" (bash + read + privilege/ledger/verifier spine)
+model_compact = false                   # true: expose opt-in `compact` (and `pin`) so frontier models can trigger verified compaction (`reason = "model"`) at clean subtask boundaries
+context_meter = false                   # true: append an advice-free Meter line (step, ctx, cached share, elapsed, optional cost) to the ephemeral `<harness-state>` tail
+# cost_input_per_1m = 5.0               # optional USD per 1M uncached input tokens (shown in Meter when context_meter = true)
+# cost_cached_per_1m = 0.5              # optional USD per 1M cached input tokens (defaults to cost_input_per_1m)
+# cost_output_per_1m = 25.0             # optional USD per 1M output tokens
 
 # Request fields sent verbatim on every call. Fixed for a session's life: some chat templates render
 # them into the prompt head, and changing one would break the prompt cache.
@@ -47,6 +53,12 @@ text_tool_calls = "any"                 # calls a model writes into its text, ta
 # (Deprecated re-weave keys target_tokens, floor_tokens, keep_recent_steps, stub_tail_lines still load with a
 # startup warning; use compact_at_tokens instead.)
 compact_at_tokens = 0
+# Soft-zone threshold as a percentage of `compact_at` (0..=100; 0 disables, default 75). When a request sits
+# in `[compact_at * boundary_compact_pct / 100, compact_at)` and the just-completed step crossed a clean
+# structural sub-task boundary (plan step done/dropped, claim settled, security finding/coverage finalized, or
+# awaited child/attempt batch settled), the harness compacts early with reason `"boundary"` without exposing
+# any context fullness gauge to the model. Hard `compact_at_tokens` (`"size"`) remains the backstop.
+boundary_compact_pct = 75
 
 [admit]
 # How much of a tool output the model sees inline. The whole output is always stored and can be paged.

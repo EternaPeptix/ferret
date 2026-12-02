@@ -8,7 +8,6 @@ struct FerretDeskApp: App {
     @ObservedObject private var state = AppState.shared
 
     init() {
-        #if DEBUG
         if CommandLine.arguments.contains("--self-check") { exit(SelfCheck.run()) }
         if let i = CommandLine.arguments.firstIndex(of: "--tunnel-check"), i + 1 < CommandLine.arguments.count {
             exit(SelfCheck.tunnel(host: CommandLine.arguments[i + 1]))
@@ -16,7 +15,6 @@ struct FerretDeskApp: App {
         if let i = CommandLine.arguments.firstIndex(of: "--live-check"), i + 1 < CommandLine.arguments.count {
             exit(SelfCheck.live(baseURL: CommandLine.arguments[i + 1], token: ProcessInfo.processInfo.environment["FERRET_TOKEN"]))
         }
-        #endif
     }
 
     var body: some Scene {
@@ -34,6 +32,11 @@ struct FerretDeskApp: App {
             CommandGroup(replacing: .appSettings) {
                 Button("Connections…") { state.openConnectionsManager() }
                     .keyboardShortcut(",", modifiers: .command)
+            }
+            CommandGroup(before: .windowList) {
+                Button("Show ferret") { state.openWindow() }
+                    .keyboardShortcut("1", modifiers: [.command, .option])
+                Divider()
             }
             CommandGroup(after: .textEditing) {
                 Divider()
@@ -181,18 +184,14 @@ struct MenuBarMenu: View {
                 }
                 if state.feedStatus.lastUpdated != nil {
                     let stale = state.feedStatus.stale || state.daemonUnreachable
-                    Text((stale ? "Last known: " : "") + state.counts.summary)
+                    Text((stale ? "Last known: " : "") + state.counts.menuSummary)
                 }
             }
             Divider()
             Button("Open ferret") { state.openWindow() }
             if state.isConnected {
-                if state.counts.waiting > 0 {
-                    Button("Open Inbox (\(state.counts.waiting) \(state.counts.waiting == 1 ? "item needs" : "items need") you)") {
-                        state.openWindowToInbox()
-                    }
-                } else {
-                    Button("Open Inbox") { state.openWindowToInbox() }
+                Button(state.counts.inboxActionTitle) {
+                    state.openWindowToInbox()
                 }
                 Button("Open in Default Browser") { state.openInDefaultBrowser() }
             }
@@ -262,6 +261,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
     }
 
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { false }
+
+    func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        let inFlight = MainActor.assumeIsolated { AppState.shared.activeDownloadCount }
+        guard inFlight > 0 else { return .terminateNow }
+        let alert = NSAlert()
+        alert.alertStyle = .warning
+        alert.messageText = inFlight == 1 ? "A download is still in progress" : "\(inFlight) downloads are still in progress"
+        alert.informativeText = "Quitting ferret-desk now will cancel any unfinished download."
+        alert.addButton(withTitle: "Quit Anyway")
+        alert.addButton(withTitle: "Cancel")
+        return alert.runModal() == .alertFirstButtonReturn ? .terminateNow : .terminateCancel
+    }
 
     func applicationWillTerminate(_ notification: Notification) {
         // Runs on the main thread; kill the ssh child before the process goes.

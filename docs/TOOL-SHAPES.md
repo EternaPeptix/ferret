@@ -75,8 +75,11 @@ statuses; this is the TodoWrite pattern of resending the whole list. A call that
 new plan, with the given statuses.
 
 **`timeout` units.** `bash` `timeout` is milliseconds when it is 1000 or more. Below 1000 it is read as
-seconds (OpenHands and older ferret traces send seconds), and the result says so. A timeout above the
-maximum is clamped and said.
+seconds (OpenHands and older ferret traces send seconds), and the result says so. Values in `1000..10000`
+that are not clean multiples of 1000 (e.g., `1800` intending 30 minutes) also emit a note reminding the model
+that `timeout_s` takes seconds directly. A timeout above the 24-hour maximum (`86400s`) is clamped and said.
+Under `tool_profile = "frontier"` or `"minimal"`, `bash` presents unambiguous `timeout_s` (seconds, `1..=86400`)
+instead of ms/sec-overloaded `timeout`.
 
 ## 3. Records and the UI
 

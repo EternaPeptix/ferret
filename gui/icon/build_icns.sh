@@ -1,9 +1,9 @@
 #!/bin/bash
-# build_icns.sh — draw the app icon and pack it as gui/Resources/AppIcon.icns (macOS: sips, iconutil).
+# build_icns.sh — pack gui/icon/icon-1024.png as gui/Resources/AppIcon.icns (macOS: sips, iconutil).
 #
 #   gui/icon/build_icns.sh            writes ../Resources/AppIcon.icns next to this script's folder
 #
-# Only needed when make_icon.py changes; the .icns is tracked, so a normal build does not run this.
+# Only needed when icon-1024.png changes; AppIcon.icns is tracked, so a normal build does not run this.
 set -euo pipefail
 HERE="$(cd "$(dirname "$0")" && pwd)"
 OUT="$HERE/../Resources/AppIcon.icns"
@@ -12,8 +12,8 @@ trap 'rm -rf "$WORK"' EXIT
 
 SRC="$HERE/icon-1024.png"
 if [ ! -f "$SRC" ]; then
-    python3 "$HERE/make_icon.py" "$WORK/icon-1024.png"
-    SRC="$WORK/icon-1024.png"
+    echo "build_icns.sh: missing $SRC (refusing to fall back to legacy make_icon.py weave)" >&2
+    exit 1
 fi
 SET="$WORK/AppIcon.iconset"
 mkdir -p "$SET"

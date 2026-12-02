@@ -6,14 +6,15 @@ import Darwin
 ///
 /// - `open(_:)` for a `.sshTunnel` connection: derive the browser URL and the ssh forward from ONE validated
 ///   `Forward` endpoint (same port at both ends), wait for the child the last `close()` stopped to exit, then
-///   spawn `ssh -N -o BatchMode=yes -o ExitOnForwardFailure=yes -o ServerAliveInterval=15
-///    -o ControlMaster=no -o ControlPath=none -L 127.0.0.1:<port>:127.0.0.1:<port> <sshHost>` (the SAME
-///   port number at both ends, because the daemon only accepts its own port in the Host/Origin headers;
-///   a busy port is an error, never a different port), wait (poll-connect, ~10 s) until the
-///   forward answers, then (if `.fetchOverSsh`) `ssh -o BatchMode=yes <sshHost> cat ~/.ferret/token`
-///   (multiplexing off too), trim and validate it, and check the child is still running. Returns
-///   `Ready(baseURL: "http://127.0.0.1:<port>", token:)` or throws a `TunnelError` whose message
-///   includes ssh stderr.
+///   spawn `/bin/sh -c 'exec 3<&0; (exec <&3 3<&- >/dev/null 2>&1; cat; kill -TERM $$ 2>/dev/null) & exec 3<&- /usr/bin/ssh "$@" </dev/null' -- <args>`
+///   with `standardInput` bound to a watchdog `Pipe` held by `Tunnel` (so `ferret-desk` crash/`SIGKILL` delivers
+///   kernel pipe EOF -> `SIGTERM` to `ssh`, while `ssh` exiting on its own still fires `terminationHandler` immediately),
+///   using `-L 127.0.0.1:<port>:127.0.0.1:<port>` (the SAME port number at both ends, because the daemon only
+///   accepts its own port in the Host/Origin headers; a busy port is an error, never a different port), wait
+///   (poll-connect, ~10 s) until the forward answers, then (if `.fetchOverSsh`) `ssh -o BatchMode=yes
+///   -o ClearAllForwardings=yes <sshHost> cat ~/.ferret/token` (multiplexing off too), extract the last non-empty
+///   line and validate it, and check the child is still running. Returns `Ready(baseURL: "http://127.0.0.1:<port>", token:)`
+///   or throws a `TunnelError` whose message includes ssh stderr.
 /// - `close()` SIGTERMs the ssh child, SIGKILLs after a short grace. Idempotent.
 /// - A `.direct` connection does not use this type.
 final class Tunnel: @unchecked Sendable {
@@ -102,6 +103,8 @@ final class Tunnel: @unchecked Sendable {
     /// All tunnel children stopped by `close()` / `close(only:)` until they have exited: their
     /// listener may hold the port for a moment, and `closeBlocking()` must ensure every one dies on quit.
     private var stopping: [ObjectIdentifier: Process] = [:]
+    /// Write-ends of the parent-EOF watchdog pipes keyed by tunnel `Process` identity.
+    private var watchdogPipes: [ObjectIdentifier: FileHandle] = [:]
     /// Active one-shot `fetchToken` children so app quit/teardown kills them too.
     private var tokenProcs: [UUID: Process] = [:]
     private var _onUnexpectedExit: (@Sendable (String, @escaping @Sendable () -> Bool) -> Void)?
@@ -133,7 +136,7 @@ final class Tunnel: @unchecked Sendable {
         var unavailable: String { TunnelError.portBusy(port).description }
 
         func failure(_ stderr: String) -> String {
-            Tunnel.isBindFailure(stderr) ? stderr + " — " + unavailable : stderr
+            Tunnel.isBindFailure(stderr, port: port) ? stderr + " — " + unavailable : stderr
         }
     }
 
@@ -159,9 +162,10 @@ final class Tunnel: @unchecked Sendable {
         if Tunnel.canConnect(port: forward.port) { throw TunnelError.portBusy(forward.port) }
 
         let p = Process()
-        p.executableURL = URL(fileURLWithPath: "/usr/bin/ssh")
-        p.arguments = forward.arguments(host: connection.sshHost)
+        p.executableURL = URL(fileURLWithPath: "/bin/sh")
+        p.arguments = Tunnel.watchdogShellArguments(sshArguments: forward.arguments(host: connection.sshHost))
         let err = Pipe()
+        let watchdog = Pipe()
         let sink = Sink()
         err.fileHandleForReading.readabilityHandler = { h in
             let d = h.availableData
@@ -169,9 +173,10 @@ final class Tunnel: @unchecked Sendable {
         }
         p.standardError = err
         p.standardOutput = FileHandle.nullDevice
-        p.standardInput = FileHandle.nullDevice
+        p.standardInput = watchdog
         p.terminationHandler = { [weak self] proc in
             guard let self else { return }
+            self.closeWatchdogPipe(for: proc)
             self.lock.lock()
             let intentional = self.closing || self.ssh !== proc
             self.lock.unlock()
@@ -192,12 +197,15 @@ final class Tunnel: @unchecked Sendable {
             closing = false
             ssh = p
             stderrSink = sink
+            watchdogPipes[ObjectIdentifier(p)] = watchdog.fileHandleForWriting
             return false
         }
         if superseded {
             err.fileHandleForReading.readabilityHandler = nil
             try? err.fileHandleForReading.close()
             try? err.fileHandleForWriting.close()
+            try? watchdog.fileHandleForReading.close()
+            try? watchdog.fileHandleForWriting.close()
             sink.end()
             throw CancellationError()
         }
@@ -205,6 +213,8 @@ final class Tunnel: @unchecked Sendable {
             err.fileHandleForReading.readabilityHandler = nil
             try? err.fileHandleForReading.close()
             try? err.fileHandleForWriting.close()
+            try? watchdog.fileHandleForReading.close()
+            closeWatchdogPipe(for: p)
             sink.end()
             lock.withLock {
                 if ssh === p { ssh = nil; stderrSink = nil }
@@ -268,10 +278,17 @@ final class Tunnel: @unchecked Sendable {
             await sink.awaitEnd()
             let msg = sink.lastLine
             close(only: p)
-            let perm = Tunnel.isBindFailure(msg) || Tunnel.sshAuthHint(stderr: msg, host: connection.sshHost) != nil
+            let perm = Tunnel.isBindFailure(msg, port: forward.port)
+                || msg.lowercased().contains("address already in use")
+                || Tunnel.sshAuthHint(stderr: msg, host: connection.sshHost) != nil
             throw TunnelError.exited(msg.isEmpty ? "ssh exited with status \(p.terminationStatus)" : msg, permanent: perm)
         }
         return Ready(baseURL: forward.baseURL, token: token)
+    }
+
+    private func closeWatchdogPipe(for proc: Process) {
+        let handle: FileHandle? = lock.withLock { watchdogPipes.removeValue(forKey: ObjectIdentifier(proc)) }
+        try? handle?.close()
     }
 
     private func beginOpen() -> UInt64 {
@@ -298,12 +315,14 @@ final class Tunnel: @unchecked Sendable {
             await sink.awaitEnd()
             let msg = sink.text
             close(only: p)
-            if Tunnel.isBindFailure(msg) { throw TunnelError.portBusy(port) }
+            if Tunnel.isBindFailure(msg, port: port) { throw TunnelError.portBusy(port) }
             let base = msg.isEmpty ? "ssh exited with status \(p.terminationStatus)" : msg
             if let hint = Tunnel.sshAuthHint(stderr: base, host: host) {
                 throw TunnelError.forwardTimedOut("\(base) — \(hint)", permanent: true)
             }
-            throw TunnelError.forwardTimedOut(base, permanent: false)
+            // An unrelated `LocalForward` collision in ~/.ssh/config is permanent too, surfaced verbatim.
+            let otherBindBusy = base.lowercased().contains("address already in use")
+            throw TunnelError.forwardTimedOut(base, permanent: otherBindBusy)
         }
     }
 
@@ -344,6 +363,7 @@ final class Tunnel: @unchecked Sendable {
     /// SIGTERM, then SIGKILL after a short grace (off the caller's thread).
     private func stop(_ p: Process) {
         let key = ObjectIdentifier(p)
+        closeWatchdogPipe(for: p)
         if p.isRunning {
             lock.withLock { stopping[key] = p }
             p.terminate()
@@ -375,7 +395,7 @@ final class Tunnel: @unchecked Sendable {
 
     /// Synchronous variant for app quit: SIGTERM, brief wait, SIGKILL on all tracked children.
     func closeBlocking() {
-        let tracked: [Process] = lock.withLock {
+        let (tracked, pipes): ([Process], [FileHandle]) = lock.withLock {
             openGen &+= 1
             closing = true
             var procs: [ObjectIdentifier: Process] = stopping
@@ -386,8 +406,11 @@ final class Tunnel: @unchecked Sendable {
                 stderrSink = nil
             }
             for p in tokenProcs.values { procs[ObjectIdentifier(p)] = p }
-            return Array(procs.values)
+            let handles = Array(watchdogPipes.values)
+            watchdogPipes.removeAll()
+            return (Array(procs.values), handles)
         }
+        for h in pipes { try? h.close() }
         let alive = tracked.filter { $0.isRunning }
         if alive.isEmpty {
             lock.withLock {
@@ -433,11 +456,26 @@ final class Tunnel: @unchecked Sendable {
 
     // MARK: token
 
+    static func tokenFetchArguments(host: String) -> [String] {
+        ["-o", "BatchMode=yes", "-o", "ConnectTimeout=10", "-o", "ClearAllForwardings=yes"]
+            + noMultiplexing + ["--", host, "cat ~/.ferret/token"]
+    }
+
+    /// Extracts the 64-character lowercase-hex token from the last non-empty stdout line so non-interactive
+    /// remote shell banners do not cause token validation to fail.
+    static func extractFetchedToken(from stdout: String) -> String? {
+        let candidate = stdout
+            .split(whereSeparator: \.isNewline)
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .last(where: { !$0.isEmpty })
+        guard let candidate, ConnectionStore.isValidToken(candidate) else { return nil }
+        return candidate
+    }
+
     func fetchToken(host: String) async throws -> String {
         let tokenID = UUID()
         let r = await Tunnel.runCapture("/usr/bin/ssh",
-                                        ["-o", "BatchMode=yes", "-o", "ConnectTimeout=10"] + Tunnel.noMultiplexing
-                                            + ["--", host, "cat ~/.ferret/token"],
+                                        Tunnel.tokenFetchArguments(host: host),
                                         timeout: 20) { [weak self] proc in
             guard let self else { return }
             self.lock.withLock {
@@ -452,11 +490,85 @@ final class Tunnel: @unchecked Sendable {
             }
             throw TunnelError.badToken(m, permanent: Tunnel.isPermanentTokenFetchFailure(stderr: m))
         }
-        let t = r.stdout.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard ConnectionStore.isValidToken(t) else {
+        guard let t = Tunnel.extractFetchedToken(from: r.stdout) else {
             throw TunnelError.badToken("~/.ferret/token on \(host) is not 64 lowercase hex characters", permanent: true)
         }
         return t
+    }
+
+    /// Non-destructive pre-flight check for `ConnectionEditor`: verifies non-interactive SSH access, token
+    /// availability (`.fetchOverSsh` or `.manual`), and remote loopback `/healthz?nonce=` HMAC proof without
+    /// binding a local port or disturbing `AppState.active`.
+    static func testSSHConnection(host: String,
+                                  port: Int,
+                                  tokenSource: Connection.TokenSource,
+                                  manualToken: String?) async throws -> String {
+        guard ConnectionStore.isValidSSHHost(host) else {
+            throw TunnelError.spawnFailed("the SSH host is empty or malformed")
+        }
+        guard (1...65535).contains(port) else {
+            throw TunnelError.spawnFailed("the remote port must be 1–65535")
+        }
+        let tok: String
+        if tokenSource == .fetchOverSsh {
+            let probeTunnel = Tunnel()
+            tok = try await probeTunnel.fetchToken(host: host)
+        } else {
+            guard let manualToken, ConnectionStore.isValidToken(manualToken) else {
+                throw TunnelError.badToken("no valid 64-character hex token provided", permanent: true)
+            }
+            tok = manualToken
+        }
+        guard let nonce = DaemonClient.randomNonce() else {
+            throw TunnelError.forwardTimedOut("could not generate random nonce", permanent: false)
+        }
+        let remoteURL = "http://127.0.0.1:\(port)/healthz?nonce=\(nonce)"
+        let script = """
+        if command -v curl >/dev/null 2>&1; then \
+        curl -sS -m 5 -H 'Host: 127.0.0.1:\(port)' -w '\\n%{http_code}' '\(remoteURL)'; \
+        elif command -v python3 >/dev/null 2>&1; then \
+        python3 -c 'import sys,urllib.request,urllib.error
+        u=sys.argv[1]
+        try:
+         r=urllib.request.urlopen(u,timeout=5)
+         sys.stdout.write(r.read().decode("utf-8","replace")+"\\n"+str(r.status))
+        except urllib.error.HTTPError as e:
+         sys.stdout.write(e.read().decode("utf-8","replace")+"\\n"+str(e.code))' '\(remoteURL)'; \
+        elif command -v wget >/dev/null 2>&1; then \
+        b=$(wget -qO- -T 5 '\(remoteURL)') && printf '%s\\n200' "$b"; \
+        else echo '__NO_HTTP_TOOL__'; fi
+        """
+        let args = ["-o", "BatchMode=yes", "-o", "ConnectTimeout=10", "-o", "ClearAllForwardings=yes"]
+            + noMultiplexing + ["--", host, script]
+        let r = await runCapture("/usr/bin/ssh", args, timeout: 15)
+        if Task.isCancelled { throw CancellationError() }
+        guard r.status == 0 else {
+            let detail = r.stderr.isEmpty ? "could not reach \(host):\(port) (exit \(r.status))" : r.stderr
+            if let hint = sshAuthHint(stderr: detail, host: host) {
+                throw TunnelError.forwardTimedOut("\(detail) — \(hint)", permanent: true)
+            }
+            throw TunnelError.forwardTimedOut("SSH reached \(host), but \(host):\(port) did not answer (\(detail)). Is ferret running there?", permanent: false)
+        }
+        let trimmed = r.stdout.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed == "__NO_HTTP_TOOL__" {
+            return "SSH and token verified on \(host) (install curl or python3 there to pre-verify port \(port))."
+        }
+        let lines = trimmed.split(whereSeparator: \.isNewline)
+        guard let last = lines.last, let code = Int(last.trimmingCharacters(in: .whitespaces)) else {
+            throw TunnelError.forwardTimedOut("SSH reached \(host), but \(host):\(port) returned an unexpected answer.", permanent: false)
+        }
+        let body = lines.dropLast().joined(separator: "\n")
+        let outcome = DaemonClient.classifyIdentity(
+            status: code,
+            data: Data(body.utf8),
+            token: tok,
+            nonce: nonce,
+            baseURL: "http://127.0.0.1:\(port)"
+        )
+        if let fail = outcome.failure {
+            throw TunnelError.forwardTimedOut(fail, permanent: true)
+        }
+        return "Verified ferret daemon on \(host):\(port)."
     }
 
     /// True when `cat ~/.ferret/token` over SSH failed due to a missing/unreadable file rather than a
@@ -583,11 +695,25 @@ final class Tunnel: @unchecked Sendable {
     /// forward's listener would live in a master that outlives the child ferret-desk tracks and stops.
     static let noMultiplexing = ["-o", "ControlMaster=no", "-o", "ControlPath=none"]
 
-    /// The tunnel child's arguments.
+    /// The tunnel child's `/usr/bin/ssh` arguments.
     static func tunnelArguments(host: String, port: Int) -> [String] {
         ["-N", "-o", "BatchMode=yes", "-o", "ExitOnForwardFailure=yes",
          "-o", "ServerAliveInterval=15", "-o", "ServerAliveCountMax=2"]
             + noMultiplexing + ["-L", forwardSpec(port: port), "--", host]
+    }
+
+    /// POSIX `/bin/sh` parent-EOF watchdog wrapper around `/usr/bin/ssh`:
+    /// Non-interactive `/bin/sh` redirects `fd 0` of asynchronous `&` subshells to `/dev/null`
+    /// (IEEE Std 1003.1 §2.9.3.1), so duplicate the watchdog pipe read-end onto `fd 3` first (`exec 3<&0`),
+    /// restore `<&3` and close stdout/stderr in the background `cat` subshell (so `Sink` still sees immediate
+    /// stderr EOF when `ssh` exits on its own), and `exec /usr/bin/ssh "$@" </dev/null` in the main shell so
+    /// `Process` tracks `ssh` directly while `ferret-desk` crash/`SIGKILL` delivers kernel pipe EOF -> `SIGTERM`.
+    static func watchdogShellScript(executable: String = "/usr/bin/ssh") -> String {
+        "exec 3<&0; (exec <&3 3<&- >/dev/null 2>&1; cat; kill -TERM $$ 2>/dev/null) & exec 3<&- \(executable) \"$@\" </dev/null"
+    }
+
+    static func watchdogShellArguments(executable: String = "/usr/bin/ssh", sshArguments: [String]) -> [String] {
+        ["-c", watchdogShellScript(executable: executable), "--"] + sshArguments
     }
 
     /// Actionable hint for common non-interactive (`BatchMode=yes`) SSH failures.
@@ -603,13 +729,26 @@ final class Tunnel: @unchecked Sendable {
         return nil
     }
 
-    /// True when ssh's stderr says the local end of the forward is taken. Other bind failures (e.g. a
-    /// port below 1024: "Permission denied") are not a busy port and are reported with ssh's own words.
-    static func isBindFailure(_ stderr: String) -> Bool {
-        stderr.lowercased().contains("address already in use")
+    /// True when ssh's stderr says the local end of *this* forward (`port`) is already in use.
+    /// Unrelated `LocalForward` collisions from `~/.ssh/config` (e.g. port 8000) and privileged-port
+    /// failures ("Permission denied") return false so ssh's own stderr is reported without blaming `port`.
+    static func isBindFailure(_ stderr: String, port: Int) -> Bool {
+        guard (1...65535).contains(port) else { return false }
+        let low = stderr.lowercased()
+        guard low.contains("address already in use") else { return false }
+        let tokens = ["]:\(port)", "127.0.0.1:\(port)", "localhost:\(port)", "port: \(port)", "port \(port)"]
+        for tok in tokens {
+            var search = low.startIndex..<low.endIndex
+            while let r = low.range(of: tok, range: search) {
+                if r.upperBound == low.endIndex || !low[r.upperBound].isNumber {
+                    return true
+                }
+                search = r.upperBound..<low.endIndex
+            }
+        }
+        return false
     }
 
-    #if DEBUG
     /// Reserve a loopback address until the caller closes the returned descriptor. Port 0 is used
     /// only by isolated self-checks. ssh makes the final bind with ExitOnForwardFailure, so a race
     /// after the preflight still fails explicitly rather than changing ports.
@@ -646,7 +785,6 @@ final class Tunnel: @unchecked Sendable {
         let port = Int(UInt16(bigEndian: out.sin_port))
         return port > 0 ? port : nil
     }
-    #endif
 
     /// One blocking connect attempt to 127.0.0.1:port (loopback: returns immediately).
     static func canConnect(port: Int) -> Bool {
@@ -667,6 +805,16 @@ final class Tunnel: @unchecked Sendable {
         return r == 0
     }
 
+    private final class NoRedirectDelegate: NSObject, URLSessionTaskDelegate, @unchecked Sendable {
+        func urlSession(_ session: URLSession,
+                        task: URLSessionTask,
+                        willPerformHTTPRedirection response: HTTPURLResponse,
+                        newRequest request: URLRequest,
+                        completionHandler: @escaping (URLRequest?) -> Void) {
+            completionHandler(nil)
+        }
+    }
+
     /// `GET /healthz` (no token needed) through the forward, distinguishing HTTP errors from unreachable.
     static func probeHealthz(port: Int) async -> HealthzProbe {
         guard let url = URL(string: "http://127.0.0.1:\(port)/healthz") else { return .unreachable }
@@ -675,7 +823,9 @@ final class Tunnel: @unchecked Sendable {
         req.cachePolicy = .reloadIgnoringLocalCacheData
         let cfg = URLSessionConfiguration.ephemeral
         cfg.timeoutIntervalForRequest = 2
-        let session = URLSession(configuration: cfg)
+        cfg.httpShouldSetCookies = false
+        cfg.httpCookieAcceptPolicy = .never
+        let session = URLSession(configuration: cfg, delegate: NoRedirectDelegate(), delegateQueue: nil)
         defer { session.finishTasksAndInvalidate() }
         guard let (_, resp) = try? await session.data(for: req),
               let http = resp as? HTTPURLResponse else { return .unreachable }
@@ -687,7 +837,6 @@ final class Tunnel: @unchecked Sendable {
         await probeHealthz(port: port) == .ok
     }
 
-    #if DEBUG
     static func selfCheck() -> [String] {
         var f: [String] = []
         if forwardSpec(port: 7878) != "127.0.0.1:7878:127.0.0.1:7878" { f.append("Tunnel: forwardSpec \(forwardSpec(port: 7878))") }
@@ -716,10 +865,81 @@ final class Tunnel: @unchecked Sendable {
         check(g2 != g1 && !genTunnel.isCurrentOpenGen(g1) && genTunnel.isCurrentOpenGen(g2), "openGen did not invalidate older open")
         genTunnel.close()
         check(!genTunnel.isCurrentOpenGen(g2), "close did not invalidate openGen")
-        if !isBindFailure("bind [127.0.0.1]:7878: Address already in use") { f.append("Tunnel: bind failure not recognised") }
-        if isBindFailure("Permission denied (publickey).") { f.append("Tunnel: auth failure taken for bind failure") }
+        if !isBindFailure("bind [127.0.0.1]:7878: Address already in use", port: 7878) { f.append("Tunnel: bind failure not recognised") }
+        check(isBindFailure("bind [::1]:7878: Address already in use", port: 7878), "IPv6 bind failure not recognised")
+        check(isBindFailure("Address already in use; channel_setup_fwd_listener_tcpip: cannot listen to port: 7878", port: 7878),
+              "cannot listen to port bind failure not recognised")
+        check(!isBindFailure("bind [127.0.0.1]:8000: Address already in use; cannot listen to port: 8000", port: 7878),
+              "unrelated LocalForward port 8000 misattributed to 7878")
+        check(!isBindFailure("bind [127.0.0.1]:78780: Address already in use", port: 7878), "port prefix 78780 misclassified")
+        check(!isBindFailure("bind [127.0.0.1]:17878: Address already in use", port: 7878), "port suffix 17878 misclassified")
+        check(!isBindFailure("bind [::1]:8000: Address already in use", port: 1), "IPv6 ::1 misclassified as port 1")
+        check(!isBindFailure("bind [/tmp/agent.sock]: Address already in use", port: 7878), "unix socket bind misattributed to port")
+        if isBindFailure("Permission denied (publickey).", port: 7878) { f.append("Tunnel: auth failure taken for bind failure") }
         if isBindFailure("bind [127.0.0.1]:80: Permission denied; channel_setup_fwd_listener_tcpip: cannot listen to port: 80; "
-                         + "Could not request local forwarding.") { f.append("Tunnel: privileged port taken for a busy one") }
+                         + "Could not request local forwarding.", port: 80) { f.append("Tunnel: privileged port taken for a busy one") }
+        // Token fetch hardening: ClearAllForwardings=yes + last-line extraction across login banners.
+        let tfArgs = tokenFetchArguments(host: "studio")
+        check(tfArgs.contains("ClearAllForwardings=yes"), "tokenFetchArguments missing ClearAllForwardings=yes")
+        let goodTok = String(repeating: "ab12", count: 16)
+        check(extractFetchedToken(from: goodTok + "\n") == goodTok, "extractFetchedToken plain failed")
+        check(extractFetchedToken(from: "Welcome to host\nLast login: Mon\n" + goodTok + "\n\n") == goodTok,
+              "extractFetchedToken failed after login banner")
+        check(extractFetchedToken(from: "Welcome to host\nnot-a-valid-token\n") == nil,
+              "extractFetchedToken accepted invalid last line")
+        // POSIX parent-EOF subshell watchdog: stays alive while pipe write-end is open, SIGTERMs child on pipe EOF,
+        // and does not hold child or stderr alive when child exits on its own.
+        do {
+            let wd = Pipe()
+            let p = Process()
+            p.executableURL = URL(fileURLWithPath: "/bin/sh")
+            p.arguments = watchdogShellArguments(executable: "/bin/sleep", sshArguments: ["10"])
+            p.standardInput = wd
+            p.standardOutput = FileHandle.nullDevice
+            p.standardError = FileHandle.nullDevice
+            try p.run()
+            usleep(120_000)
+            check(p.isRunning, "watchdog child died prematurely while pipe write-end was open (POSIX & stdin trap)")
+            try? wd.fileHandleForWriting.close()
+            for _ in 0..<40 {
+                if !p.isRunning { break }
+                usleep(25_000)
+            }
+            if p.isRunning {
+                kill(p.processIdentifier, SIGKILL)
+                p.waitUntilExit()
+                f.append("Tunnel: watchdog child did not exit on pipe EOF")
+            } else {
+                p.waitUntilExit()
+                check(p.terminationReason == .uncaughtSignal && p.terminationStatus == SIGTERM,
+                      "watchdog expected SIGTERM on pipe EOF, got reason=\(p.terminationReason.rawValue) status=\(p.terminationStatus)")
+            }
+
+            let wd2 = Pipe(), err2 = Pipe()
+            let p2 = Process()
+            p2.executableURL = URL(fileURLWithPath: "/bin/sh")
+            p2.arguments = watchdogShellArguments(
+                executable: "/bin/sh",
+                sshArguments: ["-c", "echo 'bind [127.0.0.1]:7878: Address already in use' >&2; exit 255"]
+            )
+            p2.standardInput = wd2
+            p2.standardOutput = FileHandle.nullDevice
+            p2.standardError = err2
+            try p2.run()
+            for _ in 0..<40 {
+                if !p2.isRunning { break }
+                usleep(25_000)
+            }
+            check(!p2.isRunning, "watchdog subshell blocked child exit while pipe write-end remained open")
+            if p2.isRunning { kill(p2.processIdentifier, SIGKILL) }
+            p2.waitUntilExit()
+            let errText = String(decoding: err2.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self)
+            try? wd2.fileHandleForWriting.close()
+            check(p2.terminationStatus == 255 && errText.contains("Address already in use"),
+                  "watchdog did not preserve child status/stderr on self-exit")
+        } catch {
+            f.append("Tunnel: watchdog self-check failed to spawn: \(error)")
+        }
         let busy = Tunnel.TunnelError.portBusy(7878).description
         if !busy.contains("port 7878") { f.append("Tunnel: portBusy message lacks the port") }
         // A forward on another local port is always refused (the daemon checks the port in Host), so the
@@ -735,7 +955,8 @@ final class Tunnel: @unchecked Sendable {
             check(forward.baseURL == "http://127.0.0.1:\(port)", "base URL port differs")
             check(forward.arguments(host: "fixture") == tunnelArguments(host: "fixture", port: port), "forward arguments differ from the tunnel's")
             check(forward.arguments(host: "fixture").contains("127.0.0.1:\(port):127.0.0.1:\(port)"), "forward ports differ")
-            check(forward.failure("bind: Address already in use").contains(forward.unavailable), "bind race has no actionable conflict message")
+            check(forward.failure("bind [127.0.0.1]:\(port): Address already in use").contains(forward.unavailable),
+                  "bind race has no actionable conflict message")
         }
         check(Forward(remotePort: 0) == nil && Forward(remotePort: 65536) == nil && Forward(remotePort: -1) == nil, "invalid forward port accepted")
         if let fd = bindLoopback(port: 0) {
@@ -751,5 +972,4 @@ final class Tunnel: @unchecked Sendable {
         } else { f.append("Tunnel: fixture port reservation failed") }
         return f
     }
-    #endif
 }

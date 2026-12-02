@@ -14,7 +14,9 @@
 //!   `/System/Volumes/Data/...` spelling and links to it are refused too. The folder is opened once
 //!   (`ferret_tools::files::list_dir_judged`: `O_DIRECTORY | O_NOFOLLOW`, then the real path of the open descriptor
 //!   is judged and the entries are read and examined through that descriptor), so a link swapped in after the
-//!   check lists nothing it should not; each entry's `path` is built from that real path.
+//!   check lists nothing it should not; each entry's `path` is built from that real path. When `path` lies inside a
+//!   git worktree, `git` carries read-only cleanliness counts (`git --no-optional-locks status --porcelain=v1`,
+//!   taking no index lock and returning no file names).
 //! - [`list_files`]`(root, ferret_home, rel)`: the entries of folder `rel` of the canonical workspace `root`, read
 //!   through one descriptor in the same way: the real path of the open folder must lie inside `root`, outside
 //!   `<root>/.ferret` (except `<root>/.ferret/uploads` and what is under it, where uploads are kept) and outside the
@@ -22,7 +24,9 @@
 //! - [`read_file_lines`]`(root, ferret_home, rel, start, count)`: lines of the regular file `rel` of `root`, at most
 //!   32 MiB of it read (a larger file is refused with a sentence saying so), `count` clamped to `1..=5000`. Only
 //!   the requested lines are kept: no per-line index is built, so memory stays at the file's size.
-//! - Path safety for both file functions ([`resolve_in`]): `rel` is relative; an absolute path, a `..` component
+//! - [`read_file_raw`]`(root, ferret_home, rel)`: the complete bytes of regular file `rel` of `root` (binary files
+//!   included), up to 32 MiB, under the same descriptor-judged [`resolve_in`] + `open_readable` checks.
+//! - Path safety for all file functions ([`resolve_in`]): `rel` is relative; an absolute path, a `..` component
 //!   and a NUL are refused; the target is resolved (links followed) and must lie inside `root`; a symlink that
 //!   leads outside is refused, never followed; nothing inside `<root>/.ferret` except `.ferret/uploads` is reachable by any route, by name
 //!   or through a link (the listing shows `.ferret` of the root as a closed entry); nothing that resolves into
@@ -39,7 +43,7 @@
 //! component and in the middle of its path, in both listings; a root that holds the ferret home; the memory
 //! used by a 32 MiB file of newlines.
 
-use crate::wire::{DirEntryView, DirsView, FileEntryView, FileLinesView, FilesView, FS_MAX_ENTRIES};
+use crate::wire::{DirEntryView, DirsView, FileEntryView, FileLinesView, FilesView, GitDirStatus, FS_MAX_ENTRIES};
 use ferret_agent::runtime::expand_home;
 use ferret_core::config::Paths;
 use ferret_tools::files::{
@@ -157,13 +161,58 @@ fn list_dirs_with(
     found.sort_by_cached_key(|e| sort_key(&e.name));
     let more = found.len().saturating_sub(FS_MAX_ENTRIES) as u64;
     found.truncate(FS_MAX_ENTRIES);
+    let git = git_status_for_dir(&real, ferret_home);
     Ok(DirsView {
         path: lossless(&real).ok_or_else(|| "That folder's name is not text.".to_string())?,
         parent: real.parent().and_then(lossless),
         home: home.and_then(lossless),
         entries: found,
         more,
+        git,
     })
+}
+
+/// Read-only git working-tree cleanliness for `dir` (`None` outside git repos or when `git` cannot run).
+/// Uses `--no-optional-locks` (`GIT_OPTIONAL_LOCKS=0`) so `.git/index` is never locked or written.
+fn git_status_for_dir(dir: &Path, ferret_home: &Path) -> Option<GitDirStatus> {
+    let has_git = dir.ancestors().any(|a| !is_or_inside(a, ferret_home) && a.join(".git").exists());
+    if !has_git {
+        return None;
+    }
+    let mut child = std::process::Command::new("git")
+        .arg("--no-optional-locks")
+        .arg("-C")
+        .arg(dir)
+        .args(["status", "--porcelain=v1", "--branch"])
+        .env("GIT_OPTIONAL_LOCKS", "0")
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .ok()?;
+    let mut stdout = Vec::new();
+    if let Some(out) = child.stdout.take() {
+        let _ = out.take(256 * 1024).read_to_end(&mut stdout);
+    }
+    let status = child.wait().ok()?;
+    if !status.success() {
+        return None;
+    }
+    let text = String::from_utf8_lossy(&stdout);
+    let mut branch: Option<String> = None;
+    let mut changed: u64 = 0;
+    for line in text.lines() {
+        if let Some(rest) = line.strip_prefix("## ") {
+            let head = rest.split("...").next().unwrap_or(rest).trim();
+            let head = head.strip_prefix("No commits yet on ").unwrap_or(head).trim();
+            if !head.is_empty() && !head.starts_with("HEAD ") && head != "HEAD" {
+                branch = Some(head.to_string());
+            }
+        } else if !line.trim().is_empty() {
+            changed = changed.saturating_add(1);
+        }
+    }
+    Some(GitDirStatus { dirty: changed > 0, changed, branch })
 }
 
 /// `rel` as `/`-separated normal components. Refuses what cannot name something inside a workspace.
@@ -398,6 +447,25 @@ pub fn read_file_lines(
         mtime_ms: mtime,
         binary: false,
     })
+}
+
+/// Complete bytes and download filename of regular file `rel` inside `root` (at most [`READ_CAP`] bytes).
+pub fn read_file_raw(root: &Path, ferret_home: &Path, rel: &str) -> Result<(String, Vec<u8>), String> {
+    let (path, text) = resolve_in(root, ferret_home, rel)?;
+    if text.is_empty() {
+        return Err("Name a file: the path is the workspace root.".to_string());
+    }
+    let forms = [real_root(root), root.to_path_buf()];
+    let judge = judge_real(&forms, ferret_home, text.clone());
+    let (file, meta) = open_readable(&path, &judge).map_err(|e| match e {
+        NotOpened::Io(e) => format!("{text} cannot be opened: {e}."),
+        NotOpened::NotRegular(t) => format!("{text} is {}, not a file that can be downloaded.", describe_type(&t)),
+        NotOpened::Denied(s) => s,
+    })?;
+    let data = read_bounded(file, meta.len(), &text)?;
+    let name =
+        Path::new(&text).file_name().and_then(OsStr::to_str).filter(|s| !s.is_empty()).unwrap_or("file").to_string();
+    Ok((name, data))
 }
 
 /// Where lines `first..first+count` of `data` lie.
@@ -857,5 +925,54 @@ mod tests {
         // Simulate metadata captured when file was smaller than READ_CAP before it grew.
         let err = read_bounded(opened, 128, "growing.bin").unwrap_err();
         assert!(err.contains("32 MiB") && err.contains("sed -n"), "{err}");
+    }
+
+    #[test]
+    fn read_file_raw_returns_entire_multi_page_and_binary_files_and_enforces_workspace_bounds() {
+        let (_d, root, _base, _paths) = tree();
+        let full: String = (1..=2_500).map(|i| format!("line-{i:04}\n")).collect();
+        std::fs::write(root.join("big.log"), full.as_bytes()).unwrap();
+        let (name, bytes) = read_file_raw(&root, &lh(&root), "big.log").unwrap();
+        assert_eq!(name, "big.log");
+        assert_eq!(bytes, full.as_bytes());
+
+        let bin = vec![0u8, 159, 255, 0, 42];
+        std::fs::write(root.join("crash.bin"), &bin).unwrap();
+        let (bname, bbytes) = read_file_raw(&root, &lh(&root), "crash.bin").unwrap();
+        assert_eq!(bname, "crash.bin");
+        assert_eq!(bbytes, bin);
+
+        std::fs::create_dir_all(root.join(".ferret")).unwrap();
+        std::fs::write(root.join(".ferret/secret"), b"nope").unwrap();
+        assert!(read_file_raw(&root, &lh(&root), ".ferret/secret").is_err());
+        assert!(read_file_raw(&root, &lh(&root), "../outside").is_err());
+    }
+
+    #[test]
+    fn list_dirs_reports_git_clean_and_dirty_status_without_exposing_filenames() {
+        let dir = tempfile::tempdir().unwrap();
+        let home_dir = dir.path().join("ferret-home");
+        std::fs::create_dir_all(&home_dir).unwrap();
+        let paths = Paths::at(&home_dir);
+        let ws = dir.path().join("repo");
+        std::fs::create_dir_all(&ws).unwrap();
+
+        let non_git = list_dirs(&paths, Some(dir.path()), ws.to_str()).unwrap();
+        assert_eq!(non_git.git, None);
+
+        if std::process::Command::new("git").arg("-C").arg(&ws).arg("init").output().is_ok_and(|o| o.status.success()) {
+            let clean = list_dirs(&paths, Some(dir.path()), ws.to_str()).unwrap();
+            let g = clean.git.expect("git status present");
+            assert!(!g.dirty);
+            assert_eq!(g.changed, 0);
+
+            std::fs::write(ws.join("untracked-secret-name.txt"), b"dirty").unwrap();
+            let dirty = list_dirs(&paths, Some(dir.path()), ws.to_str()).unwrap();
+            let dg = dirty.git.as_ref().expect("git status present");
+            assert!(dg.dirty);
+            assert_eq!(dg.changed, 1);
+            let json = serde_json::to_string(&dirty).unwrap();
+            assert!(!json.contains("untracked-secret-name.txt"), "{json}");
+        }
     }
 }

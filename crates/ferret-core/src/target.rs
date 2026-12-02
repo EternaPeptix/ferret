@@ -7,13 +7,20 @@
 //!   or a CIDR (`10.20.0.0/24`). Matching is case-insensitive on names, ignores a trailing dot, and
 //!   `exclude` always wins. [`Scope::parse`] refuses an entry that is none of these with a sentence.
 //! - [`claim_hosts`] is implemented here and is final (F1): the hosts a claim names are those of its
-//!   network assets, plus the host of every `http://` or `https://` URL in its text, plus, when a scope
-//!   is given, every host name or IP in the text that the scope contains. Lower-cased, deduplicated,
-//!   in first-seen order.
+//!   network assets, plus — when `scope` is `None` — the host of every `http://` or `https://` URL in its
+//!   text, or — when `scope` is `Some(s)` — every `http://`/`https://` URL host and every bare host name or
+//!   IP in its text that `s.contains(&host)` accepts (so out-of-scope spec/namespace/reference URLs in prose
+//!   never trigger false traffic refusals). Lower-cased, deduplicated, in first-seen order.
 //! - [`TargetStore`], [`GraphLine`], [`NodeStatus`] and [`summary`] (part T):
 //!   `~/.ferret/targets/{name}/target.toml` and the hash-chained `graph.jsonl`, node ids shared with the
-//!   security state's asset ids, statuses as T6 says, and the summary text of T5. Credential profiles
-//!   live beside them under `creds/` (`crate::creds`, part S).
+//!   security state's asset ids, statuses as T6 says (folding `NodeSeen`, `Edge`, `Coverage`, `Finding`,
+//!   `Resolves` with synthesized `Host`/`Ip` nodes, `SecurityFinding` promoting to `NodeStatus::Finding`,
+//!   `Disposition` promoting `ruled_out`/`no_issue_found` to `NodeStatus::Tested`, `DeadEnd`, and `Passive`),
+//!   RFC 3986 unreserved percent-decoding (`ALPHA`, `DIGIT`, `-`, `.`, `_`, `~`, never `%2F`, `%3F`, `%23`,
+//!   or `%7B`/`%7D`) before path template and surface canonicalization so `/%61pi/v1` and `/api/v1` share
+//!   one `Endpoint` identity while reserved/brace escapes remain distinct, `±5`-line sink-proximity matching
+//!   in [`TargetStore::find_duplicate_findings`], and the summary text of T5. Credential profiles live beside
+//!   them under `creds/` (`crate::creds`, part S).
 
 use serde::{Deserialize, Serialize};
 use std::net::IpAddr;
@@ -174,7 +181,10 @@ pub fn claim_hosts(text: &str, asset_hosts: &[String], scope: Option<&Scope>) ->
         } else {
             hostport.split_once(':').map_or(hostport, |(h, _)| h).to_string()
         };
-        push(norm_host(&host));
+        let norm = norm_host(&host);
+        if scope.is_none_or(|s| s.contains(&norm)) {
+            push(norm);
+        }
     }
     if let Some(scope) = scope {
         for word in text.split(|c: char| {
@@ -305,6 +315,10 @@ pub enum GraphLine {
         risk_area: String,
         disposition: String,
         note: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        control_sha256: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        control_location: Option<String>,
         at_ms: u64,
         #[serde(default)]
         prev: String,
@@ -314,6 +328,12 @@ pub enum GraphLine {
         mission: String,
         surface: String,
         summary: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        parent_claim: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        failed_assumption: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        remaining_gap: Option<String>,
         at_ms: u64,
         #[serde(default)]
         prev: String,
@@ -362,6 +382,10 @@ pub struct TargetDisposition {
     pub risk_area: String,
     pub disposition: String,
     pub note: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub control_sha256: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub control_location: Option<String>,
     pub at_ms: u64,
 }
 
@@ -371,6 +395,12 @@ pub struct TargetDeadEnd {
     pub mission: String,
     pub surface: String,
     pub summary: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_claim: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub failed_assumption: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remaining_gap: Option<String>,
     pub at_ms: u64,
 }
 
@@ -487,11 +517,59 @@ pub fn registrable_domain(host: &str) -> Option<String> {
     Some(labels[n - take..].join("."))
 }
 
-/// A path with numeric and UUID-like segments replaced by `{id}` (T4); the query is dropped.
+fn is_rfc3986_unreserved(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_' | b'~')
+}
+
+fn hex_nibble(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
+/// Decode percent-encoded RFC 3986 unreserved ASCII characters (`ALPHA`, `DIGIT`, `-`, `.`, `_`, `~`)
+/// in a single pass, keeping reserved/delimiter escapes (`%2F`, `%3F`, `%23`, `%7B`, `%7D`, `%25`, etc.)
+/// intact so path boundaries and `{id}` templates cannot be spoofed.
+fn decode_unreserved_percent(raw: &str) -> String {
+    let bytes = raw.as_bytes();
+    let mut out = String::with_capacity(raw.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes.get(i) == Some(&b'%') {
+            if let (Some(&h_raw), Some(&l_raw)) = (bytes.get(i + 1), bytes.get(i + 2)) {
+                if let (Some(h), Some(l)) = (hex_nibble(h_raw), hex_nibble(l_raw)) {
+                    let b = (h << 4) | l;
+                    if is_rfc3986_unreserved(b) {
+                        out.push(char::from(b));
+                    } else {
+                        out.push('%');
+                        out.push(char::from(h_raw));
+                        out.push(char::from(l_raw));
+                    }
+                    i += 3;
+                    continue;
+                }
+            }
+        }
+        let Some(rest) = raw.get(i..) else { break };
+        let Some(ch) = rest.chars().next() else { break };
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
+/// A path with RFC 3986 unreserved percent-escapes decoded and numeric / UUID-like segments replaced
+/// by `{id}` (T4); the query and fragment are dropped.
 pub fn path_template(path: &str) -> String {
     let path = path.split(['?', '#']).next().unwrap_or("");
     let path = if path.is_empty() { "/" } else { path };
-    path.split('/')
+    let decoded = decode_unreserved_percent(path);
+    decoded
+        .split('/')
         .map(|seg| {
             let numeric = !seg.is_empty() && seg.chars().all(|c| c.is_ascii_digit());
             let uuid_like =
@@ -589,8 +667,11 @@ fn normalize_vuln_class(raw: &str) -> String {
         if !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_digit()) {
             let digits = rest.trim_start_matches('0');
             let digits = if digits.is_empty() { "0" } else { digits };
-            return format!("cwe-{digits}");
+            return format!("cwe_{digits}");
         }
+    }
+    if let Some(canon) = crate::security_state::canonical_vuln_class(None, &lower) {
+        return canon;
     }
     let mut out = String::with_capacity(lower.len());
     let mut prev_sep = false;
@@ -610,7 +691,7 @@ fn normalize_vuln_class(raw: &str) -> String {
 }
 
 fn normalize_path_part(path: &str) -> String {
-    let lower = path.to_ascii_lowercase();
+    let lower = decode_unreserved_percent(path).to_ascii_lowercase();
     let templated = path_template(&lower);
     let mut collapsed = String::with_capacity(templated.len());
     let mut prev_slash = false;
@@ -637,7 +718,16 @@ fn normalize_path_part(path: &str) -> String {
     }
 }
 
-fn normalize_surface(raw: &str) -> String {
+fn raw_url_path(without_method: &str) -> Option<&str> {
+    let (_, after_scheme) = without_method.split_once("://")?;
+    let before_qf = after_scheme.split(['?', '#']).next().unwrap_or(after_scheme);
+    match before_qf.find('/') {
+        Some(idx) => before_qf.get(idx..),
+        None => Some("/"),
+    }
+}
+
+pub(crate) fn normalize_surface(raw: &str) -> String {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         return String::new();
@@ -672,12 +762,14 @@ fn normalize_surface(raw: &str) -> String {
                     }
                     None => host,
                 };
-                let p = normalize_path_part(u.path());
+                let raw_path = raw_url_path(without_method).unwrap_or_else(|| u.path());
+                let p = normalize_path_part(raw_path);
                 return format!("{host_port}{p}");
             }
         }
     }
     let no_query = without_method.split(['?', '#']).next().unwrap_or(without_method).trim();
+    let no_query = no_query.strip_prefix("./").unwrap_or(no_query);
     if no_query.starts_with('/') {
         return normalize_path_part(no_query);
     }
@@ -689,8 +781,121 @@ fn normalize_surface(raw: &str) -> String {
     norm_host(no_query)
 }
 
+fn canonical_surface_prefix(raw: &str) -> String {
+    let mut norm = normalize_surface(raw);
+    if norm.len() > 1 {
+        while norm.ends_with('/') {
+            norm.pop();
+        }
+    }
+    norm
+}
+
+fn prefix_on_boundary(prefix: &str, full: &str) -> bool {
+    if full == prefix {
+        return true;
+    }
+    if prefix == "/" {
+        return full.starts_with('/');
+    }
+    full.strip_prefix(prefix).is_some_and(|rest| rest.starts_with('/') || rest.starts_with(':'))
+}
+
+fn path_suffix(norm_surface: &str) -> Option<&str> {
+    if norm_surface.starts_with('/') {
+        Some(norm_surface)
+    } else {
+        norm_surface.find('/').and_then(|i| norm_surface.get(i..))
+    }
+}
+
+/// Whether `candidate` matches `query` by canonical surface, host, or path/asset prefix.
+/// Matches symmetrically along path/port boundaries (so a host-level query matches endpoint records
+/// under that host, and a host-level record applies to endpoint queries under that host), while
+/// keeping sibling paths and lookalike hostnames distinct.
+pub fn surface_matches(query: &str, candidate: &str) -> bool {
+    let q = canonical_surface_prefix(query);
+    let c = canonical_surface_prefix(candidate);
+    if q.is_empty() || c.is_empty() {
+        return false;
+    }
+    if prefix_on_boundary(&q, &c) || prefix_on_boundary(&c, &q) {
+        return true;
+    }
+    if q.starts_with('/') && !c.starts_with('/') {
+        if let Some(cp) = path_suffix(&c) {
+            return prefix_on_boundary(&q, cp) || prefix_on_boundary(cp, &q);
+        }
+    } else if c.starts_with('/') && !q.starts_with('/') {
+        if let Some(qp) = path_suffix(&q) {
+            return prefix_on_boundary(&c, qp) || prefix_on_boundary(qp, &c);
+        }
+    }
+    false
+}
+
 fn normalize_param_or_sink(raw: &str) -> String {
     raw.split_whitespace().collect::<Vec<_>>().join(" ").to_ascii_lowercase()
+}
+
+fn parse_sink_file_line(raw: &str) -> Option<(String, u32)> {
+    let trimmed = raw.trim();
+    let (file_part, line_part) = trimmed.rsplit_once(':')?;
+    let line: u32 = line_part.trim().parse().ok().filter(|&n| n >= 1)?;
+    let canon_file = crate::security_state::validate_relative_posix_path(file_part).ok()?;
+    Some((canon_file, line))
+}
+
+fn param_or_sink_matches(a: &str, b: &str) -> bool {
+    if normalize_param_or_sink(a) == normalize_param_or_sink(b) {
+        return true;
+    }
+    if let (Some((fa, la)), Some((fb, lb))) = (parse_sink_file_line(a), parse_sink_file_line(b)) {
+        return fa == fb && la.abs_diff(lb) <= 5;
+    }
+    false
+}
+
+fn split_http_method(raw: &str) -> (Option<String>, &str) {
+    let trimmed = raw.trim();
+    if let Some((first, rest)) = trimmed.split_once(char::is_whitespace) {
+        let up = first.to_ascii_uppercase();
+        if matches!(up.as_str(), "GET" | "POST" | "PUT" | "PATCH" | "DELETE" | "HEAD" | "OPTIONS" | "TRACE") {
+            return (Some(up), rest.trim());
+        }
+    }
+    (None, trimmed)
+}
+
+fn surface_host(surface: &str) -> Option<String> {
+    let (_, without_method) = split_http_method(surface);
+    if without_method.is_empty() || without_method.starts_with('/') || without_method.starts_with("./") {
+        return None;
+    }
+    if let Ok(u) = url::Url::parse(without_method) {
+        if matches!(u.scheme(), "http" | "https" | "ws" | "wss") {
+            return u.host_str().map(norm_host).filter(|h| !h.is_empty());
+        }
+        return None;
+    }
+    let lead = without_method.split(['/', '?', '#']).next().unwrap_or("");
+    if lead.chars().any(char::is_whitespace) {
+        return None;
+    }
+    let hostport = lead.rsplit_once('@').map_or(lead, |(_, h)| h);
+    let candidate = if let Some(v6) = hostport.strip_prefix('[') {
+        v6.split_once(']').map_or(v6, |(h, _)| h)
+    } else if hostport.parse::<IpAddr>().is_ok() {
+        hostport
+    } else {
+        hostport.split_once(':').map_or(hostport, |(h, _)| h)
+    };
+    let h = norm_host(candidate);
+    if h.parse::<IpAddr>().is_ok() || (h.contains('.') && valid_name(&h)) {
+        Some(h)
+    } else {
+        None
+    }
 }
 
 /// The targets under `~/.ferret/targets`.
@@ -971,11 +1176,179 @@ impl TargetStore {
                         );
                     }
                 }
-                GraphLine::Resolves { .. }
-                | GraphLine::SecurityFinding { .. }
+                GraphLine::Resolves { host, ip, mission, at_ms, .. } => {
+                    let h = norm_host(host);
+                    if !h.is_empty() {
+                        let h_kind = if h.parse::<IpAddr>().is_ok() { NodeKind::Ip } else { NodeKind::Host };
+                        let hid = node_id(h_kind, &h);
+                        let a = acc.entry(hid).or_default();
+                        a.kind.get_or_insert(h_kind);
+                        if a.locator.is_empty() {
+                            a.locator = h;
+                        }
+                        a.last_seen = a.last_seen.max(*at_ms);
+                        a.missions.insert(mission.clone());
+                    }
+                    let i = norm_host(ip);
+                    if !i.is_empty() {
+                        let iid = node_id(NodeKind::Ip, &i);
+                        let a = acc.entry(iid).or_default();
+                        a.kind.get_or_insert(NodeKind::Ip);
+                        if a.locator.is_empty() {
+                            a.locator = i;
+                        }
+                        a.last_seen = a.last_seen.max(*at_ms);
+                        a.missions.insert(mission.clone());
+                    }
+                }
+                GraphLine::SecurityFinding { .. }
                 | GraphLine::Disposition { .. }
                 | GraphLine::DeadEnd { .. }
                 | GraphLine::Passive { .. } => {}
+            }
+        }
+
+        let resolve_surface = |acc: &mut BTreeMap<String, Acc>, surface: &str| -> Vec<String> {
+            let norm_surf = normalize_surface(surface);
+            if norm_surf.is_empty() {
+                return Vec::new();
+            }
+            let (surf_method, _) = split_http_method(surface);
+            let mut ep_matches: Vec<(String, bool)> = Vec::new();
+            for (id, a) in acc.iter() {
+                if !matches!(a.kind, Some(NodeKind::Endpoint | NodeKind::Service)) {
+                    continue;
+                }
+                let loc_surf = normalize_surface(&a.locator);
+                let surf_ok = if norm_surf.starts_with('/') {
+                    loc_surf == norm_surf
+                        || loc_surf
+                            .strip_suffix(&norm_surf)
+                            .is_some_and(|prefix| !prefix.is_empty() && !prefix.contains('/'))
+                } else {
+                    loc_surf == norm_surf
+                };
+                if !surf_ok {
+                    continue;
+                }
+                let (loc_method, _) = split_http_method(&a.locator);
+                let method_exact = match (&surf_method, &loc_method) {
+                    (Some(sm), Some(lm)) => sm == lm,
+                    _ => true,
+                };
+                ep_matches.push((id.clone(), method_exact));
+            }
+            if !ep_matches.is_empty() {
+                if ep_matches.iter().any(|(_, exact)| *exact) {
+                    return ep_matches.into_iter().filter(|(_, exact)| *exact).map(|(id, _)| id).collect();
+                }
+                return ep_matches.into_iter().map(|(id, _)| id).collect();
+            }
+
+            let Some(h) = surface_host(surface) else {
+                return Vec::new();
+            };
+            let host_matches: Vec<String> = acc
+                .iter()
+                .filter(|(_, a)| {
+                    matches!(a.kind, Some(NodeKind::Host | NodeKind::Ip | NodeKind::Domain))
+                        && norm_host(&a.locator) == h
+                })
+                .map(|(id, _)| id.clone())
+                .collect();
+            if !host_matches.is_empty() {
+                return host_matches;
+            }
+            let kind = if h.parse::<IpAddr>().is_ok() { NodeKind::Ip } else { NodeKind::Host };
+            let id = node_id(kind, &h);
+            let a = acc.entry(id.clone()).or_default();
+            a.kind = Some(kind);
+            a.locator = h;
+            vec![id]
+        };
+
+        for g in &lines {
+            match g {
+                GraphLine::SecurityFinding {
+                    id,
+                    mission,
+                    title,
+                    vuln_class,
+                    surface,
+                    param_or_sink,
+                    severity,
+                    at_ms,
+                    ..
+                } => {
+                    let summary = if param_or_sink.trim().is_empty() {
+                        format!("[{severity}] {title} ({vuln_class})")
+                    } else {
+                        format!("[{severity}] {title} ({vuln_class} · {param_or_sink})")
+                    };
+                    for nid in resolve_surface(&mut acc, surface) {
+                        if let Some(a) = acc.get_mut(&nid) {
+                            a.last_seen = a.last_seen.max(*at_ms);
+                            a.missions.insert(mission.clone());
+                            a.findings.insert(
+                                (mission.clone(), id.clone()),
+                                FindingView {
+                                    claim: id.clone(),
+                                    text: summary.clone(),
+                                    status: "open".to_string(),
+                                    mission: mission.clone(),
+                                    evidence: Vec::new(),
+                                },
+                            );
+                        }
+                    }
+                }
+                GraphLine::Disposition { mission, surface, risk_area, disposition, at_ms, .. } => {
+                    let mapped = match disposition.trim().to_ascii_lowercase().as_str() {
+                        "ruled_out" | "no_issue_found" | "tested" | "reported" | "not_applicable" => Some("tested"),
+                        "deferred" => Some("deferred"),
+                        "needs_follow_up" => Some("needs_follow_up"),
+                        _ => None,
+                    };
+                    let key = format!("disp:{}", risk_area.trim().to_ascii_lowercase());
+                    for nid in resolve_surface(&mut acc, surface) {
+                        if let Some(a) = acc.get_mut(&nid) {
+                            a.last_seen = a.last_seen.max(*at_ms);
+                            a.missions.insert(mission.clone());
+                            if let Some(st) = mapped {
+                                a.cover.insert(key.clone(), st.to_string());
+                            }
+                        }
+                    }
+                }
+                GraphLine::DeadEnd { mission, surface, at_ms, .. } => {
+                    for nid in resolve_surface(&mut acc, surface) {
+                        if let Some(a) = acc.get_mut(&nid) {
+                            a.last_seen = a.last_seen.max(*at_ms);
+                            a.missions.insert(mission.clone());
+                        }
+                    }
+                }
+                GraphLine::Passive { mission, exchange_id, host, path, at_ms, .. } => {
+                    let h = norm_host(host);
+                    if h.is_empty() {
+                        continue;
+                    }
+                    let surf = if path.starts_with('/') {
+                        format!("https://{h}{path}")
+                    } else {
+                        format!("https://{h}/{path}")
+                    };
+                    for nid in resolve_surface(&mut acc, &surf) {
+                        if let Some(a) = acc.get_mut(&nid) {
+                            a.last_seen = a.last_seen.max(*at_ms);
+                            a.missions.insert(mission.clone());
+                            if !exchange_id.trim().is_empty() {
+                                a.evidence.insert(exchange_id.clone());
+                            }
+                        }
+                    }
+                }
+                _ => {}
             }
         }
         let mut out: Vec<(u64, NodeView)> = acc
@@ -1035,6 +1408,11 @@ impl TargetStore {
         Ok(extract_security_findings(&lines))
     }
 
+    /// Alias for [`TargetStore::security_findings`].
+    pub fn findings(&self, target: &str) -> Result<Vec<TargetFinding>, String> {
+        self.security_findings(target)
+    }
+
     /// All persisted host → IP resolution edges for `target` (deduplicated by `(host, ip)`,
     /// latest timestamp first).
     pub fn resolves(&self, target: &str) -> Result<Vec<TargetResolves>, String> {
@@ -1049,10 +1427,50 @@ impl TargetStore {
         Ok(extract_dispositions(&lines))
     }
 
+    /// Persisted risk-area dispositions matching `surface` (by canonical surface, host, path/asset
+    /// prefix, or node ID resolution), latest timestamp first.
+    pub fn dispositions_for_surface(&self, target: &str, surface: &str) -> Result<Vec<TargetDisposition>, String> {
+        let trimmed = surface.trim();
+        if trimmed.is_empty() {
+            return Ok(Vec::new());
+        }
+        let (lines, _) = read_graph(&self.graph_path(target)?)?;
+        let locators = node_locator_map(&lines);
+        Ok(extract_dispositions(&lines)
+            .into_iter()
+            .filter(|d| matches_surface_with_nodes(trimmed, &d.surface, &locators))
+            .collect())
+    }
+
+    /// Persisted dispositions carrying a non-empty `control_sha256` (e.g. `ruled_out` controls
+    /// anchored to a file hash), so staleness detection works across missions.
+    pub fn dispositions_with_control_hash(&self, target: &str) -> Result<Vec<TargetDisposition>, String> {
+        let dispositions = self.dispositions(target)?;
+        Ok(dispositions
+            .into_iter()
+            .filter(|d| d.control_sha256.as_deref().is_some_and(|h| !h.trim().is_empty()))
+            .collect())
+    }
+
     /// All persisted dead ends for `target`, latest timestamp first.
     pub fn dead_ends(&self, target: &str) -> Result<Vec<TargetDeadEnd>, String> {
         let (lines, _) = read_graph(&self.graph_path(target)?)?;
         Ok(extract_dead_ends(&lines))
+    }
+
+    /// Persisted dead ends matching `surface` (by canonical surface, host, path/asset prefix, or
+    /// node ID resolution), latest timestamp first.
+    pub fn dead_ends_for_surface(&self, target: &str, surface: &str) -> Result<Vec<TargetDeadEnd>, String> {
+        let trimmed = surface.trim();
+        if trimmed.is_empty() {
+            return Ok(Vec::new());
+        }
+        let (lines, _) = read_graph(&self.graph_path(target)?)?;
+        let locators = node_locator_map(&lines);
+        Ok(extract_dead_ends(&lines)
+            .into_iter()
+            .filter(|d| matches_surface_with_nodes(trimmed, &d.surface, &locators))
+            .collect())
     }
 
     /// All persisted passive security signals for `target`, deduplicated by `(host, path, kind, summary)`.
@@ -1061,8 +1479,14 @@ impl TargetStore {
         Ok(extract_passive(&lines))
     }
 
+    /// Alias for [`TargetStore::passive_signals`].
+    pub fn passive(&self, target: &str) -> Result<Vec<TargetPassive>, String> {
+        self.passive_signals(target)
+    }
+
     /// Case-insensitive normalized 3-axis `(vuln_class, surface, param_or_sink)` duplicate matching
-    /// across findings persisted in `target`'s graph.
+    /// (with `±5`-line sink proximity on `file:line` sinks) across findings persisted in `target`'s
+    /// graph.
     pub fn find_duplicate_findings(
         &self,
         target: &str,
@@ -1075,14 +1499,13 @@ impl TargetStore {
         if want_class.is_empty() || want_surface.is_empty() {
             return Ok(Vec::new());
         }
-        let want_param = normalize_param_or_sink(param_or_sink);
         let findings = self.security_findings(target)?;
         Ok(findings
             .into_iter()
             .filter(|f| {
                 normalize_vuln_class(&f.vuln_class) == want_class
                     && normalize_surface(&f.surface) == want_surface
-                    && normalize_param_or_sink(&f.param_or_sink) == want_param
+                    && param_or_sink_matches(&f.param_or_sink, param_or_sink)
             })
             .collect())
     }
@@ -1210,11 +1633,56 @@ fn extract_resolves(lines: &[GraphLine]) -> Vec<TargetResolves> {
     out
 }
 
+fn node_locator_map(lines: &[GraphLine]) -> std::collections::HashMap<String, String> {
+    let mut map = std::collections::HashMap::new();
+    for g in lines {
+        if let GraphLine::NodeSeen { id, locator, .. } = g {
+            map.insert(id.clone(), locator.clone());
+        }
+    }
+    map
+}
+
+fn matches_surface_with_nodes(
+    query: &str,
+    candidate: &str,
+    locators: &std::collections::HashMap<String, String>,
+) -> bool {
+    let mut q_forms = vec![query];
+    if let Some(loc) = locators.get(query) {
+        q_forms.push(loc.as_str());
+    }
+    let cand_trimmed = candidate.trim();
+    let mut c_forms = vec![cand_trimmed];
+    if let Some(loc) = locators.get(cand_trimmed) {
+        c_forms.push(loc.as_str());
+    }
+    for q in &q_forms {
+        for c in &c_forms {
+            if surface_matches(q, c) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 fn extract_dispositions(lines: &[GraphLine]) -> Vec<TargetDisposition> {
     use std::collections::BTreeMap;
     let mut by_key: BTreeMap<(String, String), TargetDisposition> = BTreeMap::new();
     for g in lines {
-        if let GraphLine::Disposition { mission, surface, risk_area, disposition, note, at_ms, .. } = g {
+        if let GraphLine::Disposition {
+            mission,
+            surface,
+            risk_area,
+            disposition,
+            note,
+            control_sha256,
+            control_location,
+            at_ms,
+            ..
+        } = g
+        {
             by_key.insert(
                 (normalize_surface(surface), risk_area.trim().to_ascii_lowercase()),
                 TargetDisposition {
@@ -1223,6 +1691,8 @@ fn extract_dispositions(lines: &[GraphLine]) -> Vec<TargetDisposition> {
                     risk_area: risk_area.clone(),
                     disposition: disposition.clone(),
                     note: note.clone(),
+                    control_sha256: control_sha256.clone(),
+                    control_location: control_location.clone(),
                     at_ms: *at_ms,
                 },
             );
@@ -1239,13 +1709,26 @@ fn extract_dead_ends(lines: &[GraphLine]) -> Vec<TargetDeadEnd> {
     use std::collections::BTreeMap;
     let mut by_key: BTreeMap<(String, String), TargetDeadEnd> = BTreeMap::new();
     for g in lines {
-        if let GraphLine::DeadEnd { mission, surface, summary, at_ms, .. } = g {
+        if let GraphLine::DeadEnd {
+            mission,
+            surface,
+            summary,
+            parent_claim,
+            failed_assumption,
+            remaining_gap,
+            at_ms,
+            ..
+        } = g
+        {
             by_key.insert(
                 (normalize_surface(surface), summary.trim().to_ascii_lowercase()),
                 TargetDeadEnd {
                     mission: mission.clone(),
                     surface: surface.clone(),
                     summary: summary.clone(),
+                    parent_claim: parent_claim.clone(),
+                    failed_assumption: failed_assumption.clone(),
+                    remaining_gap: remaining_gap.clone(),
                     at_ms: *at_ms,
                 },
             );
@@ -1363,10 +1846,15 @@ fn summary_with_lines(_name: &str, cfg: &TargetCfg, nodes: &[NodeView], lines: &
             s.push_str(&format!("- {} {}\n", kind_word(n.kind), n.locator));
         }
     }
+    let sec_findings = extract_security_findings(lines);
+    let sec_ids: std::collections::HashSet<(&str, &str)> =
+        sec_findings.iter().map(|sf| (sf.mission.as_str(), sf.id.as_str())).collect();
     let mut findings: Vec<String> = Vec::new();
     for n in &seen {
         for f in &n.findings {
-            if !matches!(f.status.as_str(), "withdrawn" | "refuted") {
+            if !matches!(f.status.as_str(), "withdrawn" | "refuted")
+                && !sec_ids.contains(&(f.mission.as_str(), f.claim.as_str()))
+            {
                 let text: String = f.text.split_whitespace().collect::<Vec<_>>().join(" ");
                 let text: String = text.chars().take(300).collect();
                 findings.push(format!("- {} · {} · mission {}\n", n.locator, text, f.mission));
@@ -1379,7 +1867,6 @@ fn summary_with_lines(_name: &str, cfg: &TargetCfg, nodes: &[NodeView], lines: &
             s.push_str(f);
         }
     }
-    let sec_findings = extract_security_findings(lines);
     if !sec_findings.is_empty() {
         s.push_str(&format!(
             "Recorded security findings ({} of {}):\n",
@@ -1529,7 +2016,15 @@ mod tests {
         let text = "The login at https://User@Login.acme.test:8443/auth?x=1 leaks; api.acme.test and 10.20.0.4:22 too, not example.com or http://other.test/x.";
         assert_eq!(
             claim_hosts(text, &["db.acme.test".into()], Some(&s)),
-            vec!["db.acme.test", "login.acme.test", "other.test", "api.acme.test", "10.20.0.4"]
+            vec!["db.acme.test", "login.acme.test", "api.acme.test", "10.20.0.4"],
+            "with a scope, out-of-scope URLs in prose are ignored"
+        );
+        // Reference / XML namespace / CWE / OIDC / GitHub URLs in prose do not enter claim_hosts when scoped.
+        let vr_prose = "XXE via xmlns=\"http://www.opengis.net/kml/2.2\" (https://cwe.mitre.org/data/definitions/611.html, https://openid.net/specs/openid-connect-core-1_0.html, https://github.com/locationtech/jts/blob/master/foo.java) on api.acme.test.";
+        assert_eq!(
+            claim_hosts(vr_prose, &[], Some(&s)),
+            vec!["api.acme.test"],
+            "reference URLs must not cause false traffic refusals"
         );
         assert_eq!(
             claim_hosts(text, &[], None),
@@ -1769,6 +2264,8 @@ mod tests {
                     risk_area: "sqli".into(),
                     disposition: "ruled_out".into(),
                     note: "Parameterized query verified".into(),
+                    control_sha256: None,
+                    control_location: None,
                     at_ms: 300,
                     prev: String::new(),
                 },
@@ -1778,6 +2275,8 @@ mod tests {
                     risk_area: "ssrf".into(),
                     disposition: "needs_follow_up".into(),
                     note: "Need OAST callback test".into(),
+                    control_sha256: None,
+                    control_location: None,
                     at_ms: 301,
                     prev: String::new(),
                 },
@@ -1785,6 +2284,9 @@ mod tests {
                     mission: "m-1".into(),
                     surface: "https://api.acme.test/v1/legacy".into(),
                     summary: "Returns 410 Gone across all methods".into(),
+                    parent_claim: None,
+                    failed_assumption: None,
+                    remaining_gap: None,
                     at_ms: 400,
                     prev: String::new(),
                 },
@@ -1836,13 +2338,24 @@ mod tests {
         .unwrap();
 
         assert!(s.verify("acme").unwrap());
-        assert!(s.nodes("acme").unwrap().iter().any(|n| n.locator == map_ep));
+        let nodes = s.nodes("acme").unwrap();
+        assert!(nodes.iter().any(|n| n.locator == map_ep));
+        // Synthesized IP node from GraphLine::Resolves (no explicit NodeSeen for 203.0.113.10).
+        let synth_ip = nodes.iter().find(|n| n.kind == NodeKind::Ip && n.locator == "203.0.113.10").unwrap();
+        assert_eq!(synth_ip.missions, vec!["m-1"]);
+        // Host api.acme.test folded SecurityFinding, Disposition, DeadEnd, and Passive evidence.
+        let api_node = nodes.iter().find(|n| n.locator == "api.acme.test").unwrap();
+        assert_eq!(api_node.status, NodeStatus::Finding);
+        assert!(api_node.findings.iter().any(|f| f.claim == "fn-001"));
+        assert!(api_node.evidence.contains(&"ex-111111111111".to_string()));
         assert_eq!(s.resolves("acme").unwrap().len(), 1);
         assert!(s.edges("acme").unwrap().iter().any(|e| e.kind == "resolves"));
         assert_eq!(s.security_findings("acme").unwrap().len(), 1);
+        assert_eq!(s.findings("acme").unwrap().len(), 1);
         assert_eq!(s.dispositions("acme").unwrap().len(), 2);
         assert_eq!(s.dead_ends("acme").unwrap().len(), 1);
         assert_eq!(s.passive_signals("acme").unwrap().len(), 2);
+        assert_eq!(s.passive("acme").unwrap().len(), 2);
 
         // Cross-mission 3-axis duplicate matching (case-insensitive, normalized CWE + path template + param).
         let dups = s
@@ -1915,5 +2428,400 @@ mod tests {
         let err = s.merge_scope("acme", &["https://bad.example.com".into()], &[]).unwrap_err();
         assert!(err.contains("scope entry") || err.contains("CIDR"), "{err}");
         assert_eq!(s.get("acme").unwrap(), cfg);
+    }
+
+    #[test]
+    fn nodes_fold_endpoint_security_findings_dispositions_dead_ends_passive_and_sink_proximity() {
+        let d = tempfile::tempdir().unwrap();
+        let s = store(&d);
+        let vuln_ep = "GET https://api.acme.test:443/v1/orders/{id}";
+        let clean_ep = "POST https://api.acme.test:443/v1/auth/login";
+        let dead_ep = "GET https://api.acme.test:443/v1/legacy";
+        s.append(
+            "acme",
+            vec![
+                seen(NodeKind::Endpoint, vuln_ep, "m-1", 10),
+                seen(NodeKind::Endpoint, clean_ep, "m-1", 11),
+                seen(NodeKind::Endpoint, dead_ep, "m-1", 12),
+                GraphLine::SecurityFinding {
+                    id: "fn-101".into(),
+                    mission: "m-2".into(),
+                    title: "IDOR on order fetch".into(),
+                    vuln_class: "CWE-639".into(),
+                    surface: "GET https://api.acme.test/v1/orders/999".into(),
+                    param_or_sink: "src/orders/handler.rs:80".into(),
+                    severity: "high".into(),
+                    confidence: "high".into(),
+                    at_ms: 200,
+                    prev: String::new(),
+                },
+                GraphLine::Disposition {
+                    mission: "m-2".into(),
+                    surface: "POST /v1/auth/login".into(),
+                    risk_area: "SQL injection".into(),
+                    disposition: "ruled_out".into(),
+                    note: "sqlx bound query".into(),
+                    control_sha256: None,
+                    control_location: None,
+                    at_ms: 210,
+                    prev: String::new(),
+                },
+                GraphLine::DeadEnd {
+                    mission: "m-3".into(),
+                    surface: "https://api.acme.test/v1/legacy".into(),
+                    summary: "410 Gone".into(),
+                    parent_claim: None,
+                    failed_assumption: None,
+                    remaining_gap: None,
+                    at_ms: 220,
+                    prev: String::new(),
+                },
+                GraphLine::Passive {
+                    mission: "m-3".into(),
+                    exchange_id: "ex-aaaaaaaaaaaa".into(),
+                    host: "api.acme.test".into(),
+                    path: "/v1/orders/77".into(),
+                    signal: crate::event::PassiveSignal {
+                        kind: "cors_misconfig".into(),
+                        severity: "medium".into(),
+                        summary: "Origin echoed".into(),
+                        detail: String::new(),
+                    },
+                    at_ms: 230,
+                    prev: String::new(),
+                },
+            ],
+        )
+        .unwrap();
+
+        let nodes = s.nodes("acme").unwrap();
+        let by = |loc: &str| nodes.iter().find(|n| n.locator == loc).unwrap();
+        let n_vuln = by(vuln_ep);
+        assert_eq!(n_vuln.status, NodeStatus::Finding);
+        assert_eq!(n_vuln.missions, vec!["m-1", "m-2", "m-3"]);
+        assert!(n_vuln.evidence.contains(&"ex-aaaaaaaaaaaa".to_string()));
+        assert_eq!(n_vuln.findings.len(), 1);
+        assert_eq!(n_vuln.findings[0].claim, "fn-101");
+
+        let n_clean = by(clean_ep);
+        assert_eq!(n_clean.status, NodeStatus::Tested);
+        assert_eq!(n_clean.missions, vec!["m-1", "m-2"]);
+
+        let n_dead = by(dead_ep);
+        assert_eq!(n_dead.status, NodeStatus::Untested);
+        assert_eq!(n_dead.missions, vec!["m-1", "m-3"]);
+
+        // ±5-line sink proximity on file:line in find_duplicate_findings
+        let near = s
+            .find_duplicate_findings(
+                "acme",
+                "cwe_0639",
+                "https://api.acme.test/v1/orders/123",
+                "./src/orders/handler.rs:84",
+            )
+            .unwrap();
+        assert_eq!(near.len(), 1);
+        assert_eq!(near[0].id, "fn-101");
+
+        let far = s
+            .find_duplicate_findings(
+                "acme",
+                "CWE-639",
+                "https://api.acme.test/v1/orders/123",
+                "src/orders/handler.rs:86",
+            )
+            .unwrap();
+        assert!(far.is_empty());
+    }
+
+    #[test]
+    fn unreserved_percent_escapes_canonicalize_endpoints_while_reserved_and_brace_escapes_stay_distinct() {
+        // RFC 3986 unreserved characters (ALPHA, DIGIT, '-', '.', '_', '~') decode before templating.
+        assert_eq!(normalize_path_part("/%61pi"), "/api");
+        assert_eq!(normalize_path_part("/%61pi/v1/"), normalize_path_part("/api/v1"));
+        assert_eq!(normalize_path_part("/%41PI/%76%31"), normalize_path_part("/api/v1"));
+        assert_eq!(
+            normalize_path_part("/static/app%2Dbundle%2E1%5F0%7Emin.js"),
+            normalize_path_part("/static/app-bundle.1_0~min.js")
+        );
+        assert_eq!(normalize_path_part("/users/%34%32/profile"), "/users/{id}/profile");
+
+        // Endpoint locators built via path_template share the exact same Endpoint node_id.
+        let ep_encoded = format!("GET https://api.acme.test:443{}", path_template("/%61pi/v1"));
+        let ep_plain = format!("GET https://api.acme.test:443{}", path_template("/api/v1"));
+        assert_eq!(ep_encoded, ep_plain);
+        assert_eq!(node_id(NodeKind::Endpoint, &ep_encoded), node_id(NodeKind::Endpoint, &ep_plain));
+
+        // Reserved delimiters (%2F '/', %3F '?', %23 '#'), template braces (%7B '{', %7D '}'),
+        // and double-encoding (%2561) are NEVER decoded into structural characters.
+        assert_ne!(normalize_path_part("/%2f"), normalize_path_part("/"));
+        assert_eq!(normalize_path_part("/v1/%2f/admin"), "/v1/%2f/admin");
+        assert_ne!(normalize_path_part("/v1/%2f/admin"), normalize_path_part("/v1/admin"));
+        assert_eq!(normalize_path_part("/v1/%3f/x"), "/v1/%3f/x");
+        assert_eq!(normalize_path_part("/v1/%23/x"), "/v1/%23/x");
+        assert_eq!(normalize_path_part("/%7b"), "/%7b");
+        assert_ne!(normalize_path_part("/%7b"), normalize_path_part("/{"));
+        assert_eq!(normalize_path_part("/%7bid%7d"), "/%7bid%7d");
+        assert_ne!(normalize_path_part("/%7bid%7d"), normalize_path_part("/{id}"));
+        assert_eq!(normalize_path_part("/%2561pi"), "/%2561pi");
+        assert_ne!(normalize_path_part("/%2561pi"), normalize_path_part("/api"));
+
+        assert_eq!(
+            normalize_surface("GET https://api.acme.test/%61pi/v1"),
+            normalize_surface("GET https://api.acme.test/api/v1")
+        );
+        assert_ne!(
+            normalize_surface("GET https://api.acme.test/v1/%7bid%7d"),
+            normalize_surface("GET https://api.acme.test/v1/42")
+        );
+        assert_ne!(
+            normalize_surface("GET https://api.acme.test/v1/%2fadmin"),
+            normalize_surface("GET https://api.acme.test/v1/admin")
+        );
+
+        // TargetStore folds findings recorded against `/%61pi/v1` onto `/api/v1` Endpoint node,
+        // while keeping `/%2f` and `/%7b` surfaces separate.
+        let d = tempfile::tempdir().unwrap();
+        let s = store(&d);
+        let api_ep = format!("GET https://api.acme.test:443{}", path_template("/api/v1"));
+        let pct_slash_ep = format!("GET https://api.acme.test:443{}", path_template("/api/%2fv1"));
+        let pct_brace_ep = format!("GET https://api.acme.test:443{}", path_template("/api/%7bid%7d"));
+        s.append(
+            "acme",
+            vec![
+                seen(NodeKind::Endpoint, &api_ep, "m-1", 10),
+                seen(NodeKind::Endpoint, &pct_slash_ep, "m-1", 11),
+                seen(NodeKind::Endpoint, &pct_brace_ep, "m-1", 12),
+                GraphLine::SecurityFinding {
+                    id: "fn-pct".into(),
+                    mission: "m-2".into(),
+                    title: "SQLi on api v1".into(),
+                    vuln_class: "CWE-89".into(),
+                    surface: "GET https://api.acme.test/%61pi/%76%31".into(),
+                    param_or_sink: "q".into(),
+                    severity: "high".into(),
+                    confidence: "high".into(),
+                    at_ms: 20,
+                    prev: String::new(),
+                },
+            ],
+        )
+        .unwrap();
+        let nodes = s.nodes("acme").unwrap();
+        let by = |loc: &str| nodes.iter().find(|n| n.locator == loc).unwrap();
+        assert_eq!(by(&api_ep).status, NodeStatus::Finding);
+        assert_eq!(by(&pct_slash_ep).status, NodeStatus::Untested);
+        assert_eq!(by(&pct_brace_ep).status, NodeStatus::Untested);
+    }
+
+    #[test]
+    fn dead_end_lineage_and_disposition_control_hashes_are_backward_compatible() {
+        // Legacy JSON lines without new optional fields deserialize cleanly.
+        let old_dead_end = r#"{"op":"dead_end","mission":"m-0","surface":"https://api.acme.test/v1/old","summary":"404","at_ms":10,"prev":"0000"}"#;
+        let parsed_de: GraphLine = serde_json::from_str(old_dead_end).unwrap();
+        assert_eq!(
+            parsed_de,
+            GraphLine::DeadEnd {
+                mission: "m-0".into(),
+                surface: "https://api.acme.test/v1/old".into(),
+                summary: "404".into(),
+                parent_claim: None,
+                failed_assumption: None,
+                remaining_gap: None,
+                at_ms: 10,
+                prev: "0000".into(),
+            }
+        );
+        // Re-serializing with all new fields None omits them completely (hash-chain safe).
+        let reser_de = serde_json::to_string(&parsed_de).unwrap();
+        assert!(
+            !reser_de.contains("parent_claim")
+                && !reser_de.contains("failed_assumption")
+                && !reser_de.contains("remaining_gap")
+        );
+
+        let old_disp = r#"{"op":"disposition","mission":"m-0","surface":"https://api.acme.test/v1/login","risk_area":"sqli","disposition":"ruled_out","note":"bound params","at_ms":11,"prev":"0000"}"#;
+        let parsed_disp: GraphLine = serde_json::from_str(old_disp).unwrap();
+        assert_eq!(
+            parsed_disp,
+            GraphLine::Disposition {
+                mission: "m-0".into(),
+                surface: "https://api.acme.test/v1/login".into(),
+                risk_area: "sqli".into(),
+                disposition: "ruled_out".into(),
+                note: "bound params".into(),
+                control_sha256: None,
+                control_location: None,
+                at_ms: 11,
+                prev: "0000".into(),
+            }
+        );
+        let reser_disp = serde_json::to_string(&parsed_disp).unwrap();
+        assert!(!reser_disp.contains("control_sha256") && !reser_disp.contains("control_location"));
+
+        // Legacy TargetDeadEnd / TargetDisposition JSON without new fields also deserializes.
+        let old_tde: TargetDeadEnd = serde_json::from_str(
+            r#"{"mission":"m-0","surface":"https://api.acme.test/v1/old","summary":"404","at_ms":10}"#,
+        )
+        .unwrap();
+        assert_eq!((old_tde.parent_claim, old_tde.failed_assumption, old_tde.remaining_gap), (None, None, None));
+
+        let old_td: TargetDisposition = serde_json::from_str(
+            r#"{"mission":"m-0","surface":"https://api.acme.test/v1/login","risk_area":"sqli","disposition":"ruled_out","note":"ok","at_ms":11}"#,
+        )
+        .unwrap();
+        assert_eq!((old_td.control_sha256, old_td.control_location), (None, None));
+    }
+
+    #[test]
+    fn dead_ends_for_surface_and_dispositions_with_control_hash_filter_cleanly() {
+        let d = tempfile::tempdir().unwrap();
+        let s = store(&d);
+        let orders_ep = "GET https://api.acme.test:443/v1/orders/{id}";
+        let orders_id = node_id(NodeKind::Endpoint, orders_ep);
+        let sha_login = "a".repeat(64);
+        let sha_export = "b".repeat(64);
+
+        s.append(
+            "acme",
+            vec![
+                seen(NodeKind::Endpoint, orders_ep, "m-1", 10),
+                GraphLine::DeadEnd {
+                    mission: "m-1".into(),
+                    surface: "https://api.acme.test".into(),
+                    summary: "Host WAF strips X-Forwarded-For".into(),
+                    parent_claim: Some("c1".into()),
+                    failed_assumption: Some("Proxy trusted client XFF".into()),
+                    remaining_gap: Some("Check alternate hop headers".into()),
+                    at_ms: 100,
+                    prev: String::new(),
+                },
+                GraphLine::DeadEnd {
+                    mission: "m-1".into(),
+                    surface: "GET https://api.acme.test/v1/orders/42".into(),
+                    summary: "Direct IDOR returns 403 for user_b".into(),
+                    parent_claim: Some("c2".into()),
+                    failed_assumption: Some("Missing owner check on GET".into()),
+                    remaining_gap: Some("Test batch endpoint /v1/orders/bulk".into()),
+                    at_ms: 200,
+                    prev: String::new(),
+                },
+                GraphLine::DeadEnd {
+                    mission: "m-1".into(),
+                    surface: "https://api.acme.test/v1/auth/login".into(),
+                    summary: "Rate limiter active".into(),
+                    parent_claim: None,
+                    failed_assumption: None,
+                    remaining_gap: None,
+                    at_ms: 150,
+                    prev: String::new(),
+                },
+                GraphLine::DeadEnd {
+                    mission: "m-1".into(),
+                    surface: "https://api.acme.test/v10/orders/42".into(),
+                    summary: "Unrelated v10 endpoint".into(),
+                    parent_claim: None,
+                    failed_assumption: None,
+                    remaining_gap: None,
+                    at_ms: 160,
+                    prev: String::new(),
+                },
+                GraphLine::Disposition {
+                    mission: "m-1".into(),
+                    surface: "https://api.acme.test/v1/auth/login".into(),
+                    risk_area: "sqli".into(),
+                    disposition: "ruled_out".into(),
+                    note: "sqlx query".into(),
+                    control_sha256: Some(sha_login.clone()),
+                    control_location: Some("src/auth/login.rs:42".into()),
+                    at_ms: 300,
+                    prev: String::new(),
+                },
+                GraphLine::Disposition {
+                    mission: "m-1".into(),
+                    surface: "https://api.acme.test/v1/export".into(),
+                    risk_area: "ssrf".into(),
+                    disposition: "ruled_out".into(),
+                    note: "allowlisted host".into(),
+                    control_sha256: Some(sha_export.clone()),
+                    control_location: Some("src/export.rs:10-25".into()),
+                    at_ms: 310,
+                    prev: String::new(),
+                },
+                GraphLine::Disposition {
+                    mission: "m-1".into(),
+                    surface: "https://api.acme.test/v1/orders/42".into(),
+                    risk_area: "xss".into(),
+                    disposition: "ruled_out".into(),
+                    note: "json only".into(),
+                    control_sha256: None,
+                    control_location: None,
+                    at_ms: 320,
+                    prev: String::new(),
+                },
+            ],
+        )
+        .unwrap();
+
+        assert!(s.verify("acme").unwrap());
+
+        // Exact + host-ancestor match via endpoint URL (and different numeric ID).
+        let orders_de = s.dead_ends_for_surface("acme", "https://api.acme.test/v1/orders/999").unwrap();
+        assert_eq!(orders_de.len(), 2, "{orders_de:?}");
+        assert_eq!(orders_de[0].summary, "Direct IDOR returns 403 for user_b");
+        assert_eq!(orders_de[0].parent_claim.as_deref(), Some("c2"));
+        assert_eq!(orders_de[0].failed_assumption.as_deref(), Some("Missing owner check on GET"));
+        assert_eq!(orders_de[0].remaining_gap.as_deref(), Some("Test batch endpoint /v1/orders/bulk"));
+        assert_eq!(orders_de[1].summary, "Host WAF strips X-Forwarded-For");
+
+        // Asset ID resolves through NodeSeen to the same endpoint!
+        let by_asset_id = s.dead_ends_for_surface("acme", &orders_id).unwrap();
+        assert_eq!(by_asset_id, orders_de);
+
+        // Path prefix `/v1` matches `/v1/orders/{id}` and `/v1/auth/login`, NOT `/v10/orders/{id}`!
+        let v1_de = s.dead_ends_for_surface("acme", "https://api.acme.test/v1").unwrap();
+        let v1_summaries: Vec<&str> = v1_de.iter().map(|x| x.summary.as_str()).collect();
+        assert!(v1_summaries.contains(&"Direct IDOR returns 403 for user_b"));
+        assert!(v1_summaries.contains(&"Rate limiter active"));
+        assert!(v1_summaries.contains(&"Host WAF strips X-Forwarded-For"));
+        assert!(!v1_summaries.contains(&"Unrelated v10 endpoint"));
+
+        // Lookalike host never matches.
+        assert!(!surface_matches("api.acme.test", "api.acme.test.evil.com/v1/orders"));
+        assert!(!surface_matches("src/auth", "src/authz/login.rs"));
+        assert!(surface_matches("src/auth", "src/auth/login.rs"));
+        assert!(s.dead_ends_for_surface("acme", "   ").unwrap().is_empty());
+
+        // Dispositions for surface.
+        let login_disp = s.dispositions_for_surface("acme", "POST https://api.acme.test/v1/auth/login").unwrap();
+        assert_eq!(login_disp.len(), 1);
+        assert_eq!(login_disp[0].control_sha256.as_deref(), Some(sha_login.as_str()));
+        assert_eq!(login_disp[0].control_location.as_deref(), Some("src/auth/login.rs:42"));
+
+        // Dispositions with control hash lists only the two anchored entries.
+        let hashed = s.dispositions_with_control_hash("acme").unwrap();
+        assert_eq!(hashed.len(), 2);
+        assert_eq!(hashed[0].risk_area, "ssrf");
+        assert_eq!(hashed[1].risk_area, "sqli");
+
+        // Superseding a hashed disposition with a newer unhashed disposition removes it from hashed list.
+        s.append(
+            "acme",
+            vec![GraphLine::Disposition {
+                mission: "m-2".into(),
+                surface: "https://api.acme.test/v1/export".into(),
+                risk_area: "ssrf".into(),
+                disposition: "needs_follow_up".into(),
+                note: "control file changed, re-testing".into(),
+                control_sha256: None,
+                control_location: None,
+                at_ms: 400,
+                prev: String::new(),
+            }],
+        )
+        .unwrap();
+        let hashed_after = s.dispositions_with_control_hash("acme").unwrap();
+        assert_eq!(hashed_after.len(), 1);
+        assert_eq!(hashed_after[0].risk_area, "sqli");
     }
 }

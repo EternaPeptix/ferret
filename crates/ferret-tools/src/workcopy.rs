@@ -9,10 +9,10 @@
 //! `.git` included, so that what ran in the workspace runs in the copy without a rebuild or a
 //! download — but for `<source>/.ferret` (harness state and oracle secrets), and for what is neither a
 //! file, a directory nor a symbolic link. Files are copied from the open file, which is cloned
-//! (`fclonefileat`: no bytes are duplicated) where the file system can, as APFS does, and otherwise copied; their permission bits and
-//! modification times are kept. A symbolic link is made again with the same target text and never
-//! followed. An entry that cannot be read, or whose name is not UTF-8, is left out and counted
-//! (`Made::skipped`). Each file is opened (a regular file only, never blocking) and `readable` judges the
+//! (`fclonefileat` on macOS, `ioctl(FICLONE)` on Linux: no bytes are duplicated) where the file system
+//! can, as APFS, Btrfs and XFS do, and otherwise copied; their permission bits and modification times
+//! are kept. A symbolic link is made again with the same target text and never followed. An entry that
+//! cannot be read, or whose name is not UTF-8, is left out and counted (`Made::skipped`). Each file is opened (a regular file only, never blocking) and `readable` judges the
 //! real path of what was opened, so a file that was swapped for a link to what the session may not read
 //! (the ferret home, a credential store) after it was listed is left out and counted, never copied; the
 //! bytes are cloned or copied from the open file, not from its path.
@@ -29,10 +29,10 @@
 //! more than `limits.max_bytes` bytes of file content (0 = no limit), and nothing is copied. The
 //! limit on bytes is there for file systems where a copy duplicates them. Where files are cloned it
 //! does not apply: that is found out by cloning one file of the tree to a path beside where the copy
-//! will be (macOS `clonefile`; the probe is named for the copy, so copies made at the same time do
-//! not share it, and is removed again), and `Made::cloned` says how it came out. Elsewhere, and when
-//! the probe fails for any reason, the limit holds. A copy that fails part-way removes what it made.
-//! All refusals are sentences for the model.
+//! will be (macOS `clonefile`, Linux `ioctl(FICLONE)`; the probe is named for the copy, so copies made
+//! at the same time do not share it, and is removed again), and `Made::cloned` says how it came out.
+//! Elsewhere, and when the probe fails for any reason, the limit holds. A copy that fails part-way
+//! removes what it made. All refusals are sentences for the model.
 //!
 //! ## The manifest
 //! `Made::manifest` records what the copy was made from: for every file and link that Git would
@@ -96,9 +96,9 @@
 //! - a file is made beside its place under a fresh name that nothing may hold yet (exclusive create, no link
 //!   followed), from the copy's file opened and judged by `readable` as in `make` (a file that is refused
 //!   fails the adoption as `AdoptError::Io`, and what it names is not copied): on macOS cloned from that open
-//!   file into the open directory (`fclonefileat`), otherwise its bytes copied from it. The new file is opened
-//!   without following a link and given the copy's permission bits and modification time through that
-//!   descriptor (`fchmod`, `futimens`), synced, and renamed over its place within the open directory
+//!   file into the open directory (`fclonefileat`), on Linux reflinked via `ioctl(FICLONE)`, otherwise its
+//!   bytes copied from it. The new file is opened without following a link and given the copy's permission
+//!   bits and modification time through that descriptor (`fchmod`, `futimens`), synced, and renamed over its place within the open directory
 //!   (`renameat`). A link is made beside its place (`symlinkat`) and renamed the same way. Whatever fails
 //!   after the new entry was made removes it again (`unlinkat`). A command may have moved the open directory
 //!   meanwhile, to anywhere the sandbox let it: the entry goes with it, so once it is in place the real path
@@ -420,7 +420,30 @@ fn clones_to(sample: &Path, probe: &Path) -> bool {
     cloned
 }
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(target_os = "linux")]
+fn clones_to(sample: &Path, probe: &Path) -> bool {
+    use std::os::unix::fs::OpenOptionsExt;
+    // One left by a run that was killed would make create_new fail.
+    let _ = std::fs::remove_file(probe);
+    let Ok(src) = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_NOCTTY)
+        .open(sample)
+    else {
+        return false;
+    };
+    let Ok(dst) = std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(probe) else {
+        return false;
+    };
+    // SAFETY: `dst` and `src` are open file descriptors that live for the call; FICLONE clones file
+    // extents and has no userspace memory effects.
+    let cloned = unsafe { libc::ioctl(dst.as_raw_fd(), libc::FICLONE, src.as_raw_fd()) } == 0;
+    drop(dst);
+    let _ = std::fs::remove_file(probe);
+    cloned
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
 fn clones_to(_sample: &Path, _probe: &Path) -> bool {
     false
 }
@@ -487,15 +510,28 @@ fn same_bytes(a: &Path, b: &Path, readable: Readable<'_>) -> bool {
     }
 }
 
+fn finish_opened_copy(
+    file: &mut File,
+    out: &mut File,
+    perms: std::fs::Permissions,
+    try_reflink: impl FnOnce(&File, &File) -> bool,
+) -> Result<(), NotOpened> {
+    if !try_reflink(file, out) {
+        std::io::copy(file, out).map_err(NotOpened::Io)?;
+    }
+    out.set_permissions(perms).map_err(NotOpened::Io)?;
+    Ok(())
+}
+
 /// Copy the regular file at `from` to the new file `to`, with its permission bits. `from` is opened first
 /// and `readable` judges the real path of what was opened; the bytes come from that open file (cloned where the
-/// file system can, as APFS does), never from the path again, so a link swapped in meanwhile leads nowhere.
+/// file system can, via `fclonefileat` on macOS or `FICLONE` on Linux), never from the path again, so a link
+/// swapped in meanwhile leads nowhere.
 fn copy_file(from: &Path, to: &Path, readable: Readable<'_>) -> Result<(), NotOpened> {
     use std::os::unix::fs::OpenOptionsExt;
     let (mut file, meta) = open_readable(from, readable)?;
     #[cfg(target_os = "macos")]
     {
-        use std::os::fd::AsRawFd;
         if let Ok(dest) = std::ffi::CString::new(to.as_os_str().as_bytes()) {
             // SAFETY: `file` is open for the call, `dest` is a NUL-terminated path that lives for it, and
             // fclonefileat(2) has no other memory effects.
@@ -507,9 +543,15 @@ fn copy_file(from: &Path, to: &Path, readable: Readable<'_>) -> Result<(), NotOp
     }
     let mut out =
         std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(to).map_err(NotOpened::Io)?;
-    std::io::copy(&mut file, &mut out).map_err(NotOpened::Io)?;
-    out.set_permissions(meta.permissions()).map_err(NotOpened::Io)?;
-    Ok(())
+    #[cfg(target_os = "linux")]
+    let try_reflink = |src: &File, dst: &File| {
+        // SAFETY: `dst` and `src` are open descriptors that live for the call; FICLONE clones extents
+        // from `src` into `dst` and has no userspace memory effects.
+        unsafe { libc::ioctl(dst.as_raw_fd(), libc::FICLONE, src.as_raw_fd()) == 0 }
+    };
+    #[cfg(not(target_os = "linux"))]
+    let try_reflink = |_src: &File, _dst: &File| false;
+    finish_opened_copy(&mut file, &mut out, meta.permissions(), try_reflink)
 }
 
 struct Copier<'a> {
@@ -669,7 +711,7 @@ pub fn make(source: &Path, dest: &Path, limits: &Limits, readable: Readable<'_>)
         (Some(probe), Some(sample)) => clones_to(&sample, &probe),
         _ => false,
     };
-    let measured = Limits { max_files: limits.max_files, max_bytes: if cloned { 0 } else { limits.max_bytes } };
+    let measured = effective_limits(limits, cloned);
     let (mut files, mut bytes) = (0u64, 0u64);
     measure(source, true, &measured, &mut files, &mut bytes)?;
     std::fs::create_dir(dest).map_err(failed)?;
@@ -817,10 +859,15 @@ fn set_mtime_fd(file: &File, s: &Stamp) -> std::io::Result<()> {
     }
 }
 
+fn effective_limits(limits: &Limits, cloned: bool) -> Limits {
+    Limits { max_files: limits.max_files, max_bytes: if cloned { 0 } else { limits.max_bytes } }
+}
+
 /// Make the file `tmp` in the open directory `dir` from the open file `from`, which has `mode`, and open
 /// it without following a link. Nothing may exist under `tmp` (the call fails if it does). On macOS the file
-/// is cloned where the file system can and the owner can read and write the clone; otherwise a file made
-/// private (0600) gets the bytes. `Err((_, false))`: nothing was made; `Err((_, true))`: `tmp` exists.
+/// is cloned where the file system can and the owner can read and write the clone; on Linux extents are
+/// reflinked via `FICLONE` when supported; otherwise a private (0600) file gets the bytes via `io::copy`.
+/// `Err((_, false))`: nothing was made; `Err((_, true))`: `tmp` exists.
 fn make_file_in(dir: &File, tmp: &OsStr, from: &mut File, mode: u32) -> Result<File, (std::io::Error, bool)> {
     #[cfg(target_os = "macos")]
     if mode & 0o600 == 0o600 && crate::fstools::clone_at(from, dir, tmp).is_ok() {
@@ -839,7 +886,16 @@ fn make_file_in(dir: &File, tmp: &OsStr, from: &mut File, mode: u32) -> Result<F
     #[cfg(not(target_os = "macos"))]
     let _ = mode;
     let mut out = create_new_at(dir, tmp, 0o600).map_err(|e| (e, false))?;
-    std::io::copy(from, &mut out).map_err(|e| (e, true))?;
+    #[cfg(target_os = "linux")]
+    let cloned = {
+        // SAFETY: `out` and `from` are open descriptors that live for the call.
+        unsafe { libc::ioctl(out.as_raw_fd(), libc::FICLONE, from.as_raw_fd()) == 0 }
+    };
+    #[cfg(not(target_os = "linux"))]
+    let cloned = false;
+    if !cloned {
+        std::io::copy(from, &mut out).map_err(|e| (e, true))?;
+    }
     Ok(out)
 }
 
@@ -1872,5 +1928,34 @@ mod tests {
             assert_eq!(listing(&r.outside), before, "run {runs} wrote outside the workspace");
             runs += 1;
         }
+    }
+
+    #[test]
+    fn reflink_and_fallback_copy_preserve_permissions_and_lift_byte_cap() {
+        use std::os::unix::fs::OpenOptionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let src_path = dir.path().join("script.sh");
+        fs::write(&src_path, "#!/bin/sh\necho ok\n").unwrap();
+        fs::set_permissions(&src_path, fs::Permissions::from_mode(0o755)).unwrap();
+
+        // Fallback path (`try_reflink` returns false): copies bytes via io::copy and sets permissions.
+        let (mut src, meta) = open_readable(&src_path, &allow).unwrap();
+        let dst_fallback = dir.path().join("fallback.sh");
+        let mut out = fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&dst_fallback).unwrap();
+        finish_opened_copy(&mut src, &mut out, meta.permissions(), |_, _| false).unwrap();
+        assert_eq!(fs::read_to_string(&dst_fallback).unwrap(), "#!/bin/sh\necho ok\n");
+        assert_eq!(fs::metadata(&dst_fallback).unwrap().permissions().mode() & 0o777, 0o755);
+
+        // Reflink-succeeded path (`try_reflink` returns true): skips io::copy and still applies permissions.
+        let (mut src2, meta2) = open_readable(&src_path, &allow).unwrap();
+        let dst_cloned = dir.path().join("cloned.sh");
+        let mut out2 = fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&dst_cloned).unwrap();
+        finish_opened_copy(&mut src2, &mut out2, meta2.permissions(), |_, _| true).unwrap();
+        assert_eq!(fs::metadata(&dst_cloned).unwrap().permissions().mode() & 0o777, 0o755);
+
+        // `cloned == true` lifts `max_bytes` while keeping `max_files`.
+        let tight = Limits { max_files: 500, max_bytes: 2 * 1024 * 1024 };
+        assert_eq!(effective_limits(&tight, true), Limits { max_files: 500, max_bytes: 0 });
+        assert_eq!(effective_limits(&tight, false), tight);
     }
 }

@@ -100,7 +100,10 @@ On macOS, with `[sandbox] mode = "seatbelt"` (the default), commands run under `
   port, the model endpoints of the configuration, the Signal bridge's `signal-cli` and the mail inbox's IMAP server
   (when enabled), the box's Docker host and `network.infrastructure` (`deny infrastructure: …` in the audit file),
   by name and by the addresses the daemon resolves for the named
-  entries and for this machine, and the sandbox refuses those loopback ports directly (also under `loopback_all`) and
+  entries and for this machine; this one list is in every session's policy and is also the proxy's own floor, asked
+  before any policy for every credential (command, tool, reference), so a policy that reaches loopback or a LAN
+  (`open`, `allow_private`, a literal grant) still never reaches `ferretd` or a model server, and a model reload that
+  adds an endpoint cuts open connections to it at once. The sandbox refuses those loopback ports directly (also under `loopback_all`) and
   hides those services' files from commands and file tools (`mail.password_file`, `mail.maildir_path` and signal-cli's
   account store, wherever they lie);
   `ferret scope revoke` takes a grant back for good, or carves any other host, address or block out of what the
@@ -152,6 +155,40 @@ On macOS, with `[sandbox] mode = "seatbelt"` (the default), commands run under `
   outside the sandbox that way.
 - **Signals** can reach only processes inside the sandbox.
 - Environment variables whose names look like secrets are not passed to commands.
+- **Python import and bytecode hardening.** Both local sandboxed commands and `[box]` `box_exec` commands
+  always receive `PYTHONSAFEPATH=1` and `PYTHONDONTWRITEBYTECODE=1` (overriding any host value), preventing
+  implicit CWD module or untrusted `__pycache__` shadowing when inspecting target directories. Python reads
+  `PYTHONSAFEPATH` from 3.11 on: an older `python3` (macOS's command line tools ship 3.9) still imports a module
+  from the current directory.
+- **Zero-network `bash {offline: true}` (alias `no_network`).** Unpacking, disassembling, or inspecting
+  hostile target artifacts can pass `offline: true` to `bash`. The command runs in a strictly zero-network
+  sandbox (`Sandbox::offline()`) that omits all proxy environment variables (`HTTP_PROXY`, `HTTPS_PROXY`,
+  `ALL_PROXY`, `NO_PROXY`, `FTP_PROXY`, `SOCKS_PROXY`, `FERRET_PROXY*`) and denies **all** network access —
+  including the session's own loopback egress proxy port, Unix sockets, binds, and macOS URL-fetching
+  services (`trustd`, `ocspd`, `nsurlsessiond`, WebKit) under Seatbelt, or `--unshare-all` + seccomp socket
+  denial under Bubblewrap — defeating even in-scope C2 callbacks. The fetch services stay denied even with
+  `sandbox.allow_fetch_services`; the sandbox identity and the process limit are kept, so the census still finds
+  what an offline command leaves running. `offline: true` fails closed when
+  `[sandbox] mode = "none"` or on remote `box_exec` launches.
+- **Foreground orphan-process reaping.** When a foreground `bash` command exits, any detached child
+  processes still alive in its process group after `GROUP_SETTLE` (200 ms) are forcibly reaped with
+  `SIGKILL` to `-pgid` (`Running::reap_strays`) rather than promoted to background jobs, setting
+  `stray_reaped` (`META_STRAY_REAPED`) and `stray_reaped_count` (`META_STRAY_REAPED_COUNT`) in tool
+  metadata. Intentional `background: true` jobs and foreground-timeout promotions are unaffected. The reaping
+  signal, like the memory watchdog's stop (`FERRET_MAX_MEMORY_BYTES`: a command or job whose process group's resident
+  memory passes it is stopped), goes only to a process group confirmed to be the command's own.
+- **Hostile-artifact execution guards and cross-worker OPSEC alerts.** Offensive packs (`vr`, `webapp`,
+  `redteam`, `ctf`; never `core`) enforce `command_guard` rules (`META_OPSEC_GUARD` / `META_OPSEC_REASON`)
+  blocking high-risk counter-exploitation footguns — `unsafe_deserialization` (`pickle`/`cPickle`/`_pickle`/
+  `marshal`/`shelve`), `unsafe_yaml` (`yaml.load`/`unsafe_load` without a safe loader), `git_dumper`, and
+  `pipe_to_shell` (`curl`/`wget` piped to a shell/interpreter, process substitution, or `eval`) — while
+  directing the model to safe static alternatives (`python3 -m pickletools`, `yaml.safe_load`, manual
+  fetch + `bash {offline: true}`). Whenever a worker triggers an OPSEC `command_guard` block, has a
+  foreground stray process reaped, or hits 3 denied out-of-scope egress proxy connections
+  (`OPSEC_NET_DENIAL_THRESHOLD = 3`), the runtime broadcasts a deduplicated, secret-scrubbed,
+  `tagsafe`-escaped `<harness kind="opsec_alert">` (`NoteKind::OpsecAlert`) advisory to active sibling
+  workers (appended trailing so prompt prefix caching stays intact) and records a `LedgerOp::Decision`
+  for the lead.
 
 Commands run with your user id. The sandbox is the only barrier between them and everything your user
 can read.
@@ -301,8 +338,10 @@ These are the places where ferret does less than the text above might suggest.
   daemon is restarted. Do not export secrets in the shell you start ferret from, and do not pass secrets to
   commands on their command lines.
 - **A process that leaves its command's process group is not tracked by the job table, but the census finds it.**
-  After `setsid`, `daemon()`, `redis-server --daemonize yes` or `tmux new -d`, `job_kill`, stop, the end of the
-  session and daemon shutdown do not stop it, although it stays under the seatbelt profile. Every 60 s the daemon
+  Detached children that stay in a foreground command's process group are forcibly reaped on command exit (`SIGKILL`
+  to `-pgid`, sent only to a group confirmed to be the command's, as every signal of the job table is), but
+  after `setsid`, `daemon()`, `redis-server --daemonize yes` or `tmux new -d`, `job_kill`, stop, the end of the
+  session and daemon shutdown do not stop it, although it stays under the sandbox profile. Every 60 s the daemon
   finds each session's processes by that profile (whatever they did to their process group and environment) with
   the TCP sockets they listen on (`GET /api/census`), warns once about what an ended or stopped session left running
   (however long it had been running), and `POST /api/sessions/{id}/census/kill` stops them (whole process groups at once, so a

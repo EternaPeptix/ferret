@@ -112,9 +112,215 @@ pub fn repeated_cut(n: u32) -> String {
     format!("The model's replies made no progress {n} times in a row; the last one reached the output limit without completing a tool call.")
 }
 
+/// Character threshold above which `output_cut_detail` names the largest string argument in an
+/// incomplete tool call so the model shortens that culprit field on retry.
+pub const OUTPUT_CUT_CULPRIT_CHARS: usize = 2_000;
+/// Most recent `Exec`/`Read` stored outputs listed in [`child_salvage_section`].
+pub const SALVAGE_OUTPUTS_MAX: usize = 8;
+const SALVAGE_TARGET_CHARS: usize = 120;
+
+/// Scan a (possibly truncated) JSON object and return `(field_name, char_count)` for the largest
+/// string value encountered at any object/array nesting depth (`<= 24`). Pure over `Chars`, so
+/// mid-token/mid-escape truncation at `FinishReason::Length` never panics or mis-slices UTF-8.
+pub fn largest_json_string_field(raw: &str) -> Option<(String, usize)> {
+    enum Frame {
+        ObjKey,
+        ObjAfterVal,
+        ArrElem(String),
+        ArrAfterVal(String),
+    }
+
+    let skip_ws = |chars: &mut std::iter::Peekable<std::str::Chars<'_>>| {
+        while chars.peek().is_some_and(char::is_ascii_whitespace) {
+            chars.next();
+        }
+    };
+    let scan_str = |chars: &mut std::iter::Peekable<std::str::Chars<'_>>, cap_max: usize| -> (String, usize, bool) {
+        let mut cap = String::new();
+        let mut count = 0usize;
+        while let Some(ch) = chars.next() {
+            if ch == '"' {
+                return (cap, count, true);
+            }
+            let decoded = if ch == '\\' {
+                match chars.next() {
+                    None => break,
+                    Some('u') => {
+                        let mut hex = 0u32;
+                        let mut got = 0usize;
+                        for _ in 0..4 {
+                            match chars.peek().and_then(|c| c.to_digit(16)) {
+                                Some(d) => {
+                                    chars.next();
+                                    hex = (hex << 4) | d;
+                                    got += 1;
+                                }
+                                None => break,
+                            }
+                        }
+                        if got == 4 {
+                            char::from_u32(hex).unwrap_or('\u{FFFD}')
+                        } else {
+                            '?'
+                        }
+                    }
+                    Some('n') => '\n',
+                    Some('r') => '\r',
+                    Some('t') => '\t',
+                    Some(other) => other,
+                }
+            } else {
+                ch
+            };
+            if count < cap_max {
+                cap.push(decoded);
+            }
+            count = count.saturating_add(1);
+        }
+        (cap, count, false)
+    };
+    let skip_scalar = |chars: &mut std::iter::Peekable<std::str::Chars<'_>>| {
+        while let Some(&c) = chars.peek() {
+            if c.is_ascii_whitespace() || matches!(c, ',' | '}' | ']') {
+                break;
+            }
+            chars.next();
+        }
+    };
+
+    let mut chars = raw.chars().peekable();
+    skip_ws(&mut chars);
+    if chars.next() != Some('{') {
+        return None;
+    }
+    let mut stack: Vec<Frame> = vec![Frame::ObjKey];
+    let mut best: Option<(String, usize)> = None;
+    let mut record = |name: String, len: usize| {
+        if !name.is_empty() && best.as_ref().is_none_or(|(_, b)| len > *b) {
+            best = Some((name, len));
+        }
+    };
+
+    while let Some(frame) = stack.pop() {
+        if stack.len() > 24 {
+            break;
+        }
+        skip_ws(&mut chars);
+        match frame {
+            Frame::ObjKey => match chars.peek().copied() {
+                None => break,
+                Some('}') => {
+                    chars.next();
+                }
+                Some('"') => {
+                    chars.next();
+                    let (key, _, closed_key) = scan_str(&mut chars, 80);
+                    if !closed_key {
+                        break;
+                    }
+                    skip_ws(&mut chars);
+                    if chars.next() != Some(':') {
+                        break;
+                    }
+                    skip_ws(&mut chars);
+                    match chars.peek().copied() {
+                        None => break,
+                        Some('"') => {
+                            chars.next();
+                            let (_, len, closed_val) = scan_str(&mut chars, 0);
+                            record(key, len);
+                            if !closed_val {
+                                break;
+                            }
+                            stack.push(Frame::ObjAfterVal);
+                        }
+                        Some('{') => {
+                            chars.next();
+                            stack.push(Frame::ObjAfterVal);
+                            stack.push(Frame::ObjKey);
+                        }
+                        Some('[') => {
+                            chars.next();
+                            stack.push(Frame::ObjAfterVal);
+                            stack.push(Frame::ArrElem(format!("{key}[]")));
+                        }
+                        Some(_) => {
+                            skip_scalar(&mut chars);
+                            stack.push(Frame::ObjAfterVal);
+                        }
+                    }
+                }
+                Some(_) => break,
+            },
+            Frame::ObjAfterVal => match chars.peek().copied() {
+                Some(',') => {
+                    chars.next();
+                    stack.push(Frame::ObjKey);
+                }
+                Some('}') => {
+                    chars.next();
+                }
+                _ => break,
+            },
+            Frame::ArrElem(label) => match chars.peek().copied() {
+                None => break,
+                Some(']') => {
+                    chars.next();
+                }
+                Some('"') => {
+                    chars.next();
+                    let (_, len, closed_val) = scan_str(&mut chars, 0);
+                    record(label.clone(), len);
+                    if !closed_val {
+                        break;
+                    }
+                    stack.push(Frame::ArrAfterVal(label));
+                }
+                Some('{') => {
+                    chars.next();
+                    stack.push(Frame::ArrAfterVal(label));
+                    stack.push(Frame::ObjKey);
+                }
+                Some('[') => {
+                    chars.next();
+                    stack.push(Frame::ArrAfterVal(label.clone()));
+                    stack.push(Frame::ArrElem(label));
+                }
+                Some(_) => {
+                    skip_scalar(&mut chars);
+                    stack.push(Frame::ArrAfterVal(label));
+                }
+            },
+            Frame::ArrAfterVal(label) => match chars.peek().copied() {
+                Some(',') => {
+                    chars.next();
+                    stack.push(Frame::ArrElem(label));
+                }
+                Some(']') => {
+                    chars.next();
+                }
+                _ => break,
+            },
+        }
+    }
+    best
+}
+
 /// The reply reached the output limit. `dropped_call` names the tool whose call was cut off, if any;
 /// `ran` is how many complete calls of the same reply were run.
 pub fn output_cut(completion_tokens: u64, dropped_call: Option<&str>, ran: usize) -> String {
+    output_cut_detail(completion_tokens, dropped_call, None, ran, true)
+}
+
+/// Culprit-aware variant of [`output_cut`]: inspects `dropped_arguments` for the largest string
+/// field (`> 2,000` characters) and mentions `write`/`edit` only when `has_write_edit` is true.
+pub fn output_cut_detail(
+    completion_tokens: u64,
+    dropped_call: Option<&str>,
+    dropped_arguments: Option<&str>,
+    ran: usize,
+    has_write_edit: bool,
+) -> String {
     let mut out = format!("Your reply reached the output limit ({completion_tokens} tokens) and was cut off there.");
     let dropped_call = dropped_call.map(shown_name);
     match (dropped_call.as_deref(), ran) {
@@ -128,9 +334,23 @@ pub fn output_cut(completion_tokens: u64, dropped_call: Option<&str>, ran: usize
         (None, 0) => {}
         (None, n) => out.push_str(&format!(" Its {n} tool call{} ran.", if n == 1 { "" } else { "s" })),
     }
-    out.push_str(
-        " Emit one short complete tool call first, with no prose body. Make the call again in a shorter form: write long content to a file in several `write`/`edit` calls rather than in one, and keep explanations out of the reply.",
-    );
+    if let Some((key, chars)) =
+        dropped_arguments.and_then(largest_json_string_field).filter(|(_, n)| *n > OUTPUT_CUT_CULPRIT_CHARS)
+    {
+        let key = shown_name(&key).replace('`', "'");
+        out.push_str(&format!(
+            " Argument `{key}` alone was {chars} characters; shorten it to the decisive facts instead of resending the same text."
+        ));
+    }
+    if has_write_edit {
+        out.push_str(
+            " Emit one short complete tool call first, with no prose body. Make the call again in a shorter form: write long content to a file in several `write`/`edit` calls rather than in one, and keep explanations out of the reply.",
+        );
+    } else {
+        out.push_str(
+            " Emit one short complete tool call first, with no prose body. Make the call again in a shorter form: keep field values concise rather than pasting long prose, and keep explanations out of the reply.",
+        );
+    }
     out
 }
 
@@ -177,6 +397,24 @@ pub fn evidence_not_a_run(grade: EvidenceGrade, tool: &str) -> Option<String> {
 /// A message from the parent agent to a running child.
 pub fn agent_message(text: &str) -> String {
     format!("Message from the agent that assigned this work:\n{text}")
+}
+
+/// Cross-worker OPSEC advisory broadcast to active sibling workers when another worker hits a
+/// high-signal counter-exploitation / honeypot trap indicator.
+/// `detail` should already be secret-scrubbed; untrusted content is also passed through
+/// `tagsafe::sanitize_untrusted_output` and `tagsafe::quote_lines`.
+pub fn opsec_alert(trigger: &str, source_session: &str, detail: &str) -> String {
+    let trigger = ferret_core::tagsafe::sanitize_untrusted_output(trigger.trim());
+    let source = ferret_core::tagsafe::sanitize_untrusted_output(source_session.trim());
+    let detail = ferret_core::tagsafe::sanitize_untrusted_output(detail.trim());
+    let detail_block = if detail.is_empty() {
+        String::new()
+    } else {
+        format!("\nDetail:\n{}", ferret_core::tagsafe::quote_lines(&detail))
+    };
+    format!(
+        "OPSEC alert ({trigger}) from sibling worker {source}: target artifacts may be booby-trapped or contain a counter-exploitation trap.{detail_block}\nAction: inspect downloaded repos, archives, serialized blobs, and target-hosted scripts statically first; if execution is strictly necessary, isolate it with `bash {{offline: true}}` or a disposable `[box]`."
+    )
 }
 
 /// The question an `ask_for` records and shows the operator. `label` is the kind's wording ("more budget").
@@ -637,11 +875,240 @@ fn append_last_reply(out: &mut String, last_reply: &str) {
     }
 }
 
+fn is_prefixed_digits(tok: &str, prefix: &str) -> bool {
+    tok.strip_prefix(prefix)
+        .is_some_and(|rest| !rest.is_empty() && rest.len() <= 6 && rest.bytes().all(|b| b.is_ascii_digit()))
+}
+
+fn is_prefixed_hex(tok: &str, prefix: &str) -> bool {
+    tok.strip_prefix(prefix)
+        .is_some_and(|rest| (6..=32).contains(&rest.len()) && rest.bytes().all(|b| b.is_ascii_hexdigit()))
+}
+
+fn push_unique_id(list: &mut Vec<String>, id: &str) {
+    if !id.is_empty() && !list.iter().any(|x| x == id) {
+        list.push(id.to_string());
+    }
+}
+
+fn lines_from_shown_or_header(meta: &serde_json::Map<String, serde_json::Value>, text: &str) -> Option<u64> {
+    if let Some(arr) = meta.get(ferret_core::event::META_SHOWN).and_then(serde_json::Value::as_array) {
+        let max_end = arr
+            .iter()
+            .filter_map(|pair| pair.as_array().and_then(|p| p.get(1)).and_then(serde_json::Value::as_u64))
+            .max();
+        if max_end.is_some() {
+            return max_end;
+        }
+    }
+    let header = text.lines().next().unwrap_or("");
+    for part in header.trim_matches(['[', ']']).split('|') {
+        if let Some(num) = part.trim().strip_suffix(" lines").or_else(|| part.trim().strip_suffix(" line")) {
+            if let Ok(n) = num.trim().parse::<u64>() {
+                return Some(n);
+            }
+        }
+    }
+    None
+}
+
+/// Deterministic harness-authored partial-work summary extracted from an incomplete child session's
+/// own log (`BudgetExhausted`, `Stopped`, `Failed`). Reports ledger IDs written by this child
+/// (`c*`, `e*`, `fn-*`, `cov-*`) and the last [`SALVAGE_OUTPUTS_MAX`] `Exec`/`Read` `out:` handles
+/// with command/path, exit code or status, and line count. Returns `None` when nothing was recorded.
+pub fn child_salvage_section(records: &[ferret_core::event::Record]) -> Option<String> {
+    use ferret_core::event::{
+        Event, ToolCall, ToolClass, ToolStatus, META_EXIT_CODE, META_OF_BLOB, META_PATH, META_SIGNAL,
+    };
+    use std::collections::HashMap;
+
+    struct Obs {
+        handle: String,
+        tool: String,
+        outcome: String,
+        lines: Option<u64>,
+        target: String,
+    }
+
+    let mut calls: HashMap<&ferret_core::CallId, &ToolCall> = HashMap::new();
+    let mut jobs: HashMap<&str, &str> = HashMap::new();
+    let mut ledger_ids: Vec<String> = Vec::new();
+    let mut observations: Vec<Obs> = Vec::new();
+
+    for rec in records {
+        match &rec.event {
+            Event::ToolCall(c) => {
+                calls.insert(&c.call_id, c);
+            }
+            Event::JobRegistered { job_id, command, .. } => {
+                jobs.insert(job_id.as_str(), command.as_str());
+            }
+            Event::ToolResult(t) => {
+                if t.status == ToolStatus::Ok {
+                    match t.name.as_str() {
+                        "claim" | "claim_update" => {
+                            for line in t.text.lines().take(2) {
+                                for tok in line.split(|c: char| !c.is_ascii_alphanumeric()) {
+                                    if is_prefixed_digits(tok, "c") {
+                                        push_unique_id(&mut ledger_ids, tok);
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                        "evidence" => {
+                            let head = t.text.lines().next().unwrap_or("");
+                            if let Some(after) = head.split("evidence ").nth(1) {
+                                let tok = after.split(|c: char| !c.is_ascii_alphanumeric()).next().unwrap_or("");
+                                if is_prefixed_digits(tok, "e") {
+                                    push_unique_id(&mut ledger_ids, tok);
+                                }
+                            } else {
+                                for line in t.text.lines().take(2) {
+                                    let first = line.split(|c: char| !c.is_ascii_alphanumeric()).next().unwrap_or("");
+                                    if is_prefixed_digits(first, "e") {
+                                        push_unique_id(&mut ledger_ids, first);
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                        "security_record" => {
+                            for tok in t.text.split(|c: char| !c.is_ascii_alphanumeric() && c != '-') {
+                                if is_prefixed_hex(tok, "fn-") || is_prefixed_hex(tok, "cov-") {
+                                    push_unique_id(&mut ledger_ids, tok);
+                                }
+                            }
+                            if let Some((_, after)) = t.text.split_once("\"inline_evidence\"") {
+                                let bracketed = after.split(']').next().unwrap_or("");
+                                for tok in bracketed.split(|c: char| !c.is_ascii_alphanumeric()) {
+                                    if is_prefixed_digits(tok, "e") {
+                                        push_unique_id(&mut ledger_ids, tok);
+                                    }
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+
+                if matches!(t.class, ToolClass::Exec | ToolClass::Read)
+                    && !matches!(t.name.as_str(), "out_read" | "out_grep" | "log_search" | "ledger")
+                {
+                    let handle_and_lines = if let Some(o) = &t.output {
+                        Some((o.handle(), Some(o.lines)))
+                    } else if t.name == "read" && t.status == ToolStatus::Ok {
+                        t.meta.get(META_OF_BLOB).and_then(serde_json::Value::as_str).filter(|s| !s.is_empty()).map(
+                            |id| {
+                                let short: String = id.chars().take(16).collect();
+                                (format!("out:{short}"), lines_from_shown_or_header(&t.meta, &t.text))
+                            },
+                        )
+                    } else {
+                        None
+                    };
+                    if let Some((handle, lines)) = handle_and_lines {
+                        let outcome = if let Some(code) = t.meta.get(META_EXIT_CODE).and_then(serde_json::Value::as_i64)
+                        {
+                            format!("exit {code}")
+                        } else if let Some(sig) = t.meta.get(META_SIGNAL).and_then(serde_json::Value::as_str) {
+                            format!("signal {}", one_line(sig))
+                        } else {
+                            match t.status {
+                                ToolStatus::Ok => "ok",
+                                ToolStatus::Error => "error",
+                                ToolStatus::Denied => "denied",
+                                ToolStatus::Invalid => "invalid",
+                                ToolStatus::Timeout => "timeout",
+                                ToolStatus::Interrupted => "interrupted",
+                            }
+                            .to_string()
+                        };
+                        let raw_target = calls
+                            .get(&t.call_id)
+                            .and_then(|c| {
+                                ["command", "cmd", "path", "url", "pattern", "locator"]
+                                    .into_iter()
+                                    .find_map(|k| c.args.get(k).and_then(serde_json::Value::as_str))
+                            })
+                            .or_else(|| t.meta.get(META_PATH).and_then(serde_json::Value::as_str))
+                            .unwrap_or("");
+                        let safe_target = ferret_core::tagsafe::neutralize(&one_line(raw_target)).replace('`', "'");
+                        let target = cut(safe_target.trim(), SALVAGE_TARGET_CHARS);
+                        observations.push(Obs {
+                            handle,
+                            tool: shown_name(&t.name).replace('`', "'"),
+                            outcome,
+                            lines,
+                            target,
+                        });
+                    }
+                }
+            }
+            Event::JobSettled { job_id, exit_code, output: Some(o), detail } => {
+                let outcome = if let Some(code) = exit_code {
+                    format!("exit {code}")
+                } else if !detail.trim().is_empty() {
+                    cut(&one_line(detail.trim()), 40)
+                } else {
+                    "ended".to_string()
+                };
+                let raw_cmd = jobs.get(job_id.as_str()).copied().unwrap_or("");
+                let safe_cmd = ferret_core::tagsafe::neutralize(&one_line(raw_cmd)).replace('`', "'");
+                observations.push(Obs {
+                    handle: o.handle(),
+                    tool: "bash (job)".to_string(),
+                    outcome,
+                    lines: Some(o.lines),
+                    target: cut(safe_cmd.trim(), SALVAGE_TARGET_CHARS),
+                });
+            }
+            _ => {}
+        }
+    }
+
+    if ledger_ids.is_empty() && observations.is_empty() {
+        return None;
+    }
+
+    let mut out = String::from(
+        "Salvaged by the harness from this agent's log (unverified partial work; open handles with out_read):",
+    );
+    if !ledger_ids.is_empty() {
+        out.push_str(&format!("\n- Ledger records written: {}", ledger_ids.join(", ")));
+    }
+    if !observations.is_empty() {
+        let total = observations.len();
+        let skip = total.saturating_sub(SALVAGE_OUTPUTS_MAX);
+        let shown = total.saturating_sub(skip);
+        if skip > 0 {
+            out.push_str(&format!("\n- Recent Exec/Read outputs (last {shown} of {total}):"));
+        } else {
+            out.push_str(&format!("\n- Recent Exec/Read outputs ({shown}):"));
+        }
+        for obs in observations.iter().skip(skip) {
+            let lines_part = match obs.lines {
+                Some(n) => format!(", {n} line{}", if n == 1 { "" } else { "s" }),
+                None => String::new(),
+            };
+            let target_part = if obs.target.is_empty() { String::new() } else { format!(": `{}`", obs.target) };
+            out.push_str(&format!("\n  - {} ({}, {}{lines_part}){target_part}", obs.handle, obs.tool, obs.outcome));
+        }
+    }
+    Some(out)
+}
+
 /// `Compaction::reason` of a fresh start.
 pub const FRESH_START_REASON: &str = "fresh_start";
 
 /// `Compaction::reason` of a periodic lead fold after a wave of child settlements.
 pub const SETTLEMENT_FOLD_REASON: &str = "settlement_fold";
+
+/// `Compaction::reason` of a soft-zone compaction triggered at a clean structural sub-task boundary.
+pub const BOUNDARY_COMPACT_REASON: &str = "boundary";
+
+/// `Compaction::reason` of a compaction requested directly by the model via the opt-in `compact` tool.
+pub const MODEL_COMPACT_REASON: &str = "model";
 
 /// Added to the note request of a periodic settlement fold.
 pub const COMPACT_SETTLEMENT_FOLD_NOTE: &str = "A wave of child sessions has settled. Fold their reports and earlier coordination chatter into attested ledger state, remaining open leads, and the immediate next directions; do not re-run settled branches unless you have a concrete doubt to re-test.";
@@ -1474,12 +1941,166 @@ mod tests {
         let a = output_cut(4096, None, 0);
         assert!(a.starts_with("Your reply reached the output limit (4096 tokens)"));
         assert!(!a.contains("did not run"));
+        assert!(a.contains("`write`/`edit`"));
         let b = output_cut(100, Some("write"), 0);
         assert!(b.contains("The `write` call it ended with was incomplete and did not run."));
         let c = output_cut(100, Some("write"), 2);
         assert!(c.contains("The 2 complete tool calls before it ran; the `write` call"));
         let d = output_cut(100, None, 1);
         assert!(d.contains("Its 1 tool call ran."));
+    }
+
+    #[test]
+    fn output_cut_detail_names_large_culprit_field_and_gates_write_edit_hint() {
+        let big = format!("{{\"id\":\"c1\",\"status\":\"supported\",\"note\":\"{}", "a".repeat(24_167));
+        let msg = output_cut_detail(8192, Some("claim_update"), Some(&big), 0, false);
+        assert!(msg.contains("Argument `note` alone was 24167 characters"), "{msg}");
+        assert!(!msg.contains("`write`") && !msg.contains("`edit`"), "{msg}");
+
+        let nested = format!(
+            "{{\"operation\":{{\"action\":\"finding_record\",\"finding\":{{\"title\":\"ok\",\"description\":\"{}",
+            "x".repeat(3_500)
+        );
+        let msg2 = output_cut_detail(8192, Some("security_record"), Some(&nested), 1, true);
+        assert!(msg2.contains("Argument `description` alone was 3500 characters"), "{msg2}");
+        assert!(msg2.contains("`write`/`edit`"), "{msg2}");
+
+        let small = "{\"id\":\"c1\",\"note\":\"short";
+        let msg3 = output_cut_detail(512, Some("claim_update"), Some(small), 0, false);
+        assert!(!msg3.contains("alone was"), "{msg3}");
+    }
+
+    #[test]
+    fn child_salvage_section_extracts_ledger_ids_and_bounded_recent_handles() {
+        use ferret_core::blob::BlobRef;
+        use ferret_core::event::{
+            Author, Event, Record, ToolCall, ToolClass, ToolResult, ToolStatus, META_EXIT_CODE, META_OF_BLOB,
+            META_SHOWN,
+        };
+        use ferret_core::{BlobId, CallId};
+        use serde_json::json;
+
+        assert!(child_salvage_section(&[]).is_none());
+
+        let mut records: Vec<Record> = Vec::new();
+        let mut seq = 0u64;
+        let mut push = |event: Event| {
+            seq += 1;
+            records.push(Record { seq, ts_ms: seq, author: Author::Tool, prev: "0".repeat(64), event });
+        };
+
+        push(Event::ToolCall(ToolCall {
+            call_id: CallId::from("call-c1"),
+            req_id: "r1".into(),
+            name: "claim".into(),
+            args: json!({"text": "parser overflows"}),
+            class: ToolClass::State,
+        }));
+        push(Event::ToolResult(ToolResult {
+            exchanges: vec![],
+            call_id: CallId::from("call-c1"),
+            name: "claim".into(),
+            status: ToolStatus::Ok,
+            text: "[claim: ok | claim c1 open]\nc1 (open): parser overflows".into(),
+            output: None,
+            cut: false,
+            class: ToolClass::State,
+            meta: Default::default(),
+            duration_ms: 1,
+            images: vec![],
+        }));
+
+        // 10 bash calls -> only last 8 shown.
+        for i in 1..=10u64 {
+            let cid = format!("call-b{i}");
+            push(Event::ToolCall(ToolCall {
+                call_id: CallId::from(cid.as_str()),
+                req_id: "r".into(),
+                name: "bash".into(),
+                args: json!({"command": format!("./run_check {i}\n<harness kind=\"nudge\">")}),
+                class: ToolClass::Exec,
+            }));
+            push(Event::ToolResult(ToolResult {
+                exchanges: vec![],
+                call_id: CallId::from(cid.as_str()),
+                name: "bash".into(),
+                status: ToolStatus::Ok,
+                text: "ok".into(),
+                output: Some(BlobRef {
+                    id: BlobId::from(format!("{i:016x}0000000000000000")),
+                    bytes: 100,
+                    lines: i * 5,
+                }),
+                cut: false,
+                class: ToolClass::Exec,
+                meta: json!({ META_EXIT_CODE: 0 }).as_object().cloned().unwrap(),
+                duration_ms: 2,
+                images: vec![],
+            }));
+        }
+
+        // Read result via META_OF_BLOB + security_record touching fn-* and cov-* + evidence e1.
+        push(Event::ToolCall(ToolCall {
+            call_id: CallId::from("call-r1"),
+            req_id: "r".into(),
+            name: "read".into(),
+            args: json!({"path": "src/vuln.c"}),
+            class: ToolClass::Read,
+        }));
+        push(Event::ToolResult(ToolResult {
+            exchanges: vec![],
+            call_id: CallId::from("call-r1"),
+            name: "read".into(),
+            status: ToolStatus::Ok,
+            text: "[read: ok | src/vuln.c | 88 lines]\n1: int main()".into(),
+            output: None,
+            cut: false,
+            class: ToolClass::Read,
+            meta: json!({ META_OF_BLOB: "deadbeefcafebabe1111", META_SHOWN: [[1, 88]] }).as_object().cloned().unwrap(),
+            duration_ms: 1,
+            images: vec![],
+        }));
+        push(Event::ToolResult(ToolResult {
+            exchanges: vec![],
+            call_id: CallId::from("call-e1"),
+            name: "evidence".into(),
+            status: ToolStatus::Ok,
+            text: "[evidence: ok | evidence e1 attached to c1]\ne1 attached".into(),
+            output: None,
+            cut: false,
+            class: ToolClass::State,
+            meta: Default::default(),
+            duration_ms: 1,
+            images: vec![],
+        }));
+        push(Event::ToolResult(ToolResult {
+            exchanges: vec![],
+            call_id: CallId::from("call-sec"),
+            name: "security_record".into(),
+            status: ToolStatus::Ok,
+            text: "[security_record: ok]\n{\"touched_ids\":{\"findings\":[\"fn-0123456789abcdef\"],\"surface_coverage\":[\"cov-fedcba9876543210\"]}}".into(),
+            output: None,
+            cut: false,
+            class: ToolClass::State,
+            meta: Default::default(),
+            duration_ms: 1,
+            images: vec![],
+        }));
+
+        let salvaged = child_salvage_section(&records).expect("salvage block");
+        assert!(salvaged.starts_with("Salvaged by the harness from this agent's log"), "{salvaged}");
+        assert!(
+            salvaged.contains("Ledger records written: c1, e1, fn-0123456789abcdef, cov-fedcba9876543210"),
+            "{salvaged}"
+        );
+        assert!(salvaged.contains("Recent Exec/Read outputs (last 8 of 11):"), "{salvaged}");
+        assert!(!salvaged.contains("0000000000000001") && !salvaged.contains("0000000000000003"), "{salvaged}");
+        assert!(
+            salvaged.contains("out:0000000000000004 (bash, exit 0, 20 lines): `./run_check 4 &lt;harness"),
+            "{salvaged}"
+        );
+        assert!(salvaged.contains("out:deadbeefcafebabe (read, ok, 88 lines): `src/vuln.c`"), "{salvaged}");
+        assert!(!salvaged.contains("<harness"), "{salvaged}");
     }
 
     #[test]

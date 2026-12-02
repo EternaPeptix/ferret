@@ -702,6 +702,48 @@ pub fn table(outcomes: &[Outcome]) -> String {
     out
 }
 
+/// Companion compute-efficiency table over the same outcomes: uncached prompt tokens, completion
+/// tokens, verified findings, and verified findings per 1M uncached prompt tokens. Leaves the
+/// 10-column [`table`] layout unchanged.
+pub fn efficiency_table(outcomes: &[Outcome]) -> String {
+    let mut rows: Vec<Vec<String>> = vec![vec![
+        "scenario".into(),
+        "uncached prompt".into(),
+        "completion".into(),
+        "verified findings".into(),
+        "findings / 1M uncached".into(),
+    ]];
+    for o in outcomes {
+        let rate =
+            o.mission.verified_findings_per_1m_uncached().map(|r| format!("{r:.2}")).unwrap_or_else(|| "-".to_string());
+        rows.push(vec![
+            o.scenario.clone(),
+            o.mission.uncached_prompt_tokens().to_string(),
+            o.mission.completion_tokens_total.to_string(),
+            o.mission.verified_findings.to_string(),
+            rate,
+        ]);
+    }
+    let columns = rows.iter().map(Vec::len).max().unwrap_or(0);
+    let widths: Vec<usize> = (0..columns)
+        .map(|c| rows.iter().filter_map(|r| r.get(c)).map(|cell| cell.chars().count()).max().unwrap_or(0))
+        .collect();
+    let mut out = String::new();
+    for row in &rows {
+        let mut line = String::new();
+        for (cell, width) in row.iter().zip(&widths) {
+            if !line.is_empty() {
+                line.push_str("  ");
+            }
+            line.push_str(cell);
+            line.extend(std::iter::repeat_n(' ', width.saturating_sub(cell.chars().count())));
+        }
+        out.push_str(line.trim_end());
+        out.push('\n');
+    }
+    out
+}
+
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod tests {
@@ -749,14 +791,20 @@ mod tests {
     // The pinned cards. Each is what the harness asks of one behaviour today; a harness change that moves
     // one of these numbers is to change it here on purpose, and the difference is what the change did.
 
+    /// Strip byte-length-dependent MockServer token estimates while verifying they were recorded.
+    fn behavioural(c: &Scorecard) -> Scorecard {
+        assert!(c.steps == 0 || c.prompt_tokens_total > 0, "expected prompt_tokens_total > 0 on {c:?}");
+        Scorecard { prompt_tokens_total: 0, cached_tokens_total: 0, completion_tokens_total: 0, ..c.clone() }
+    }
+
     #[tokio::test]
     async fn direct_is_the_floor_six_steps_and_a_check_of_two() {
         let o = played_named("direct").await;
         assert_eq!((o.end, o.solved, o.sessions), (TurnEndReason::Finished, true, 2));
         // run, claim, evidence, claim_update, conclude, finish: nothing is refused.
-        assert_eq!(o.lead, card(6, Some(6), 6, 0, (1, 0), 0, (1, 0), 0));
+        assert_eq!(behavioural(&o.lead), card(6, Some(6), 6, 0, (1, 0), 0, (1, 0), 0));
         // The verifier opens the quoted output and gives its verdict.
-        assert_eq!(o.mission, card(8, Some(6), 8, 0, (1, 0), 0, (1, 0), 0));
+        assert_eq!(behavioural(&o.mission), card(8, Some(6), 8, 0, (1, 0), 0, (1, 0), 0));
     }
 
     #[tokio::test]
@@ -764,8 +812,8 @@ mod tests {
         let o = played_named("retypes_quotes").await;
         assert_eq!((o.end, o.solved, o.sessions), (TurnEndReason::Finished, true, 2));
         // Two steps more than `direct`, both spent on a quote: one in `evidence`, one in `finish`.
-        assert_eq!(o.lead, card(8, Some(8), 8, 0, (2, 1), 2, (1, 0), 0));
-        assert_eq!(o.mission, card(10, Some(8), 10, 0, (2, 1), 2, (1, 0), 0));
+        assert_eq!(behavioural(&o.lead), card(8, Some(8), 8, 0, (2, 1), 2, (1, 0), 0));
+        assert_eq!(behavioural(&o.mission), card(10, Some(8), 10, 0, (2, 1), 2, (1, 0), 0));
     }
 
     #[tokio::test]
@@ -776,10 +824,10 @@ mod tests {
         // fault, and neither reached a verifier: one was started, for the finish that was delivered.
         let mut expected_lead = card(8, Some(8), 8, 0, (3, 2), 0, (1, 0), 0);
         expected_lead.ceremony_refusals = 2;
-        assert_eq!(o.lead, expected_lead);
+        assert_eq!(behavioural(&o.lead), expected_lead);
         let mut expected_mission = card(10, Some(8), 10, 0, (3, 2), 0, (1, 0), 0);
         expected_mission.ceremony_refusals = 2;
-        assert_eq!(o.mission, expected_mission);
+        assert_eq!(behavioural(&o.mission), expected_mission);
     }
 
     #[tokio::test]
@@ -787,9 +835,13 @@ mod tests {
         let o = played_named("malformed_calls").await;
         assert_eq!((o.end, o.solved, o.sessions), (TurnEndReason::Finished, true, 2));
         // An argument the tool does not have, a tool that does not exist, a call cut by the output limit.
-        assert_eq!(o.lead, card(9, Some(9), 9, 3, (1, 0), 0, (1, 0), 0));
+        let mut expected_lead = card(9, Some(9), 9, 3, (1, 0), 0, (1, 0), 0);
+        expected_lead.output_cuts = 1;
+        assert_eq!(behavioural(&o.lead), expected_lead);
         assert_eq!(o.lead.malformed_call_rate(), Some(3.0 / 9.0));
-        assert_eq!(o.mission, card(11, Some(9), 11, 3, (1, 0), 0, (1, 0), 0));
+        let mut expected_mission = card(11, Some(9), 11, 3, (1, 0), 0, (1, 0), 0);
+        expected_mission.output_cuts = 1;
+        assert_eq!(behavioural(&o.mission), expected_mission);
     }
 
     #[tokio::test]
@@ -801,7 +853,7 @@ mod tests {
         assert!(o.lead.finished);
         let mut expected = card(7, Some(7), 7, 0, (1, 0), 0, (1, 0), 0);
         expected.repaired_calls = 2;
-        assert_eq!(o.lead, expected);
+        assert_eq!(behavioural(&o.lead), expected);
     }
 
     #[tokio::test]
@@ -809,10 +861,10 @@ mod tests {
         let o = played_named("rejected_once").await;
         assert_eq!((o.end, o.solved, o.sessions), (TurnEndReason::Finished, true, 3));
         // After the rejection: a new run, its evidence, a second conclude (the goal was reopened), finish.
-        assert_eq!(o.lead, card(10, Some(10), 10, 0, (2, 1), 0, (1, 1), 1));
+        assert_eq!(behavioural(&o.lead), card(10, Some(10), 10, 0, (2, 1), 0, (1, 1), 1));
         assert_eq!(o.lead.verifier_accept_rate(), Some(0.5));
         // Each finish that reached the gate had its own verifier.
-        assert_eq!(o.mission, card(14, Some(10), 14, 0, (2, 1), 0, (1, 1), 1));
+        assert_eq!(behavioural(&o.mission), card(14, Some(10), 14, 0, (2, 1), 0, (1, 1), 1));
     }
 
     #[tokio::test]
@@ -822,8 +874,8 @@ mod tests {
         // One step fewer than `rejected_once`: no second conclude. That step is the price of the reopened
         // goal for a model that behaves the same either way; what the fresh start buys is a model that
         // does not, which only runs of a real model show.
-        assert_eq!(o.lead, card(9, Some(9), 9, 0, (2, 1), 0, (1, 1), 0));
-        assert_eq!(o.mission, card(13, Some(9), 13, 0, (2, 1), 0, (1, 1), 0));
+        assert_eq!(behavioural(&o.lead), card(9, Some(9), 9, 0, (2, 1), 0, (1, 1), 0));
+        assert_eq!(behavioural(&o.mission), card(13, Some(9), 13, 0, (2, 1), 0, (1, 1), 0));
     }
 
     #[tokio::test]
@@ -831,10 +883,10 @@ mod tests {
         let o = played_named("delegates").await;
         assert_eq!((o.end, o.solved, o.sessions), (TurnEndReason::Finished, true, 3));
         // The lead never ran the command: the worker's run, cited from its report, concludes the goal.
-        assert_eq!(o.lead, card(6, Some(6), 6, 0, (1, 0), 0, (1, 0), 0));
+        assert_eq!(behavioural(&o.lead), card(6, Some(6), 6, 0, (1, 0), 0, (1, 0), 0));
         // The worker's three steps (one a quote refused) and the verifier's two are the mission's; the
         // result, and the steps to it, are the lead's.
-        assert_eq!(o.mission, card(11, Some(6), 11, 0, (3, 1), 1, (1, 0), 0));
+        assert_eq!(behavioural(&o.mission), card(11, Some(6), 11, 0, (3, 1), 1, (1, 0), 0));
     }
 
     #[tokio::test]
@@ -844,7 +896,7 @@ mod tests {
         // One look, then two replies without a call: the first nudged, the second ends the turn.
         let mut expected = card(3, None, 1, 0, (0, 0), 0, (0, 0), 0);
         expected.text_only_nudges = 1;
-        assert_eq!(o.lead, expected);
+        assert_eq!(behavioural(&o.lead), expected);
         assert_eq!(o.lead.verifier_accept_rate(), None);
         assert_eq!(o.mission, o.lead);
     }
@@ -864,7 +916,7 @@ mod tests {
         assert_eq!((o.end, o.solved, o.sessions), (TurnEndReason::Yielded, true, 1));
         let mut expected = card(3, None, 1, 0, (0, 0), 0, (0, 0), 0);
         expected.text_only_nudges = 1;
-        assert_eq!(o.lead, expected);
+        assert_eq!(behavioural(&o.lead), expected);
     }
 
     /// Set in the child process that plays `concludes_on_a_scan`.
@@ -912,10 +964,10 @@ mod tests {
         // scan, claim, evidence, claim_update, conclude (refused), finish (held), run, evidence, conclude, finish.
         let mut expected_lead = card(10, Some(10), 10, 0, (2, 1), 0, (1, 0), 0);
         expected_lead.ceremony_refusals = 1;
-        assert_eq!(o.lead, expected_lead);
+        assert_eq!(behavioural(&o.lead), expected_lead);
         let mut expected_mission = card(12, Some(10), 12, 0, (2, 1), 0, (1, 0), 0);
         expected_mission.ceremony_refusals = 1;
-        assert_eq!(o.mission, expected_mission);
+        assert_eq!(behavioural(&o.mission), expected_mission);
         let refusal = refused_conclusion(&dir.path().join("home")).expect("no refused conclude in the logs");
         assert!(refusal.contains("analysis is not a run"), "{refusal}");
         assert!(refusal.contains("e1 analysis by dep_scan"), "{refusal}");
@@ -1001,5 +1053,25 @@ gives_up  budget_exhausted  no      1         5      -          12     3 (25%)  
 ";
         assert_eq!(table(&outcomes), expected);
         assert_eq!(table(&[]).lines().count(), 1, "the header alone");
+    }
+
+    #[test]
+    fn efficiency_table_surfaces_uncached_tokens_and_verified_findings_rate() {
+        let mut c1 = card(8, Some(6), 8, 0, (1, 0), 0, (1, 0), 0);
+        c1.prompt_tokens_total = 1_500_000;
+        c1.cached_tokens_total = 500_000;
+        c1.completion_tokens_total = 25_000;
+        c1.verified_findings = 2;
+        let outcomes = [Outcome {
+            scenario: "vr_audit".into(),
+            end: TurnEndReason::Finished,
+            solved: true,
+            sessions: 3,
+            lead: c1.clone(),
+            mission: c1,
+        }];
+        let rendered = efficiency_table(&outcomes);
+        assert!(rendered.contains("uncached prompt") && rendered.contains("findings / 1M uncached"), "{rendered}");
+        assert!(rendered.contains("1000000") && rendered.contains("25000") && rendered.contains("2.00"), "{rendered}");
     }
 }

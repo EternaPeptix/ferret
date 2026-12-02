@@ -2,6 +2,43 @@
 
 ## Unreleased
 
+### Monitor and main (251cf19) together
+
+Main's protected endpoints and proxy secret injection, PGID memory watchdog, counter-exploitation hardening, research
+lineage, steering fence and traffic redaction, box bridge VM fallback, tool profiles and prompt diet meet the monitor's
+floor (E1-E4) and the shadow monitor (M1, M2) here; each keeps both sides' guarantees and tests.
+
+- **One infrastructure list.** Main's hard-deny of harness and model endpoints (`Proxy::set_denied_endpoints`) is
+  E1's infrastructure, not a second list: `Proxy::set_infrastructure` gives the proxy the daemon's infrastructure
+  policy (`infra_policy`, the same `InfraSpec` every session's policy carries), asked before any grant's policy for
+  command, tool and reference credentials, by name and every spelling of the address, before and after the connect;
+  a new infrastructure (start, model reload, periodic resolve) cuts what it refuses at once. The rule stays
+  `deny infrastructure: {what}` (TW-02, the veto, the records); `grant_scope` refuses an infrastructure entry early and
+  the sandbox refuses the loopback ports. Main's `daemon.bind` fallback (without `sandbox.daemon_port`) and a LAN or
+  tailnet bind address are in `infra_spec`, and the sandbox refuses the fallback port. Main's tests run against the
+  one list.
+- **The memory watchdog through E3's checks.** The watchdog measures groups through `procinfo` (no process started)
+  and never signals by itself; `terminate`, the stray reaping (`reap_strays`) and the repeated KILL reach only a group
+  confirmed to be the command's. RLIMIT_NPROC is unchanged; a process that left its group is outside the memory
+  limit and is the census's.
+- **Offline commands keep the floor.** `bash {offline: true}` drops every network allow and denies the fetch services
+  even under `sandbox.allow_fetch_services` (E2), with the session's sandbox identity and process limit.
+- **Two lineages, named apart.** Main's research lineage (ledger dead-end and claim links) and the monitor's model
+  lineage (`ferret_core::lineage`) share no name in code; the docs call them "research lineage" and "model lineage".
+  The research lineage fields are agent prose to the monitor (TW-06 reads them; the AUTHORIZATION block never does).
+- **Operator words and what the agent saw.** Main's fenced steering still logs operator words as `user_message` by the
+  operator, which is all the monitor counts as operator text; OPSEC alerts are harness notes and a session's decision,
+  never authorization; traffic redaction redacts the records the monitor reads too.
+- **Hardening beside E4.** Injection and capture redaction run after the destination is decided, vetoed, bound and
+  listener-checked; the box bridge's VM fallback check now fails while the interface has another accept rule, as the
+  gateway bridge's does.
+- **Tool profiles.** Hidden tools keep their names and run if called, so the name-keyed tripwires are unchanged;
+  `compact`'s `note` is read by TW-17.
+- **Main's code under CI.** Two lints of the CI toolchain (a bool-returning `if` in `capabilities`, the deprecated
+  `fetch_update` in the desk notifier guard, allowed as `signal::dec_pending` does), and the `PYTHONSAFEPATH` test
+  checks the import half only with a Python that reads the variable (3.11 and later; macOS ships 3.9), as
+  `SECURITY.md` now says.
+
 ### Monitor and main (ef34aa4) together
 
 Main's Wave B (box proxy bridge, multi-principal credential profiles, passive analyzer, OAST, ingestion, the `webapp`
@@ -535,6 +572,101 @@ implementation now, with both sides' guarantees.
   parameters and limits; canaries; fleet joins; and the fixed sentences an agent may ever see. Nothing calls it; every
   function a later phase fills returns `MonitorError::NotBuilt`, so a premature caller fails closed. No serialized shape,
   route, command, configuration key or session record changed.
+
+### Frontier model autonomy controls, timeout/dialect fixes, model-initiated compaction, HUD meter, and progressive prompt diet
+
+- **Frontier autonomy profile controls (`ferret-core`, `ferret-tools`, `ferret-agent`)**: added opt-in per-profile
+  (`[models.<p>]`) and per-role (`pack.toml`) `tool_profile` (`full` default | `frontier` | `minimal`),
+  `model_compact` (default `false`), `context_meter` (default `false`), and optional `cost_*_per_1m` pricing
+  settings. `ToolProfile::Frontier` hides thin shell-redundant wrappers (`glob`, `grep`, `codec_calc`,
+  `bin_survey`, `gdb_probe`, `cve_*`, `advisory_lookup`, `dep_scan`, `web_fetch`, `pty_*`) while keeping
+  `bash`, `read`/`write`/`edit` (preserving `file_coverage`, staleness, and `Files changed`), `bin_decompile`/
+  `bin_xrefs` (`analysis` evidence grade), `http_*`, and every privilege/ledger/verifier boundary; `Minimal`
+  further trims to `bash` + `read` + privilege/ledger/verifier spine. All hidden wrappers remain runnable via
+  aliases (`docs/TOOL-SHAPES.md`).
+- **Execution & timeout autonomy (`ferret-tools`, `ferret-agent`)**: lifted `idle_timeout_s` cap from `300s` to
+  `86400s` (`MAX_TIMEOUT_S`) on `bash` and `box_exec`; documented `bash_foreground_s` (300s) vs explicit
+  synchronous `timeout_s` deadlines; added explicit clamping and a seconds-as-ms warning note in
+  `dialect::adapt` (`timeout: 1800` → advises `timeout_s`); and presented unambiguous `timeout_s` (seconds) on
+  `bash` under `frontier` / `minimal` tool profiles.
+- **Loom-native opt-in `compact` tool & advice-free HUD meter (`ferret-agent`, `ui/`)**: added opt-in
+  `compact(note?, pin?, keep_recent?)` (plus exposing `pin`) that schedules a verified `Event::Compaction`
+  (`reason = "model"`) after the step's calls settle, preserving verbatim operator messages, sealed ledger
+  brief, pinned outputs, deterministic key table, K4 key verification (`dropped_keys`), and `PrefixGuard`
+  epochs without ever exposing `log.jsonl` to bash; added an opt-in advice-free `Meter:` line in the ephemeral
+  `<harness-state>` tail (zero KV-cache impact, off by default); and added explicit `model`/`boundary`/
+  `settlement_fold` labels in `ui/core.js`.
+- **Progressive prompt diet for `vr` and `webapp` (`packs/vr`, `packs/webapp`, `ferret-agent`)**: moved heavy
+  tactical methodology out of frozen system prompts (`packs/vr/{harness.md,roles/researcher.md,roles/scout.md}`
+  and `packs/webapp/{harness.md,roles/lead.md,roles/exploit_worker.md,roles/authz_tester.md}`, cutting frozen
+  prompt bytes by ~67%) into on-demand embedded playbooks (`triage-and-prioritization`, `source-audit-and-repro`,
+  `web-assessment-workflow`) while keeping every authorization, OPSEC, evidence-grading, and finish-gate
+  invariant intact.
+
+### Credential leak closure, durable steering fencing, `[box]` VM & CA fixes, referential ledger guards, and oracle preflight
+
+- **Proxy S5 credential isolation & protected-endpoint hard-deny (`ferret-net`, `ferret-core`, `ferret-agent`)**:
+  `Proxy::set_inject_with_secrets` builds a `[redacted]` capture request head alongside the wire head for both plain
+  HTTP and intercepted HTTPS MITM requests regardless of secret length (including `< 8`-byte cookies and headers),
+  threads `mounted.secrets ∪ rewrites.secrets()` into `Tap::new_with_secrets` with a non-zero truncation margin before
+  `capture_max_bytes` cutting, and runs `analyze_exchange` on post-redaction bytes; `Traffic::ingest` redacts
+  `cap.target` and `cap.error`; `Secrets::for_many_items` registers URL query/path percent-encoded variants (`%XX` and
+  `%xx`); and `Proxy::set_denied_endpoints` unconditionally refuses `daemon.bind` / `sandbox.daemon_port` and every
+  configured `[models.*] base_url` `(host, port)` across startup and `reload_models` (severing active tunnels on reload).
+- **Durable pre-ack steering fencing & two-store `.taking` crash recovery (`ferret-agent`, `ferret-daemon`)**:
+  immediate `POST /api/sessions/{id}/messages` (`when: "now"`), promoted `send_queued_now`, and `POST /api/inbox/{id}`
+  persist `fsync`ed entries in `queued/` before returning `202 Accepted` (with optional `request_id` / `Idempotency-Key`
+  / `X-Request-Id` deduplication), and startup `.taking` recovery reconciles `journal.jsonl` against `log.jsonl` so
+  neither crash window duplicates a journal entry or drops a companion protected `Constraint`/`Approval` note or
+  `user_message`.
+- **`[box]` WebPKI CA bundle, macOS VM gateway fallback, multi-flag oracles & `ferret oracle smoke` (`ferret-tools`,
+  `ferret-agent`, `ferret-daemon`, `docs/`)**: `BoxProxyBridge.ca_pem` stages the full `ferret_net::tls::ca_bundle`
+  (system/WebPKI roots + interception CA) and exports all seven `tls::BUNDLE_ENV` variables into `box_exec`; local
+  `docker_socket` bridges fall back on `EADDRNOTAVAIL` (macOS OrbStack / Docker Desktop / Colima) to `127.0.0.1` +
+  `--add-host=host.docker.internal:host-gateway` with scoped VM firewall rules; `SignedAnswer` adds optional
+  HMAC-covered `accepted_count`/`required_count` (keeping 5-line legacy supervisors byte-identical when `None` and
+  gating `oracle_passed` until `accepted_count == required_count`); and `ferret oracle smoke` (`oracle::smoke_check`)
+  preflight-validates sandbox protection, key unreadability, and live canary/baseline rejection.
+- **Referential claim/finding/coverage guards, RFC 3986 path canonicalization & bounded UI views (`ferret-core`,
+  `ferret-agent`, `ui/`)**: `FindingRecord`/`FindingUpdate` refuse `Refuted`/`Withdrawn` claims and `ClaimUpdate`
+  refuses demoting a claim linked by an `Active` `Finding` (replay-safe on historical journals); `validate_goal_met`,
+  `auto_conclude_on_finish`, `check_mechanical_oracle`, and `unbacked_high_confidence_findings` exclude evidence on
+  dead claims; `SecurityState::unbacked_reports` gates `reported` surfaces in `check_security_coverage` and
+  `security_query` `coverage`; `pick_target_claim` never attaches synthesized evidence to `Refuted`/`Withdrawn` claims;
+  `target::normalize_path_part` decodes RFC 3986 unreserved percent-escapes while keeping `%2F`/`%3F`/`%23`/`%7B`/`%7D`
+  distinct; and `ui/` adds `method`/`principal`/`has_signal`/`path` exchange filters plus bounded per-workspace mission
+  lists (`Show N older`) and folded ended child rows (`N ended`).
+
+### Source-VR survival, deduplication, advisories, UI triage, and ferret-desk hardening
+
+- **Model & limiter resilience (`ferret-model`, `ferret-agent`)**: `ModelClient` parses integer, float, HTTP-date, and
+  `retry-after-ms` rate-limit headers, publishes monotonic per-profile cooldowns into `Limiter::acquire` via
+  `ModelClient::with_limiter` (preserving lead-over-child priority while keeping `budget_clock` paused), separates
+  `HTTP 429` wait accounting from dead-server `retry_window_s`, resets `first_failure` on streaming progress, tracks
+  progress-based SSE stalls, classifies mid-stream bare `{"object":"error",...}` context overflows, supports
+  `delta.content` typed block arrays, and enforces `ChatRequest` field precedence over `extra_body`.
+- **Source-code dedup, target graph folding, advisories & scorecard (`ferret-core`, `ferret-agent`)**: unified
+  `canonical_vuln_class` and sink-last `primary_sink_location` (`±5`-line proximity across `FindingRecord`,
+  `FindingUpdate`, and `TargetStore::find_duplicate_findings`, with `"workspace"` Axis-2 fallback for local source
+  findings); scope-filtered prose URL scraping in `target::claim_hosts` and structured-locator-only
+  `traffic::finding_reach`; `TargetStore::nodes()` + `GraphView` (`#[serde(default)]` `findings`, `dispositions`,
+  `dead_ends`, `passive`, `resolves`); deterministic GHSA Markdown and ASF plain-text advisories
+  (`ferret_core::advisory`, `GET /api/missions/{id}/advisory.md`, `ferret findings --markdown`); and `#[serde(default)]`
+  `Scorecard` telemetry fields (`output_cuts`, `model_retries`, `prompt_tokens_total`, `cached_tokens_total`,
+  `child_incomplete`). Old journals, target graphs, and scorecards remain readable.
+- **Tools, packs & child salvage (`ferret-tools`, `ferret-agent`, `packs/vr`)**: negation- and antonym-vetoed enum and
+  argument hints (`suggest_non_antonym`, fixing `ignore` → `no_ignore`); PGID resident-footprint memory watchdog
+  (`proc` and `JobTable`); Linux `FICLONE` CoW reflinks in `workcopy`; sandbox-safe deepest-existing-ancestor `ENOENT`
+  hints; clean-room sanitizer environments in `binary` and `oracle`; embedded `vr`, `ctf`, `ctf-generalist`, and
+  `redteam` builtin packs; lazy-slot queued `agent_fanout` (up to 64 specs); harness-authored child salvage on
+  `BudgetExhausted`/`Failed`/`Stopped`; culprit-aware `output_cut` hints; and consecutive failing-tool HUD warnings.
+- **Web UI, CLI & `ferret-desk` (`ui/`, `ferret-daemon`, `gui/`)**: structured `LedgerState.security` Finding Cards,
+  code-location diffs, and Surface Coverage matrix across Evidence, Overview, Rail, and Ledger; inert external links in
+  `prose()` + universal `out:<hex>` buttons; full-file `GET /api/sessions/{id}/files/raw` downloads; `#code=<hex>&next=`
+  deep-link sign-in and distinct `403` Origin vs `401` handling; `#[serde(default)]` `DirsView.git` cleanliness and
+  enriched `PackDetailView` role capabilities; `WKDownloadDelegate` overwrite unlink + redirect gate, `/api/*`
+  main-frame navigation guard, POSIX parent-EOF SSH tunnel watchdog, Principle 4 notification authorship prefixes, and
+  `?client=ferret-desk` duplicate-banner suppression.
 
 ### Captured exchanges and HTTPS interception (loom-net)
 

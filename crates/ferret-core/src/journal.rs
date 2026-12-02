@@ -777,7 +777,15 @@ mod tests {
     fn evidence_keeps_its_own_session() {
         let dir = tempfile::tempdir().unwrap_or_else(|e| panic!("{e}"));
         let j = journal(&dir);
-        add(&j, LedgerOp::ClaimAdd { text: "works".into(), assets: Vec::new() });
+        add(
+            &j,
+            LedgerOp::ClaimAdd {
+                text: "works".into(),
+                assets: Vec::new(),
+                branches_from: Vec::new(),
+                challenges: Vec::new(),
+            },
+        );
         let input = EvidenceInput {
             claim: "c1".into(),
             kind: EvidenceKind::Static,

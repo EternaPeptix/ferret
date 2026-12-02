@@ -12,15 +12,17 @@ enum WebState: Equatable {
 
 /// A `WKWebView` that shows the daemon's own web UI over the tunnel. See gui/DESIGN.md "Web pane".
 ///
-/// - each web view loads exactly one entry URL (`<baseURL>/#code=<one-time code>`: the page exchanges the
-///   code itself; the app sets no cookie and never puts the token in a URL). A new view calls `onCreated`;
-///   AppState then makes the daemon prove its identity, mints a code, bumps
+/// - each web view loads exactly one entry URL (`<baseURL>/#code=<one-time code>` or
+///   `<baseURL>/#code=<one-time code>&next=/...`: the page exchanges the code itself and replaces the
+///   fragment directly onto `#<next>`; the app sets no cookie and never puts the token in a URL). A new
+///   view calls `onCreated`; AppState then makes the daemon prove its identity, mints a code, bumps
 ///   `entryTick`, and the view takes the URL once through `takeEntry`. A reload builds a new view, so
 ///   every load is a full document load, never a fragment change in the old one. Reports loading /
 ///   loaded / failed through `onState`.
-/// - restricts navigation to the entry URL's origin (loopback); any other http(s) origin is cancelled and
-///   opened in the default browser, other schemes are just cancelled (except page-initiated blob:/data:
-///   downloads).
+/// - restricts main-frame navigation to the entry URL's origin at the SPA root (`/`), cancelling same-origin
+///   `/api/...` or asset main-frame navigations so unauthenticated loads never trigger `.authRefused(401)`;
+///   any other http(s) origin is cancelled and opened in the default browser, other schemes are cancelled
+///   (except page-initiated blob:/data: downloads).
 /// - navigates to `#/s/<id>`, `#/inbox`, or a preserved `#/...` SPA fragment via `routeTick` / `takeRoute`
 ///   (no script injection).
 /// - never injects scripts or reads page contents (only observes WebKit navigation/metadata properties:
@@ -93,6 +95,27 @@ struct WebPane: NSViewRepresentable {
         case session(String)
         case inbox
         case fragment(String)
+
+        /// Percent-encoded SPA route path starting with `/` (e.g. `/inbox`, `/s/m1`, `/s/m1/evidence`),
+        /// safe to embed as `&next=<path>` in `#code=<hex>&next=<path>`.
+        var percentEncodedPath: String? {
+            switch self {
+            case .inbox:
+                return "/inbox"
+            case .session(let id):
+                let allowed = CharacterSet.alphanumerics.union(CharacterSet(charactersIn: "-._~"))
+                guard let encoded = id.addingPercentEncoding(withAllowedCharacters: allowed), !encoded.isEmpty else {
+                    return nil
+                }
+                return "/s/" + encoded
+            case .fragment(let frag):
+                guard frag.hasPrefix("/"),
+                      !frag.contains("\n"), !frag.contains("\r"), !frag.contains(" ") else { return nil }
+                return frag
+                    .replacingOccurrences(of: "&", with: "%26")
+                    .replacingOccurrences(of: "#", with: "%23")
+            }
+        }
     }
 
     enum FindAction: Equatable {
@@ -191,6 +214,7 @@ struct WebPane: NSViewRepresentable {
     var onNavCapability: (Bool, Bool) -> Void = { _, _ in }
     var onFindResult: (Bool) -> Void = { _ in }
     var onDownloadNotice: (String?, URL?) -> Void = { _, _ in }
+    var onActiveDownloadsChanged: (Int) -> Void = { _ in }
 
     func makeNSView(context: Context) -> FerretWebView {
         let config = WKWebViewConfiguration()
@@ -229,6 +253,7 @@ struct WebPane: NSViewRepresentable {
         c.onNavCapability = onNavCapability
         c.onFindResult = onFindResult
         c.onDownloadNotice = onDownloadNotice
+        c.onActiveDownloadsChanged = onActiveDownloadsChanged
         if abs(view.magnification - 1.0) > 0.001 {
             view.magnification = 1.0
         }
@@ -299,13 +324,41 @@ struct WebPane: NSViewRepresentable {
     }
 
     static func routeURL(origin: URL, route: Route) -> URL? {
-        switch route {
-        case .session(let id): return sessionURL(origin: origin, session: id)
-        case .inbox: return inboxURL(origin: origin)
-        case .fragment(let frag):
-            guard frag.hasPrefix("/") else { return nil }
-            return fragmentURL(origin: origin, percentEncodedFragment: frag)
-        }
+        guard let path = route.percentEncodedPath else { return nil }
+        return fragmentURL(origin: origin, percentEncodedFragment: path)
+    }
+
+    /// Rewrites a `<origin>/#code=<hex>` entry URL to carry `&next=<route>` so `ui/app.js` `replaceState`s
+    /// directly onto `#<route>` after redeeming the code, keeping spent `#code=` fragments out of history.
+    static func applyingNextRoute(_ route: Route, toEntryURL url: URL) -> URL {
+        guard let next = route.percentEncodedPath, next != "/",
+              var c = URLComponents(url: url, resolvingAgainstBaseURL: false),
+              let frag = c.percentEncodedFragment,
+              frag.hasPrefix("code=") else { return url }
+        let codePart = String(frag.split(separator: "&", maxSplits: 1, omittingEmptySubsequences: false).first ?? Substring(frag))
+        c.percentEncodedFragment = codePart + "&next=" + next
+        return c.url ?? url
+    }
+
+    /// Extracts the `&next=/...` SPA route embedded in a `#code=<hex>&next=/...` entry URL, if present.
+    static func entryNextRoute(from url: URL?) -> String? {
+        guard let url,
+              let c = URLComponents(url: url, resolvingAgainstBaseURL: false),
+              let frag = c.percentEncodedFragment,
+              frag.hasPrefix("code="),
+              let range = frag.range(of: "&next=") else { return nil }
+        let next = String(frag[range.upperBound...])
+        return next.hasPrefix("/") ? next : nil
+    }
+
+    /// True when `target` is an allowed in-pane navigation on `origin`.
+    /// Main-frame navigations on `origin` are restricted strictly to the SPA root (`""` or `"/"`) so clicking a
+    /// same-origin `/api/...` or static-asset link never triggers an unauthenticated load and `.authRefused(401)`.
+    static func isAllowedSameOriginNavigation(_ target: URL, origin: URL, isMainFrame: Bool) -> Bool {
+        guard isSameOrigin(target, origin) else { return false }
+        guard isMainFrame else { return true }
+        guard let c = URLComponents(url: target, resolvingAgainstBaseURL: false) else { return false }
+        return c.path.isEmpty || c.path == "/"
     }
 
     /// True when `current` and `target` match in origin, path, query, and fragment so calling `WKWebView.load`
@@ -358,6 +411,27 @@ struct WebPane: NSViewRepresentable {
         return false
     }
 
+    /// Redirect policy for an active `WKDownload`, gated by `isAllowedDownloadTarget`.
+    static func downloadRedirectPolicy(for target: URL?, origin: URL?) -> WKDownload.RedirectPolicy {
+        guard let target, isAllowedDownloadTarget(target, origin: origin) else { return .cancel }
+        return .allow
+    }
+
+    /// `WKDownloadDelegate` (`WKDownloadDelegate.h:67-69`) requires the destination path not to exist yet.
+    /// When the operator confirms **Replace** in `NSSavePanel`, AppKit leaves the existing file in place,
+    /// so unlink any existing non-directory item before handing `dest` to WebKit.
+    static func prepareDownloadDestination(_ dest: URL) throws {
+        guard let attrs = try? FileManager.default.attributesOfItem(atPath: dest.path) else { return }
+        if (attrs[.type] as? FileAttributeType) == .typeDirectory {
+            throw NSError(
+                domain: NSCocoaErrorDomain,
+                code: NSFileWriteNoPermissionError,
+                userInfo: [NSLocalizedDescriptionKey: "Cannot overwrite folder “\(dest.lastPathComponent)”."]
+            )
+        }
+        try FileManager.default.removeItem(at: dest)
+    }
+
     /// Strip path separators and control characters from a server-suggested filename.
     static func safeDownloadFilename(_ raw: String) -> String {
         let last = (raw as NSString).lastPathComponent
@@ -397,6 +471,7 @@ struct WebPane: NSViewRepresentable {
         var onNavCapability: (Bool, Bool) -> Void = { _, _ in }
         var onFindResult: (Bool) -> Void = { _ in }
         var onDownloadNotice: (String?, URL?) -> Void = { _, _ in }
+        var onActiveDownloadsChanged: (Int) -> Void = { _ in }
 
         init(entryTick: Int, routeTick: Int, findTick: Int, navTick: Int, isTunnelAlive: @escaping () -> Bool) {
             self.entryTick = entryTick
@@ -451,12 +526,21 @@ struct WebPane: NSViewRepresentable {
         }
 
         /// The view's one load: a fresh view has no document, so this is always a full load.
+        /// Any route queued before the entry URL arrived is folded into `#code=<hex>&next=/...` so
+        /// `didFinish` never pushes a spent `#code=` fragment onto `WKWebView.backForwardList`.
         func load(_ url: URL, into view: WKWebView) {
             guard origin == nil else { return }
-            origin = url
+            let targetURL: URL
+            if let queued = pendingRoute {
+                pendingRoute = nil
+                targetURL = WebPane.applyingNextRoute(queued, toEntryURL: url)
+            } else {
+                targetURL = url
+            }
+            origin = targetURL
             reportedExpired = false
             report(.loading)
-            view.load(URLRequest(url: url))
+            view.load(URLRequest(url: targetURL))
         }
 
         /// Until the page has loaded (the URL may still be on its way) the route waits for `didFinish`.
@@ -534,7 +618,11 @@ struct WebPane: NSViewRepresentable {
                 return
             }
             if target.absoluteString == "about:blank" { decisionHandler(.allow); return }
-            if let origin, WebPane.isSameOrigin(target, origin) { decisionHandler(.allow); return }
+            if let origin, WebPane.isSameOrigin(target, origin) {
+                let isMainFrame = navigationAction.targetFrame?.isMainFrame ?? true
+                decisionHandler(WebPane.isAllowedSameOriginNavigation(target, origin: origin, isMainFrame: isMainFrame) ? .allow : .cancel)
+                return
+            }
             decisionHandler(.cancel)
             openExternally(target)
         }
@@ -578,9 +666,17 @@ struct WebPane: NSViewRepresentable {
         private func trackDownload(_ download: WKDownload) {
             download.delegate = self
             activeDownloads[ObjectIdentifier(download)] = download
+            onActiveDownloadsChanged(activeDownloads.count)
         }
 
         // MARK: WKDownloadDelegate
+
+        func download(_ download: WKDownload,
+                      willPerformHTTPRedirection response: HTTPURLResponse,
+                      newRequest request: URLRequest,
+                      decisionHandler: @escaping @MainActor (WKDownload.RedirectPolicy) -> Void) {
+            decisionHandler(WebPane.downloadRedirectPolicy(for: request.url, origin: origin))
+        }
 
         func download(_ download: WKDownload,
                       decideDestinationUsing response: URLResponse,
@@ -591,13 +687,23 @@ struct WebPane: NSViewRepresentable {
             panel.nameFieldStringValue = WebPane.safeDownloadFilename(suggestedFilename)
             panel.directoryURL = FileManager.default.urls(for: .downloadsDirectory, in: .userDomainMask).first
             let finish: (NSApplication.ModalResponse) -> Void = { [weak self] resp in
-                let dest = resp == .OK ? panel.url : nil
-                if let dest {
-                    self?.downloadDestinations[ObjectIdentifier(download)] = dest
-                } else {
-                    self?.activeDownloads.removeValue(forKey: ObjectIdentifier(download))
+                let key = ObjectIdentifier(download)
+                guard resp == .OK, let dest = panel.url else {
+                    self?.activeDownloads.removeValue(forKey: key)
+                    if let self { self.onActiveDownloadsChanged(self.activeDownloads.count) }
+                    completionHandler(nil)
+                    return
                 }
-                completionHandler(dest)
+                do {
+                    try WebPane.prepareDownloadDestination(dest)
+                    self?.downloadDestinations[key] = dest
+                    completionHandler(dest)
+                } catch {
+                    self?.activeDownloads.removeValue(forKey: key)
+                    if let self { self.onActiveDownloadsChanged(self.activeDownloads.count) }
+                    self?.onDownloadNotice("Download failed: \(error.localizedDescription)", nil)
+                    completionHandler(nil)
+                }
             }
             if let window = webView?.window {
                 panel.beginSheetModal(for: window, completionHandler: finish)
@@ -609,6 +715,7 @@ struct WebPane: NSViewRepresentable {
         func downloadDidFinish(_ download: WKDownload) {
             let key = ObjectIdentifier(download)
             activeDownloads.removeValue(forKey: key)
+            onActiveDownloadsChanged(activeDownloads.count)
             if let dest = downloadDestinations.removeValue(forKey: key) {
                 onDownloadNotice("Saved \(dest.lastPathComponent)", dest)
             }
@@ -617,6 +724,7 @@ struct WebPane: NSViewRepresentable {
         func download(_ download: WKDownload, didFailWithError error: Error, resumeData: Data?) {
             let key = ObjectIdentifier(download)
             activeDownloads.removeValue(forKey: key)
+            onActiveDownloadsChanged(activeDownloads.count)
             downloadDestinations.removeValue(forKey: key)
             let ns = error as NSError
             if ns.domain == NSURLErrorDomain && ns.code == NSURLErrorCancelled { return }
@@ -644,14 +752,18 @@ struct WebPane: NSViewRepresentable {
             }
         }
 
-        // target=_blank / window.open: same-origin loads in this view, anything else goes to the browser.
+        // target=_blank / window.open: same-origin SPA root loads in this view, non-root (/api/*) is ignored,
+        // and any other origin goes to the default browser.
         func webView(_ webView: WKWebView,
                      createWebViewWith configuration: WKWebViewConfiguration,
                      for navigationAction: WKNavigationAction,
                      windowFeatures: WKWindowFeatures) -> WKWebView? {
             if let target = navigationAction.request.url {
                 if let origin, WebPane.isSameOrigin(target, origin) {
-                    if isTunnelAlive() { webView.load(URLRequest(url: target)) }
+                    if WebPane.isAllowedSameOriginNavigation(target, origin: origin, isMainFrame: true),
+                       isTunnelAlive() {
+                        webView.load(URLRequest(url: target))
+                    }
                 } else {
                     openExternally(target)
                 }
@@ -730,7 +842,10 @@ struct WebPane: NSViewRepresentable {
             onNavCapability(webView.canGoBack, webView.canGoForward)
             if let route = pendingRoute {
                 pendingRoute = nil
-                navigate(route, in: webView)
+                // Skip a second load when the entry URL already carried `#code=<hex>&next=<route>`.
+                if route.percentEncodedPath != WebPane.entryNextRoute(from: origin) {
+                    navigate(route, in: webView)
+                }
             }
             focusWebView(webView)
         }
@@ -756,7 +871,6 @@ struct WebPane: NSViewRepresentable {
         }
     }
 
-    #if DEBUG
     static func selfCheck() -> [String] {
         var f: [String] = []
         func chk(_ c: Bool, _ m: String) { if !c { f.append("WebPane: " + m) } }
@@ -799,7 +913,56 @@ struct WebPane: NSViewRepresentable {
             chk(isAllowedDownloadTarget(blob, origin: a), "blob download rejected")
             chk(isAllowedDownloadTarget(b, origin: a), "same-origin download rejected")
             chk(!isAllowedDownloadTarget(ext, origin: a), "foreign download allowed")
+            chk(downloadRedirectPolicy(for: b, origin: a) == .allow, "same-origin download redirect blocked")
+            chk(downloadRedirectPolicy(for: ext, origin: a) == .cancel, "foreign download redirect allowed")
+            chk(downloadRedirectPolicy(for: nil, origin: a) == .cancel, "nil download redirect allowed")
         }
+        chk(Coordinator.instancesRespond(to: NSSelectorFromString("download:willPerformHTTPRedirection:newRequest:decisionHandler:")),
+            "Coordinator missing WKDownloadDelegate redirect selector")
+        // Download overwrite destination unlink (WKDownloadDelegate.h:67-69).
+        let dlDir = FileManager.default.temporaryDirectory.appendingPathComponent("ferret-dl-check-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: dlDir) }
+        try? FileManager.default.createDirectory(at: dlDir, withIntermediateDirectories: true)
+        let existingFile = dlDir.appendingPathComponent("mission.sarif.json")
+        try? Data("{}".utf8).write(to: existingFile)
+        chk(FileManager.default.fileExists(atPath: existingFile.path), "fixture download file not created")
+        do {
+            try prepareDownloadDestination(existingFile)
+            chk(!FileManager.default.fileExists(atPath: existingFile.path), "existing download file was not unlinked for Replace")
+            try prepareDownloadDestination(existingFile)   // non-existent path is a no-op
+        } catch {
+            f.append("WebPane: prepareDownloadDestination threw on file: \(error)")
+        }
+        var refusedDir = false
+        do { try prepareDownloadDestination(dlDir) } catch { refusedDir = true }
+        chk(refusedDir && FileManager.default.fileExists(atPath: dlDir.path), "prepareDownloadDestination did not refuse directory")
+
+        // Same-origin main-frame navigations restricted strictly to SPA root ("/" or "").
+        if let spaRoot = URL(string: "http://127.0.0.1:5000/"),
+           let spaBare = URL(string: "http://127.0.0.1:5000"),
+           let spaRoute = URL(string: "http://127.0.0.1:5000/#/s/s-1"),
+           let apiPath = URL(string: "http://127.0.0.1:5000/api/status"),
+           let apiSarif = URL(string: "http://127.0.0.1:5000/api/missions/m1/sarif"),
+           let doubleSlash = URL(string: "http://127.0.0.1:5000//api/status") {
+            chk(isAllowedSameOriginNavigation(spaRoot, origin: a, isMainFrame: true), "SPA root / blocked")
+            chk(isAllowedSameOriginNavigation(spaBare, origin: a, isMainFrame: true), "SPA bare origin blocked")
+            chk(isAllowedSameOriginNavigation(spaRoute, origin: a, isMainFrame: true), "SPA hash route blocked")
+            chk(!isAllowedSameOriginNavigation(apiPath, origin: a, isMainFrame: true), "/api/status allowed on main frame")
+            chk(!isAllowedSameOriginNavigation(apiSarif, origin: a, isMainFrame: true), "/api/missions/.../sarif allowed on main frame")
+            chk(!isAllowedSameOriginNavigation(b, origin: a, isMainFrame: true), "/app.js allowed on main frame")
+            chk(!isAllowedSameOriginNavigation(doubleSlash, origin: a, isMainFrame: true), "//api/status allowed on main frame")
+            chk(!isAllowedSameOriginNavigation(c, origin: a, isMainFrame: true), "different port allowed")
+        }
+
+        // #code=<hex>&next=<route> folding & extraction.
+        let entryRewritten = applyingNextRoute(.fragment("/s/s-1/evidence"), toEntryURL: a)
+        chk(entryRewritten.absoluteString == "http://127.0.0.1:5000/#code=x&next=/s/s-1/evidence",
+            "applyingNextRoute failed: \(entryRewritten.absoluteString)")
+        chk(entryNextRoute(from: entryRewritten) == "/s/s-1/evidence", "entryNextRoute failed")
+        chk(entryNextRoute(from: a) == nil, "entryNextRoute returned non-nil without &next=")
+        let entryReplaced = applyingNextRoute(.inbox, toEntryURL: entryRewritten)
+        chk(entryReplaced.absoluteString == "http://127.0.0.1:5000/#code=x&next=/inbox",
+            "applyingNextRoute did not replace existing &next=: \(entryReplaced.absoluteString)")
         chk(safeDownloadFilename("../../secret.har") == "secret.har", "filename traversal not stripped")
         chk(safeDownloadFilename("") == "download", "empty filename fallback")
         if let s1 = URL(string: "http://127.0.0.1:5000/#/s/s-1"),
@@ -874,5 +1037,4 @@ struct WebPane: NSViewRepresentable {
             "pinch cancel did not clear active state")
         return f
     }
-    #endif
 }

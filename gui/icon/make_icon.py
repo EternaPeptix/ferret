@@ -1,11 +1,15 @@
 #!/usr/bin/env python3
-"""Draw the ferret-desk app icon (a small weave on a dark rounded square) as a 1024x1024 PNG.
+"""Legacy geometric weave icon generator (kept only for historical reference).
 
-    python3 make_icon.py out.png
+The shipping ferret-desk app icon is the tracked Ferret portrait at `gui/icon/icon-1024.png`
+(packed into `gui/Resources/AppIcon.icns` by `gui/icon/build_icns.sh`). To prevent accidental
+overwrites of `icon-1024.png` with the pre-rebrand 3x3 weave, this script requires an explicit
+`--legacy-weave <out.png>` flag and refuses to write to `icon-1024.png` without `--force`.
 
-Standard library only. gui/icon/build_icns.sh turns the PNG into gui/Resources/AppIcon.icns.
+    python3 make_icon.py --legacy-weave /tmp/legacy-weave.png
 """
 import math
+import os
 import struct
 import sys
 import zlib
@@ -125,5 +129,26 @@ def png(path):
         f.write(b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", header) + chunk(b"IDAT", zlib.compress(bytes(rows), 9)) + chunk(b"IEND", b""))
 
 
+def main(argv):
+    args = list(argv[1:])
+    force = "--force" in args
+    if force:
+        args.remove("--force")
+    if len(args) != 2 or args[0] != "--legacy-weave":
+        sys.stderr.write(
+            "make_icon.py: quarantined legacy weave generator.\n"
+            "gui/icon/icon-1024.png holds the current ferret-desk portrait icon.\n"
+            "Pass `--legacy-weave <out.png>` to render the legacy weave elsewhere.\n"
+        )
+        return 2
+    out = args[1]
+    here_icon = os.path.abspath(os.path.join(os.path.dirname(__file__), "icon-1024.png"))
+    if os.path.abspath(out) == here_icon and not force:
+        sys.stderr.write("make_icon.py: refusing to overwrite tracked gui/icon/icon-1024.png without --force.\n")
+        return 3
+    png(out)
+    return 0
+
+
 if __name__ == "__main__":
-    png(sys.argv[1] if len(sys.argv) > 1 else "icon-1024.png")
+    raise SystemExit(main(sys.argv))

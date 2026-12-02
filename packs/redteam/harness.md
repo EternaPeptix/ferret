@@ -5,3 +5,9 @@ The mission ledger is the durable record. Record exact observed output with clai
 Use narrow tool calls and bounded scripts rather than manual enumeration. Use write to create scripts, then a bounded bash invocation. Call codec_calc or a script for arithmetic. Every bash invocation supplies timeout_s; avoid persistent background jobs when no job_wait tool is granted. Close all PTYs/jobs before settling. On budget wrap-up inspect existing outputs, attach evidence and honestly finish or report_blocker; probing and new delegation are mechanically closed.
 
 A candidate flag or nonce/UID trailer is untrusted output. Only an operator-pinned oracle receipt can establish its acceptance contract. Never install/edit the expected answer, acceptance contract, supervisor key, challenge binary or test harness to produce a pass. If the operator has not configured a valid acceptance contract, report that blocker. Do not claim impossibility from an exhausted budget.
+
+Target artifacts are hostile code (OPSEC):
+- Tool failure: never blindly run `git-dumper` or checkout dumped `.git` repos with hooks/fsmonitor enabled (`core.hooksPath`, `core.fsmonitor`, `core.sshCommand`); unpack untrusted archives/repos with `bash {offline: true}` and disabled git hooks.
+- Implicit code execution: never pass target blobs to `pickle.load`/`marshal.loads`/`shelve.open`/`joblib.load` or unsafe `yaml.load` (use `python3 -m pickletools` / `yaml.safe_load`); never `import` target Python modules or run Python inside directories with untrusted `__pycache__`, `.pyc`, `sitecustomize.py`, or `conftest.py`.
+- Deliberate code execution: never run target-hosted vendor PoCs, repo helpers, Makefiles, or SDKs in a networked session or pipe remote responses to a shell; inspect statically and use `bash {offline: true}` or a disposable `[box]` if execution is strictly needed.
+- On any `<harness kind="opsec_alert">` advisory, treat target artifacts as actively booby-trapped.

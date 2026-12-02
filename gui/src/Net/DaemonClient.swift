@@ -36,8 +36,9 @@ final class DaemonClient: @unchecked Sendable {
         var item_kind: String?
         var text: String?
         var blocking: Bool?
+        var call_id: String? = nil
         /// For a scope request, the hosts it asks for.
-        var options: [String]?
+        var options: [String]? = nil
         /// A scope request is a non-blocking approval item whose options are the hosts. It waits for
         /// the operator without stopping the session; the page has the Approve button.
         var isScopeRequest: Bool {
@@ -107,12 +108,66 @@ final class DaemonClient: @unchecked Sendable {
         return c
     }
 
-    /// `<base>/#code=<code>`: the page exchanges the code itself; no token is in the URL.
-    static func codeEntryURL(base: String, code: String) -> URL? {
+    /// `<base>/#code=<code>` (or `<base>/#code=<code>&next=/...`): the page exchanges the code itself
+    /// and replaces the fragment onto `#<next>` so no spent `#code=` stays in history; no token is in the URL.
+    static func codeEntryURL(base: String, code: String, next: String? = nil) -> URL? {
         guard var c = URLComponents(string: base) else { return nil }
         c.path = "/"; c.query = nil
-        c.fragment = "code=" + code
+        if let next, next.hasPrefix("/"), next != "/",
+           !next.contains("\n"), !next.contains("\r"), !next.contains(" ") {
+            let safeNext = next
+                .replacingOccurrences(of: "&", with: "%26")
+                .replacingOccurrences(of: "#", with: "%23")
+            c.percentEncodedFragment = "code=" + code + "&next=" + safeNext
+        } else {
+            c.percentEncodedFragment = "code=" + code
+        }
         return c.url
+    }
+
+    /// SSE subscription path: passes `?client=ferret-desk` on loopback HTTP when macOS notifications are
+    /// `.authorized` so `ferretd` suppresses duplicate fallback `/usr/bin/osascript` banners.
+    static func eventsPath(baseURL: String, notificationsAuthorized: Bool) -> String {
+        (notificationsAuthorized && isLoopbackHTTP(baseURL)) ? "/api/events?client=ferret-desk" : "/api/events"
+    }
+
+    /// Principle 4 authorship prefixes mirroring `crates/ferret-agent/src/runtime.rs:5324-5362`.
+    static let unverifiedTitlePrefix = "unverified: "
+    static let unverifiedTextPrefix = "[From the agent, unverified] "
+    static let openHeading = "Still open:"
+
+    /// Child session titles were written by a model (`agent_spawn`), so notifications mark them `unverified: `.
+    static func formatNoticeTitle(_ rawTitle: String?, session: String, isChild: Bool) -> String {
+        let base = (rawTitle?.isEmpty == false) ? rawTitle! : session
+        return isChild ? unverifiedTitlePrefix + base : base
+    }
+
+    /// Items opened by a model tool call (`call_id != nil`) carry `[From the agent, unverified] ` at the start;
+    /// harness-opened items (`call_id == nil`) carry the label only on `Still open:` paragraphs quoting the ledger.
+    static func formatNoticeText(for item: ItemLite) -> String {
+        let raw = item.text ?? ""
+        let body: String
+        if item.isScopeRequest {
+            let hosts = (item.options ?? []).joined(separator: ", ")
+            if hosts.isEmpty {
+                body = raw
+            } else if raw.isEmpty {
+                body = "Wants network access to \(hosts)."
+            } else if raw.contains(hosts) {
+                body = raw
+            } else {
+                body = "Wants network access to \(hosts). \(raw)"
+            }
+        } else {
+            body = raw
+        }
+        if item.call_id != nil {
+            return unverifiedTextPrefix + body
+        }
+        return body
+            .components(separatedBy: "\n\n")
+            .map { $0.hasPrefix(openHeading) ? unverifiedTextPrefix + $0 : $0 }
+            .joined(separator: "\n\n")
     }
 
     /// The only text the app puts on the pasteboard: scheme, host and port of the daemon, nothing that
@@ -132,7 +187,9 @@ final class DaemonClient: @unchecked Sendable {
         req.setValue("Bearer " + token, forHTTPHeaderField: "Authorization")
         let cfg = URLSessionConfiguration.ephemeral
         cfg.timeoutIntervalForRequest = 5
-        let session = URLSession(configuration: cfg)
+        cfg.httpShouldSetCookies = false
+        cfg.httpCookieAcceptPolicy = .never
+        let session = URLSession(configuration: cfg, delegate: NoRedirectDelegate(), delegateQueue: nil)
         defer { session.finishTasksAndInvalidate() }
         do {
             let (data, resp) = try await session.data(for: req)
@@ -400,7 +457,9 @@ final class DaemonClient: @unchecked Sendable {
                 sessions[id] = s
                 return (st.open_inbox ?? 0) != before ? [.inbox] : []
             case "record":
-                if let k = ev.record?.kind, k.hasPrefix("inbox") { return [.inbox] }
+                if let k = ev.record?.kind, k.hasPrefix("inbox") {
+                    return sessions[ev.session ?? ""] == nil ? [.sessions, .inbox] : [.inbox]
+                }
                 return []
             case "settled", "lagged":
                 return [.sessions, .inbox]
@@ -541,6 +600,7 @@ final class DaemonClient: @unchecked Sendable {
     func start(baseURL: String,
                token: String?,
                initialNotifications: NotificationSeed? = nil,
+               notificationsAuthorized: @escaping @Sendable () -> Bool = { false },
                onCounts: @escaping @Sendable (Counts) -> Void,
                onNotify: @escaping @Sendable (InboxNotice) -> Void,
                onResolve: @escaping @Sendable (_ itemId: String) -> Void = { _ in },
@@ -551,6 +611,7 @@ final class DaemonClient: @unchecked Sendable {
         stop()
         let runner = Runner(baseURL: baseURL, token: token,
                             initialNotifications: initialNotifications,
+                            notificationsAuthorized: notificationsAuthorized,
                             onCounts: onCounts, onNotify: onNotify, onResolve: onResolve, onMode: onMode,
                             onFeedStatus: onFeedStatus,
                             onNotificationState: onNotificationState,
@@ -626,17 +687,12 @@ final class DaemonClient: @unchecked Sendable {
             feed.failed("inbox", reason: reason)
         }
 
-        /// Build the notice for an inbox item; a scope request names the hosts it waits on.
+        /// Build the notice for an inbox item, enforcing Principle 4 model-authorship prefixes (`runtime.rs:5324-5362`).
         func notice(for e: InboxLite) -> InboxNotice {
-            let base = e.item.text ?? ""
-            let text: String
-            if e.item.isScopeRequest {
-                let hosts = (e.item.options ?? []).joined(separator: ", ")
-                text = hosts.isEmpty ? base : "Wants network access to \(hosts). \(base)"
-            } else {
-                text = base
-            }
-            return InboxNotice(itemId: e.item.item_id, session: e.session, title: e.title ?? e.session, text: text, isScope: e.item.isScopeRequest)
+            let isChild = model.sessions[e.session]?.parent != nil
+            let title = DaemonClient.formatNoticeTitle(e.title, session: e.session, isChild: isChild)
+            let text = DaemonClient.formatNoticeText(for: e.item)
+            return InboxNotice(itemId: e.item.item_id, session: e.session, title: title, text: text, isScope: e.item.isScopeRequest)
         }
     }
 
@@ -645,6 +701,7 @@ final class DaemonClient: @unchecked Sendable {
     private final class Runner: @unchecked Sendable {
         let baseURL: String
         let token: String?
+        let notificationsAuthorized: @Sendable () -> Bool
         let onCounts: @Sendable (Counts) -> Void
         let onNotify: @Sendable (InboxNotice) -> Void
         let onResolve: @Sendable (String) -> Void
@@ -660,6 +717,7 @@ final class DaemonClient: @unchecked Sendable {
 
         init(baseURL: String, token: String?,
              initialNotifications: NotificationSeed?,
+             notificationsAuthorized: @escaping @Sendable () -> Bool,
              onCounts: @escaping @Sendable (Counts) -> Void,
              onNotify: @escaping @Sendable (InboxNotice) -> Void,
              onResolve: @escaping @Sendable (String) -> Void,
@@ -668,6 +726,7 @@ final class DaemonClient: @unchecked Sendable {
              onNotificationState: @escaping @Sendable (NotificationSeed) -> Void,
              onDaemonRestart: @escaping @Sendable () -> Void) {
             self.baseURL = baseURL; self.token = token
+            self.notificationsAuthorized = notificationsAuthorized
             self.onCounts = onCounts; self.onNotify = onNotify; self.onResolve = onResolve; self.onMode = onMode
             self.onFeedStatus = onFeedStatus
             self.onNotificationState = onNotificationState
@@ -681,7 +740,7 @@ final class DaemonClient: @unchecked Sendable {
             cfg.timeoutIntervalForRequest = 45      // the stream sends a keep-alive every 15 s
             cfg.httpShouldSetCookies = false
             cfg.httpCookieAcceptPolicy = .never
-            session = URLSession(configuration: cfg)
+            session = URLSession(configuration: cfg, delegate: NoRedirectDelegate(), delegateQueue: nil)
         }
 
         func request(_ path: String) -> URLRequest? {
@@ -775,7 +834,8 @@ final class DaemonClient: @unchecked Sendable {
         }
 
         func stream() async throws {
-            guard let r = request("/api/events") else { throw URLError(.badURL) }
+            let path = DaemonClient.eventsPath(baseURL: baseURL, notificationsAuthorized: notificationsAuthorized())
+            guard let r = request(path) else { throw URLError(.badURL) }
             // URLSession hands back the response only once the first body bytes arrive, and an idle
             // daemon sends none for up to 15 s (the keep-alive). Take a snapshot meanwhile so the
             // counts are right at once; a second one below closes the gap before the stream opened.
@@ -897,7 +957,6 @@ final class DaemonClient: @unchecked Sendable {
 
     // MARK: self-checks
 
-    #if DEBUG
     static func selfCheck() -> [String] {
         var f: [String] = []
         func chk(_ c: Bool, _ m: String) { if !c { f.append("DaemonClient: " + m) } }
@@ -1019,10 +1078,75 @@ final class DaemonClient: @unchecked Sendable {
             chk(need.contains(.inbox) && m3.sessions["s1"] == nil, "archived session event must remove session and refresh inbox")
         } else { f.append("DaemonClient: archived session event did not decode") }
 
-        // Login entry URL: it carries a code and never the token.
+        // Login entry URL: it carries a code (and optional &next=/...), never the token.
         chk(codeEntryURL(base: "http://127.0.0.1:7878", code: "0a1b2c")?.absoluteString == "http://127.0.0.1:7878/#code=0a1b2c",
             "code url: \(codeEntryURL(base: "http://127.0.0.1:7878", code: "0a1b2c")?.absoluteString ?? "nil")")
+        chk(codeEntryURL(base: "http://127.0.0.1:7878", code: "0a1b2c", next: "/s/s-1/evidence")?.absoluteString
+            == "http://127.0.0.1:7878/#code=0a1b2c&next=/s/s-1/evidence",
+            "code url with next failed: \(codeEntryURL(base: "http://127.0.0.1:7878", code: "0a1b2c", next: "/s/s-1/evidence")?.absoluteString ?? "nil")")
+        chk(codeEntryURL(base: "http://127.0.0.1:7878", code: "0a1b2c", next: "/")?.absoluteString == "http://127.0.0.1:7878/#code=0a1b2c",
+            "code url root next should omit &next=/")
+        chk(codeEntryURL(base: "http://127.0.0.1:7878", code: "0a1b2c", next: "https://evil.example")?.absoluteString
+            == "http://127.0.0.1:7878/#code=0a1b2c",
+            "code url accepted non-relative next")
         chk(!(codeEntryURL(base: "http://127.0.0.1:7878", code: "0a1b2c")?.absoluteString.contains("token") ?? true), "code url mentions token")
+        chk(eventsPath(baseURL: "http://127.0.0.1:7878", notificationsAuthorized: true) == "/api/events?client=ferret-desk",
+            "eventsPath loopback authorized")
+        chk(eventsPath(baseURL: "http://127.0.0.1:7878", notificationsAuthorized: false) == "/api/events",
+            "eventsPath loopback unauthorized")
+        chk(eventsPath(baseURL: "https://studio.example.com:7878", notificationsAuthorized: true) == "/api/events",
+            "eventsPath non-loopback https must stay /api/events")
+
+        // Principle 4 model-authorship prefixes on notifications (runtime.rs:5324-5362).
+        var authSync = SyncState()
+        authSync.model.replaceSessions([
+            SessionLite(id: "lead", title: "Audit API", parent: nil, archived: false, status: nil),
+            SessionLite(id: "scout-1", title: "Check OIDC", parent: "lead", archived: false, status: nil),
+        ])
+        let decodedCallItem = try? JSONDecoder().decode(
+            InboxLite.self,
+            from: Data("{\"session\":\"scout-1\",\"title\":\"Check OIDC\",\"item\":{\"item_id\":\"ic1\",\"item_kind\":\"question\",\"text\":\"Proceed with fuzzing?\",\"blocking\":true,\"call_id\":\"call_42\"}}".utf8)
+        )
+        if let decodedCallItem {
+            chk(decodedCallItem.item.call_id == "call_42", "ItemLite did not decode call_id")
+            let childNotice = authSync.notice(for: decodedCallItem)
+            chk(childNotice.title == "unverified: Check OIDC", "child notice title missing unverified prefix: \(childNotice.title)")
+            chk(childNotice.text == "[From the agent, unverified] Proceed with fuzzing?",
+                "call_id notice text missing unverified prefix: \(childNotice.text)")
+        } else {
+            f.append("DaemonClient: InboxLite with call_id failed to decode")
+        }
+        let harnessGateItem = InboxLite(
+            session: "lead",
+            title: "Audit API",
+            item: ItemLite(
+                item_id: "ig1",
+                item_kind: "parked",
+                text: "Step budget exhausted.\n\nStill open:\nquestion q1 (waiting for the operator): confirm prod host",
+                blocking: true,
+                call_id: nil
+            )
+        )
+        let gateNotice = authSync.notice(for: harnessGateItem)
+        chk(gateNotice.title == "Audit API", "root session title wrongly prefixed: \(gateNotice.title)")
+        chk(gateNotice.text == "Step budget exhausted.\n\n[From the agent, unverified] Still open:\nquestion q1 (waiting for the operator): confirm prod host",
+            "Still open paragraph not prefixed cleanly: \(gateNotice.text)")
+        let scopeCallItem = InboxLite(
+            session: "scout-1",
+            title: "Check OIDC",
+            item: ItemLite(
+                item_id: "is1",
+                item_kind: "approval",
+                text: "Need OIDC discovery doc",
+                blocking: false,
+                call_id: "call_99",
+                options: ["idp.example.test"]
+            )
+        )
+        let scopeNotice = authSync.notice(for: scopeCallItem)
+        chk(scopeNotice.title == "unverified: Check OIDC"
+            && scopeNotice.text == "[From the agent, unverified] Wants network access to idp.example.test. Need OIDC discovery doc",
+            "scope notice authorship formatting failed: \(scopeNotice)")
         chk(parseLoginCode(Data("{\"code\":\"00ff00ff00ff00ff\",\"expires_in_s\":60}".utf8)) == "00ff00ff00ff00ff", "login code parse")
         chk(parseLoginCode(Data("{\"code\":\"zz\",\"expires_in_s\":60}".utf8)) == nil, "short login code accepted")
         chk(parseLoginCode(Data("{\"code\":\"00ff00ff00ff00zz\",\"expires_in_s\":60}".utf8)) == nil, "non-hex login code accepted")
@@ -1113,5 +1237,4 @@ final class DaemonClient: @unchecked Sendable {
         chk(reconRes?.fresh.map(\.itemId) == ["i2"] && reconRes?.resolved == ["i1"], "reconnect seed sync failed")
         return f
     }
-    #endif
 }

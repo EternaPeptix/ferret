@@ -928,6 +928,16 @@ impl Client {
         self.call(Method::GET, &format!("/api/missions/{}/sarif", segment(mission.as_str())), query, None).await
     }
 
+    pub async fn advisory(&self, mission: &MissionId, query: &[(&str, String)]) -> Result<String, String> {
+        let path = format!("/api/missions/{}/advisory.md", segment(mission.as_str()));
+        let response = self.send_raw(Method::GET, &path, query, None, Some(REQUEST_TIMEOUT)).await?;
+        let bytes = tokio::time::timeout(REQUEST_TIMEOUT, response.bytes())
+            .await
+            .map_err(|_| LOST.to_string())?
+            .map_err(|e| self.transport_error(&Method::GET, &path, e))?;
+        Ok(String::from_utf8_lossy(&bytes).into_owned())
+    }
+
     pub async fn export_har(
         &self,
         mission: &MissionId,

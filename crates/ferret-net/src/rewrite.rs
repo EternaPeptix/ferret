@@ -843,15 +843,29 @@ impl RewriteSet {
         target: &str,
         headers: &[(String, Vec<u8>)],
     ) -> Option<RewrittenHead> {
+        self.apply_request_head_with_cap(host, method, target, headers, None)
+    }
+
+    /// Like [`RewriteSet::apply_request_head_for_capture`], starting capture-side headers from
+    /// `initial_cap_headers` when an earlier stage (such as S3 credential injection) already built
+    /// a redacted header set.
+    pub(crate) fn apply_request_head_with_cap(
+        &self,
+        host: &str,
+        method: &str,
+        target: &str,
+        headers: &[(String, Vec<u8>)],
+        initial_cap_headers: Option<&[(String, Vec<u8>)]>,
+    ) -> Option<RewrittenHead> {
         if self.rules.is_empty() {
             return None;
         }
         let mut cur_method = method.to_string();
         let mut cur_target = target.to_string();
         let mut cur_headers = headers.to_vec();
-        let mut cap_headers = headers.to_vec();
+        let mut cap_headers = initial_cap_headers.unwrap_or(headers).to_vec();
         let mut applied = Vec::new();
-        let mut sensitive_applied = false;
+        let mut sensitive_applied = initial_cap_headers.is_some();
 
         for rule in self.rules.iter().filter(|r| r.phase == RewritePhase::Request && !r.touches_body) {
             if !rule.matches_request(host, &cur_method, &cur_target, &cur_headers, None) {
@@ -904,6 +918,18 @@ impl RewriteSet {
     /// Like [`RewriteSet::apply_raw_request_head_parts`], returning both wire bytes and capture-safe
     /// bytes where `sensitive: true` actions are replaced by `[redacted]`.
     pub fn apply_raw_request_head_for_capture(&self, host: &str, raw_head: &[u8]) -> Option<RewrittenRawHead> {
+        self.apply_raw_request_head_with_cap(host, raw_head, None)
+    }
+
+    /// Like [`RewriteSet::apply_raw_request_head_for_capture`], starting capture-side headers from
+    /// `initial_cap_head` when an earlier stage (such as S3 credential injection) already built a
+    /// redacted request head.
+    pub(crate) fn apply_raw_request_head_with_cap(
+        &self,
+        host: &str,
+        raw_head: &[u8],
+        initial_cap_head: Option<&[u8]>,
+    ) -> Option<RewrittenRawHead> {
         if self.rules.is_empty() {
             return None;
         }
@@ -918,7 +944,20 @@ impl RewriteSet {
         let ver = if req.version == Some(0) { "HTTP/1.0" } else { "HTTP/1.1" };
         let headers: Vec<(String, Vec<u8>)> =
             req.headers.iter().map(|h| (h.name.to_string(), h.value.to_vec())).collect();
-        let rw = self.apply_request_head_for_capture(host, method, target, &headers)?;
+        let initial_cap = match initial_cap_head {
+            None => None,
+            Some(cap_raw) => {
+                let mut cap_slots = [httparse::EMPTY_HEADER; 128];
+                let mut cap_req = httparse::Request::new(&mut cap_slots);
+                match cap_req.parse(cap_raw) {
+                    Ok(httparse::Status::Complete(_)) => {
+                        Some(cap_req.headers.iter().map(|h| (h.name.to_string(), h.value.to_vec())).collect::<Vec<_>>())
+                    }
+                    _ => return None,
+                }
+            }
+        };
+        let rw = self.apply_request_head_with_cap(host, method, target, &headers, initial_cap.as_deref())?;
         let trailing = raw_head.get(n..).unwrap_or(&[]);
         let render = |hdrs: &[(String, Vec<u8>)]| -> Vec<u8> {
             let mut out = format!("{} {} {ver}\r\n", rw.method, rw.target).into_bytes();

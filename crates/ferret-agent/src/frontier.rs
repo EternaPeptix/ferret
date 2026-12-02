@@ -35,7 +35,7 @@
 use crate::hud::one_line;
 use ferret_core::event::{Event, Record, ToolClass, ToolStatus};
 use ferret_core::ledger::{ClaimStatus, LedgerState, StepStatus};
-use ferret_core::security_state::CoverageDisposition;
+use ferret_core::security_state::{CoverageDisposition, StaleControl};
 use ferret_core::CallId;
 use std::collections::HashSet;
 
@@ -69,6 +69,12 @@ pub struct Frontier {
     pub attempts_run: u64,
     /// Reflections recorded in the ledger (`reflect`).
     pub reflections: usize,
+    /// Active structured findings (`fn-*`) refuted by an independent verifier (id only).
+    pub findings_refuted: Vec<FrontierItem>,
+    /// Active structured findings (`fn-*`) still unverified (id only).
+    pub findings_unverified: Vec<FrontierItem>,
+    /// Ruled-out coverage controls whose backing file changed or disappeared (id only).
+    pub stale_controls: Vec<FrontierItem>,
 }
 
 fn item(id: &str, text: &str) -> FrontierItem {
@@ -106,6 +112,21 @@ pub fn frontier(ledger: &LedgerState, now_ms: u64) -> Frontier {
     f.surfaces_total = sec.assets.len();
     f.surfaces_closed = f.surfaces_total.saturating_sub(f.untested.len());
     f.reflections = ledger.reflections.len();
+    for finding in sec.refuted_findings() {
+        f.findings_refuted.push(item(&finding.id, ""));
+    }
+    for finding in sec.unverified_findings() {
+        f.findings_unverified.push(item(&finding.id, ""));
+    }
+    f
+}
+
+/// Pure over ledger + pre-computed stale controls (IDs only; no workspace I/O here).
+pub fn frontier_with_stale(ledger: &LedgerState, now_ms: u64, stale: &[StaleControl]) -> Frontier {
+    let mut f = frontier(ledger, now_ms);
+    for s in stale {
+        f.stale_controls.push(item(&s.coverage_id, ""));
+    }
     f
 }
 
@@ -130,9 +151,12 @@ pub fn attempts_run(records: &[Record]) -> u64 {
 }
 
 impl Frontier {
-    /// No open lead, no untested surface and nothing set aside: the ledger shows no open route.
+    /// No open lead, no untested surface, no stale control, and nothing set aside: the ledger shows no open route.
     pub fn no_open_route(&self) -> bool {
-        self.open_leads.is_empty() && self.untested.is_empty() && self.set_aside.is_empty()
+        self.open_leads.is_empty()
+            && self.untested.is_empty()
+            && self.set_aside.is_empty()
+            && self.stale_controls.is_empty()
     }
 
     /// True when there is nothing at all to show (all lists empty, no surfaces, attempts 0).
@@ -145,6 +169,9 @@ impl Frontier {
             && self.surfaces_total == 0
             && self.attempts_run == 0
             && self.reflections == 0
+            && self.findings_refuted.is_empty()
+            && self.findings_unverified.is_empty()
+            && self.stale_controls.is_empty()
     }
 }
 
@@ -193,6 +220,27 @@ pub fn render(f: &Frontier) -> Option<String> {
     if f.reflections > 0 {
         lines.push(format!("- Reflections recorded: {}", f.reflections));
     }
+    if !f.findings_refuted.is_empty() {
+        lines.push(format!(
+            "- Findings refuted by verifier: {} ({}) — inspect objections and gather new evidence or withdraw",
+            f.findings_refuted.len(),
+            id_list(&f.findings_refuted)
+        ));
+    }
+    if !f.findings_unverified.is_empty() {
+        lines.push(format!(
+            "- Unverified findings: {} ({}) — dispatch verify with finding id",
+            f.findings_unverified.len(),
+            id_list(&f.findings_unverified)
+        ));
+    }
+    if !f.stale_controls.is_empty() {
+        lines.push(format!(
+            "- Stale ruled-out controls: {} ({}) — backing file changed or missing; re-check with security_query view: stale",
+            f.stale_controls.len(),
+            id_list(&f.stale_controls)
+        ));
+    }
     if f.attempts_run > 0 {
         lines.push(format!(
             "- Attempts run in this session: {}; ruled out with evidence: {}. A failed attempt rules out that attempt, not the approach.",
@@ -231,6 +279,12 @@ pub fn directions(f: &Frontier, max: usize) -> Vec<String> {
     for u in &f.untested {
         all.push(format!("- untested surface {}", u.id));
     }
+    for s in &f.stale_controls {
+        all.push(format!("- stale ruled-out control {} — backing file changed; re-check", s.id));
+    }
+    for r in &f.findings_refuted {
+        all.push(format!("- refuted finding {} — address verifier objections or withdraw", r.id));
+    }
     let leads = |kind: Kind| f.open_leads.iter().filter(move |i| kind_of(&i.id) == kind);
     for i in leads(Kind::Plan) {
         all.push(format!("- open plan step {}: {}", i.id, i.text));
@@ -262,6 +316,8 @@ mod tests {
     fn claim(id: &str, text: &str, status: ClaimStatus, evidence: &[&str]) -> Claim {
         Claim {
             assets: Vec::new(),
+            branches_from: Vec::new(),
+            challenges: Vec::new(),
             id: id.into(),
             text: text.into(),
             status,
@@ -346,7 +402,16 @@ mod tests {
                 step("p4", StepStatus::Todo),
             ],
             claims: vec![claim("c1", "q", ClaimStatus::Open, &[])],
-            dead_ends: vec![DeadEnd { id: "x1".into(), what: "tried mmap".into(), why: "segfaults".into(), n: 1 }],
+            dead_ends: vec![DeadEnd {
+                id: "x1".into(),
+                what: "tried mmap".into(),
+                why: "segfaults".into(),
+                surface: None,
+                parent_claim: None,
+                failed_assumption: None,
+                remaining_gap: None,
+                n: 1,
+            }],
             ..Default::default()
         };
         let f = frontier(&l, 0);
@@ -435,6 +500,9 @@ mod tests {
             surfaces_closed: 1,
             attempts_run: 7,
             reflections: 2,
+            findings_refuted: Vec::new(),
+            findings_unverified: Vec::new(),
+            stale_controls: Vec::new(),
         }
     }
 
@@ -532,5 +600,83 @@ mod tests {
         assert!(text.contains("as-1"), "{text}");
         assert!(!text.contains("SECRET"), "{text}");
         assert!(!directions(&f, 9).join("\n").contains("SECRET"));
+    }
+
+    #[test]
+    fn frontier_surfaces_refuted_unverified_findings_and_stale_controls_without_leaking_text() {
+        use ferret_core::security_state::{
+            Finding, FindingConfidence, FindingSeverity, FindingStatus, StalenessReason, VerificationStatus,
+        };
+        use ferret_core::SessionId;
+
+        let make_finding = |id: &str, vstatus: VerificationStatus| Finding {
+            id: id.into(),
+            title: "SECRET_TITLE".into(),
+            description: "SECRET_DESC".into(),
+            impact: "high".into(),
+            target: "https://secret.test".into(),
+            severity: FindingSeverity::High,
+            cvss: None,
+            cvss_vector: None,
+            cvss_breakdown: None,
+            evidence: vec![],
+            counterevidence: "none".into(),
+            confidence: FindingConfidence::High,
+            confidence_rationale: None,
+            severity_change_conditions: "none".into(),
+            technical_analysis: None,
+            remediation_steps: None,
+            assumptions: None,
+            poc_description: None,
+            poc_handle: None,
+            fix_effort: None,
+            endpoint: None,
+            method: None,
+            cve: None,
+            cwe: None,
+            code_locations: vec![],
+            fix_verification: None,
+            http_exchanges: vec![],
+            asset: None,
+            claim: None,
+            fingerprint: None,
+            status: FindingStatus::Active,
+            withdrawn_reason: None,
+            verification_status: vstatus,
+            verified_by: None,
+            verification_notes: vec![],
+            verified_at_ms: None,
+            recorded_by: SessionId::from("s-1"),
+            updated_by: SessionId::from("s-1"),
+            created_n: 1,
+            updated_n: 1,
+            revisions: vec![],
+        };
+        let mut l = LedgerState::default();
+        l.security.findings.insert("fn-ref1".into(), make_finding("fn-ref1", VerificationStatus::Refuted));
+        l.security.findings.insert("fn-unv1".into(), make_finding("fn-unv1", VerificationStatus::Unverified));
+        let stale = vec![StaleControl {
+            coverage_id: "cv-stale1".into(),
+            surface: "SECRET_SURFACE".into(),
+            risk_area: "authz".into(),
+            control: "guard".into(),
+            location: "src/guard.rs:1".into(),
+            file_path: "src/guard.rs".into(),
+            recorded_sha256: "a".repeat(64),
+            current_sha256: Some("b".repeat(64)),
+            control_commit: None,
+            reason: StalenessReason::HashMismatch,
+        }];
+        let f = frontier_with_stale(&l, 0, &stale);
+        assert!(!f.is_empty());
+        assert!(!f.no_open_route());
+        let text = render(&f).unwrap();
+        assert!(text.contains("Findings refuted by verifier: 1 (fn-ref1)"), "{text}");
+        assert!(text.contains("Unverified findings: 1 (fn-unv1)"), "{text}");
+        assert!(text.contains("Stale ruled-out controls: 1 (cv-stale1)"), "{text}");
+        assert!(!text.contains("SECRET_"), "frontier must never leak finding/surface text: {text}");
+        let dirs = directions(&f, 10).join("\n");
+        assert!(dirs.contains("stale ruled-out control cv-stale1"), "{dirs}");
+        assert!(dirs.contains("refuted finding fn-ref1"), "{dirs}");
     }
 }

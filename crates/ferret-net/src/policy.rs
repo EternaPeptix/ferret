@@ -42,6 +42,11 @@
 //! under `.internal` (not `metadata.target.example`, an ordinary host). The ferret proxy's own listeners (every other
 //! session's port) are refused by the proxy itself (`deny the egress proxy's own port`), not here. An
 //! entry that cannot be parsed is an error sentence naming the entry and its list.
+//! The proxy also holds a policy of the daemon's infrastructure alone (`Proxy::set_infrastructure`, main's protected
+//! harness and model endpoints made this one list) and asks only its infrastructure rules,
+//! `infrastructure_verdict(host, port, addr)` (the rule that refuses the name, or the address when given; an IP
+//! literal host is its own address), before any grant's policy: so the same rules hold for a policy built without
+//! them (the reference credential's, one built for a test), with the same rule text.
 //!
 //! ## Revoked hosts — `Policy::with_revoked(hosts)`
 //! The operator's revokes of a mission's hosts (`Runtime::revoke_scope`): each entry (a grant as written, or any
@@ -934,6 +939,15 @@ impl Policy {
             .iter()
             .find(|r| r.hits(host, port, addr, &self.local_addrs))
             .map(|r| format!("deny infrastructure: {}", r.label))
+    }
+
+    /// The refusal of this policy's infrastructure rules alone for `host:port` (any spelling: case, a trailing dot,
+    /// brackets), by name and by `addr` when given (an IP literal host is its own address), else `None`. What the
+    /// proxy asks of the daemon's infrastructure before any grant's own policy (`Proxy::set_infrastructure`).
+    pub(crate) fn infrastructure_verdict(&self, host: &str, port: u16, addr: Option<IpAddr>) -> Option<Verdict> {
+        let h = normalize_host(host);
+        let addr = addr.or_else(|| h.parse::<IpAddr>().ok());
+        self.infra_hit(&h, port, addr).map(Verdict::no)
     }
 
     /// The policy with a target's scope added (CONTRACTS-TRAFFIC-TARGETS T2): scope hosts, IPs and CIDR

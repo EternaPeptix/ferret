@@ -45,8 +45,8 @@
 //! | `GET /sessions/{id}/records?after={seq}&limit={n}` | `runtime.stored_records` (`limit` default 500, at most 2000) | `RecordsPage` (`next_after` = last seq of the page when the page is full, else `null`); a record that comes with its stored line (read as `Event::Unknown`) is that line, verbatim |
 //! | `GET /images/{blob}` | `runtime.image_named`: the blob (a full id) must be named in the `images` of some session's record | the bytes, `Content-Type` the image's mime, `Content-Disposition: inline`, `Cache-Control: private, max-age=31536000, immutable` (this route only); `404` for any other blob |
 //! | `GET /sessions/{id}/stream?after={seq}` | see *Streams* | SSE |
-//! | `POST /sessions/{id}/messages` (`MessageBody`; `attachments` may be left out, and `text` empty when there are some) | `runtime.send_message_with` (`400` with the sentence `texts::not_an_upload` for a path that is not an upload of the workspace) | `202` `{}` |
-//! | `POST /sessions/{id}/messages` with `"when": "after_turn"` (default `"now"`; any other value is `400`) | `runtime.queue_message`: while the lead runs, the message is kept and sent when its turn ends; otherwise as `now` | `202` `{"queued": {id, text, attachments, created_ms}}` when held, `{}` when sent at once |
+//! | `POST /sessions/{id}/messages` (`MessageBody` + optional `request_id` or `Idempotency-Key` / `X-Request-Id` header; `attachments` may be left out, and `text` empty when there are some) | `runtime.send_message_with_id` (`400` with the sentence `texts::not_an_upload` for a path that is not an upload of the workspace) | `202` `{}` |
+//! | `POST /sessions/{id}/messages` with `"when": "after_turn"` (default `"now"`; any other value is `400`; optional `request_id`) | `runtime.queue_message_with_id`: while the lead runs, the message is kept and sent when its turn ends; otherwise as `now` | `202` `{"queued": {id, text, attachments, created_ms}}` when held, `{}` when sent at once |
 //! | `GET /sessions/{id}/queued` | `runtime.queued` (the lead only) | `[{id, text, attachments, created_ms}]`, oldest first |
 //! | `PUT /sessions/{id}/queued/{qid}` (`{text}`) | `runtime.edit_queued` | `200` `{id, text, attachments, created_ms}`; `404` when it is no longer queued |
 //! | `DELETE /sessions/{id}/queued/{qid}` | `runtime.remove_queued` | `200` `{}`; `404` when it is no longer queued |
@@ -66,7 +66,7 @@
 //! | `POST /sessions/{id}/model` (`ModelBody`) | `runtime.set_session_model` | `ModelSwitchReceipt` |
 //! | `GET /sessions/{id}/models` | `runtime.mission_models` | `MissionModels` |
 //! | `POST /sessions/{id}/role-model` (`RoleModelBody`) | `runtime.set_role_model` | `RoleModelReceipt` |
-//! | `GET /packs` | `runtime.packs` | `[PackView]` (name, description, default_role, intercept, requires_restricted_network, `roles`: name, description, starts_agents, top_level; `core` first, the default role first) |
+//! | `GET /packs` | `runtime.packs` enriched from `Packs::load` | `[PackDetailView]` (name, description, default_role, intercept, requires_restricted_network, `roles`: name, description, starts_agents, top_level, `tools`, `may_spawn`, `verifier`, `read_only`; `core` first, the default role first) |
 //! | `GET /models` | `runtime.default_model()`, `runtime.health()` | `ModelsView` |
 //! | `POST /models/reload` | `runtime.reload_models` (no body) | `ModelsReload` |
 //! | `GET /monitor` | `runtime.monitor_status()`: the monitor in shadow (M2): state (`shadow`, `degraded`, `down`), open flags, the pauses and halts folded from its log, the counts it has read, every tripwire with how often it fired by severity, the faults of its sources | `MonitorStatus` |
@@ -94,6 +94,7 @@
 //! | `GET /missions` | `runtime.missions` | `[MissionInfo]` |
 //! | `GET /missions/{id}/ledger` | `runtime.ledger` | `LedgerView` |
 //! | `GET /missions/{id}/sarif?repo_uri=&repo_name=&commit=&branch=&git_ref=&sanitize=true` | `runtime.sarif` (sanitized by default; pass `sanitize=false` to include secrets) | SARIF 2.1.0 JSON (`application/sarif+json`) |
+//! | `GET /missions/{id}/advisory.md?finding=&format=ghsa&all=false&sanitize=true` | `render::render_advisory` over `runtime.ledger` + `runtime.blobs` (sanitized by default; `format` is `ghsa` or `asf-plain`) | Markdown or plain-text advisory (`Content-Disposition: attachment`) |
 //! | `GET /missions/{id}/har?host=&limit={n}&sanitize=true` | `runtime.export_har_with_options` (sanitized by default; pass `sanitize=false` to include secrets) | HAR 1.2 JSON |
 //! | `POST /missions/{id}/har` | `runtime.import_har` (max 32 MiB) | `HarImportResult` |
 //! | `GET /network/noise` | `runtime.noise_status` | `NoiseStatusView` |
@@ -104,13 +105,14 @@
 //! | `DELETE /traffic/rewrite-rules/{id}` | `runtime.rewrite_delete` | `204` |
 //! | `GET /missions/{id}/score` | `runtime.score` | `ScoreView` |
 //! | `GET /inbox` | `runtime.inbox` | `[InboxEntry]` |
-//! | `POST /inbox/{item_id}` (`AnswerBody`) | `runtime.answer` | `202` `{}` |
+//! | `POST /inbox/{item_id}` (`AnswerBody` + optional `request_id` or `Idempotency-Key` / `X-Request-Id` header) | `runtime.answer_with_id` | `202` `{}` |
 //! | `GET /blobs/{handle}` | `blobs.resolve` + `meta` | `BlobRef` |
 //! | `GET /blobs/{handle}/raw` | the stored bytes | `application/octet-stream`, `Content-Disposition: attachment` |
 //! | `GET /blobs/{handle}/lines?start={a}&end={b}` | `blobs.read_lines` (1-based inclusive; default `1..=2000`; at most 5000 lines per call) | `LinesView` |
-//! | `GET /fs/dirs?path={absolute or ~}` | `fsview::list_dirs` (default: the daemon user's home; folders only, no file names, sizes or contents; the ferret home is refused) | `DirsView` (`path`, `parent`, `home`, `entries[{name, path, hidden, link}]`, `more`) |
+//! | `GET /fs/dirs?path={absolute or ~}` | `fsview::list_dirs` (default: the daemon user's home; folders only, no file names, sizes or contents; the ferret home is refused) | `DirsView` (`path`, `parent`, `home`, `entries[{name, path, hidden, link}]`, `more`, optional `git{dirty, changed, branch?}`) |
 //! | `GET /sessions/{id}/files?path={relative}` | `fsview::list_files` in the session's canonical workspace (`meta.workspace`); `..`, absolute paths, links that leave the workspace, `.ferret` and anything inside the ferret home are refused; the folder is read through one open descriptor; read-only, registers no observation | `FilesView` (`root`, `path`, `entries[{name, kind, size, mtime_ms, hidden, note?, error?}]`, `more`) |
 //! | `GET /sessions/{id}/files/lines?path={relative}&start={n}&count={n}` | `fsview::read_file_lines` (`start` default 1, `count` default 2000, at most 5000; at most 32 MiB of a file is read) | `FileLinesView` (`path`, `text`, `first`, `last`, `total`, `total_lines`, `bytes`, `mtime_ms`, `binary`) |
+//! | `GET /sessions/{id}/files/raw?path={relative}` | `fsview::read_file_raw` (complete file bytes up to 32 MiB under the same workspace/symlink/`.ferret` checks) | `application/octet-stream`, `Content-Disposition: attachment`, `X-Content-Type-Options: nosniff` |
 //! | `GET /events?deltas=true` | see *Streams* | SSE |
 //! | `POST /gc` (`GcBody`) | `runtime.gc(apply, None)` | `200` `SweepReport` |
 //! | `POST /panic` (optional `PanicBody` or empty body) | `runtime.panic_stop_all` (emergency kill-switch: sever tunnels, stop sessions, tear down boxes, disable rewrites) | `200` `PanicReport` |
@@ -175,10 +177,10 @@ use crate::auth;
 use crate::fsview;
 use crate::ui;
 use crate::wire::{
-    AnswerBody, ApprovalBody, ArchiveBody, CreatedSession, DirsView, DiskSpace, ErrorBody, FileLinesView, FilesView,
-    GcBody, LinesView, McpCheckBody, MessageBody, MessageWhen, ModelBody, ModelsView, PanicBody, QueuedEditBody,
-    QueuedReceipt, ReleaseBody, RenameBody, RoleModelBody, RuleBody, ScopeBody, ScopeImportBody, ScopeRevokeBody,
-    SessionDetail, SignalHealth, StatusView, UploadView, WithdrawBody,
+    ApprovalBody, ArchiveBody, CreatedSession, DirsView, DiskSpace, ErrorBody, FileLinesView, FilesView, GcBody,
+    LinesView, McpCheckBody, MessageWhen, ModelBody, ModelsView, PackDetailView, PackRoleDetailView, PanicBody,
+    QueuedEditBody, QueuedReceipt, ReleaseBody, RenameBody, RoleModelBody, RuleBody, ScopeBody, ScopeImportBody,
+    ScopeRevokeBody, SessionDetail, SignalHealth, StatusView, UploadView, WithdrawBody,
 };
 use axum::body::{Body, Bytes};
 use axum::extract::rejection::BytesRejection;
@@ -308,6 +310,7 @@ pub fn router(state: ApiState) -> Router {
         .route("/api/missions", get(missions))
         .route("/api/missions/{id}/ledger", get(ledger))
         .route("/api/missions/{id}/sarif", get(mission_sarif))
+        .route("/api/missions/{id}/advisory.md", get(mission_advisory))
         .route(
             "/api/missions/{id}/har",
             get(mission_har_export).post(mission_har_import).layer(DefaultBodyLimit::max(HAR_IMPORT_MAX_BYTES)),
@@ -326,6 +329,7 @@ pub fn router(state: ApiState) -> Router {
         .route("/api/fs/dirs", get(fs_dirs))
         .route("/api/sessions/{id}/files", get(session_files))
         .route("/api/sessions/{id}/files/lines", get(session_file_lines))
+        .route("/api/sessions/{id}/files/raw", get(session_file_raw))
         .route("/api/uploads", post(upload).layer(DefaultBodyLimit::max(UPLOAD_MAX_BYTES)))
         .route("/api/events", get(events))
         .route("/api/gc", post(gc))
@@ -814,16 +818,44 @@ async fn records(State(s): State<ApiState>, Path(id): Path<String>, q: RawQuery)
     Ok(Json(ServedPage { records: records.into_iter().map(served).collect(), next_after, prev_before: None }))
 }
 
-async fn message(State(s): State<ApiState>, Path(id): Path<String>, body: Bytes) -> Res<Response> {
-    let body: MessageBody = json_body(&body)?;
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct MessageRequest {
+    text: String,
+    #[serde(default)]
+    attachments: Vec<String>,
+    #[serde(default)]
+    when: MessageWhen,
+    #[serde(default)]
+    request_id: Option<String>,
+}
+
+fn header_request_id(headers: &HeaderMap) -> Option<String> {
+    headers
+        .get("idempotency-key")
+        .or_else(|| headers.get("x-request-id"))
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+}
+
+async fn message(State(s): State<ApiState>, Path(id): Path<String>, headers: HeaderMap, body: Bytes) -> Res<Response> {
+    let body: MessageRequest = json_body(&body)?;
+    let req_id = body.request_id.or_else(|| header_request_id(&headers));
     let id = SessionId::from(id);
     if body.when == MessageWhen::AfterTurn {
-        return match s.runtime.queue_message(&id, &body.text, &body.attachments).await.map_err(rt_err)? {
+        return match s
+            .runtime
+            .queue_message_with_id(&id, &body.text, &body.attachments, req_id.as_deref())
+            .await
+            .map_err(rt_err)?
+        {
             Some(queued) => Ok((StatusCode::ACCEPTED, Json(QueuedReceipt { queued })).into_response()),
             None => Ok(accepted()),
         };
     }
-    s.runtime.send_message_with(&id, &body.text, &body.attachments).await.map_err(rt_err)?;
+    s.runtime.send_message_with_id(&id, &body.text, &body.attachments, req_id.as_deref()).await.map_err(rt_err)?;
     Ok(accepted())
 }
 
@@ -940,13 +972,6 @@ async fn revoke_scope(State(s): State<ApiState>, Path(id): Path<String>, body: B
     Ok((StatusCode::OK, Json(receipt)).into_response())
 }
 
-/// NEEDS `Runtime::release` (not in this slice, which may not edit runtime.rs and session.rs): the one
-/// runtime method the finish/scope slice must add, exactly
-/// `pub async fn release(&self, id: &SessionId, reason: &str) -> Result<RuleReceipt, String>`.
-/// It trims `reason`, refuses a blank one with a sentence that says to write why, routes to the mission's
-/// lead like `add_rule` (`lead_of`, `mission_explicit`, `send_to_lead`), records `LedgerOp::OperatorRelease`
-/// from the user (a new `Input` variant kept on disk like `Withdraw`), and ends the mission's work so the
-/// session shows closed by the operator, not finished. Until it exists this crate does not build.
 async fn release(State(s): State<ApiState>, Path(id): Path<String>, body: Bytes) -> Res<Response> {
     let body: ReleaseBody = json_body(&body)?;
     let receipt = s.runtime.release(&SessionId::from(id), &body.reason).await.map_err(rt_err)?;
@@ -1091,7 +1116,47 @@ async fn session_exchanges(State(s): State<ApiState>, Path(id): Path<String>, q:
 }
 
 async fn packs(State(s): State<ApiState>) -> Res<Response> {
-    Ok(Json(s.runtime.packs()).into_response())
+    let base = s.runtime.packs();
+    let packs_dir = s.runtime.paths().packs_dir();
+    let detailed = blocking(move || -> Res<Vec<PackDetailView>> {
+        let defs = ferret_agent::pack::Packs::load(&packs_dir).or_else(|_| ferret_agent::pack::Packs::builtin()).ok();
+        let out = base
+            .into_iter()
+            .map(|p| {
+                let pack_def = defs.as_ref().and_then(|d| d.get(&p.name));
+                let roles = p
+                    .roles
+                    .into_iter()
+                    .map(|r| {
+                        let rdef = pack_def.and_then(|pd| pd.roles.get(&r.name));
+                        let hidden: HashSet<&str> =
+                            rdef.map(|rd| rd.hidden_tools.iter().map(String::as_str).collect()).unwrap_or_default();
+                        let tools = rdef
+                            .map(|rd| rd.tools.iter().filter(|t| !hidden.contains(t.as_str())).cloned().collect())
+                            .unwrap_or_default();
+                        PackRoleDetailView {
+                            role: r,
+                            tools,
+                            may_spawn: rdef.map(|rd| rd.may_spawn.clone()).unwrap_or_default(),
+                            verifier: rdef.and_then(|rd| rd.verifier.clone()),
+                            read_only: rdef.is_some_and(|rd| rd.read_only),
+                        }
+                    })
+                    .collect();
+                PackDetailView {
+                    name: p.name,
+                    description: p.description,
+                    default_role: p.default_role,
+                    intercept: p.intercept,
+                    requires_restricted_network: p.requires_restricted_network,
+                    roles,
+                }
+            })
+            .collect();
+        Ok(out)
+    })
+    .await?;
+    Ok(Json(detailed).into_response())
 }
 
 async fn targets(State(s): State<ApiState>) -> Res<Response> {
@@ -1293,6 +1358,64 @@ async fn mission_sarif(
 }
 
 #[derive(serde::Deserialize, Default)]
+struct AdvisoryQuery {
+    #[serde(default)]
+    finding: Option<String>,
+    #[serde(default)]
+    format: Option<String>,
+    #[serde(default)]
+    all: Option<bool>,
+    #[serde(default)]
+    sanitize: Option<bool>,
+}
+
+fn safe_attachment_filename(raw: &str) -> String {
+    let cleaned: String =
+        raw.chars().map(|c| if c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_') { c } else { '_' }).collect();
+    if cleaned.is_empty() {
+        "download".to_string()
+    } else {
+        cleaned
+    }
+}
+
+async fn mission_advisory(
+    State(s): State<ApiState>,
+    Path(id): Path<String>,
+    q: Result<Query<AdvisoryQuery>, QueryRejection>,
+) -> Res<Response> {
+    let Query(q) = q.map_err(ApiError::bad_query)?;
+    let fmt =
+        crate::render::AdvisoryFormat::parse(q.format.as_deref().unwrap_or("ghsa")).map_err(ApiError::bad_query)?;
+    let include_withdrawn = q.all.unwrap_or(false);
+    let sanitize = q.sanitize.unwrap_or(true);
+    let finding = q.finding;
+    let rt = s.runtime.clone();
+    let mission_id = MissionId::from(id.clone());
+    let opts = ferret_core::advisory::AdvisoryOptions {
+        format: fmt,
+        finding_id: finding,
+        mission_id: Some(mission_id.to_string()),
+        include_withdrawn,
+        sanitize,
+        ..ferret_core::advisory::AdvisoryOptions::default()
+    };
+    let text = blocking(move || rt.advisory(&mission_id, opts).map_err(rt_err)).await?;
+    let mut response = Response::new(Body::from(text));
+    let headers = response.headers_mut();
+    let (ctype, ext) = match fmt {
+        crate::render::AdvisoryFormat::GhsaMarkdown => ("text/markdown; charset=utf-8", "advisory.md"),
+        crate::render::AdvisoryFormat::AsfPlain => ("text/plain; charset=utf-8", "advisory.txt"),
+    };
+    headers.insert(header::CONTENT_TYPE, HeaderValue::from_static(ctype));
+    let fname = format!("{}.{ext}", safe_attachment_filename(&id));
+    if let Ok(v) = HeaderValue::from_str(&format!("attachment; filename=\"{fname}\"")) {
+        headers.insert(header::CONTENT_DISPOSITION, v);
+    }
+    Ok(response)
+}
+
+#[derive(serde::Deserialize, Default)]
 struct HarExportQuery {
     #[serde(default)]
     host: Option<String>,
@@ -1372,9 +1495,23 @@ async fn inbox(State(s): State<ApiState>) -> Response {
     Json(s.runtime.inbox()).into_response()
 }
 
-async fn answer(State(s): State<ApiState>, Path(item_id): Path<String>, body: Bytes) -> Res<Response> {
-    let body: AnswerBody = json_body(&body)?;
-    s.runtime.answer(&item_id, &body.answer).await.map_err(rt_err)?;
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct AnswerRequest {
+    answer: String,
+    #[serde(default)]
+    request_id: Option<String>,
+}
+
+async fn answer(
+    State(s): State<ApiState>,
+    Path(item_id): Path<String>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Res<Response> {
+    let body: AnswerRequest = json_body(&body)?;
+    let req_id = body.request_id.or_else(|| header_request_id(&headers));
+    s.runtime.answer_with_id(&item_id, &body.answer, req_id.as_deref()).await.map_err(rt_err)?;
     Ok(accepted())
 }
 
@@ -1517,6 +1654,25 @@ async fn session_file_lines(
     Ok(Json(view))
 }
 
+async fn session_file_raw(State(s): State<ApiState>, Path(id): Path<String>, q: RawQuery) -> Res<Response> {
+    let q = params(q)?;
+    let Some(rel) = q.get("path").cloned().filter(|p| !p.trim().is_empty()) else {
+        return Err(ApiError::bad_query("path is required: the file's path relative to the workspace"));
+    };
+    let root = workspace_of(&s, &id)?;
+    let home = s.runtime.paths().home.clone();
+    let (name, bytes) = blocking(move || fsview::read_file_raw(&root, &home, &rel).map_err(rt_err)).await?;
+    let mut response = Response::new(Body::from(bytes));
+    let headers = response.headers_mut();
+    headers.insert(header::CONTENT_TYPE, HeaderValue::from_static("application/octet-stream"));
+    headers.insert(header::X_CONTENT_TYPE_OPTIONS, HeaderValue::from_static("nosniff"));
+    let disposition = format!("attachment; filename=\"{}\"", safe_attachment_filename(&name));
+    if let Ok(v) = HeaderValue::from_str(&disposition) {
+        headers.insert(header::CONTENT_DISPOSITION, v);
+    }
+    Ok(response)
+}
+
 // ---------------------------------------------------------------------------------------------
 // Streams
 
@@ -1579,10 +1735,13 @@ fn sse_response(rx: mpsc::Receiver<Event>) -> Response {
 }
 
 async fn events(State(s): State<ApiState>, q: RawQuery) -> Res<Response> {
-    let deltas = flag(&params(q)?, "deltas")?.unwrap_or(false);
+    let params = params(q)?;
+    let deltas = flag(&params, "deltas")?.unwrap_or(false);
+    let desk_guard =
+        (params.get("client").map(String::as_str) == Some("ferret-desk")).then(|| s.runtime.register_desk_notifier());
     let bus = s.runtime.subscribe();
     let (tx, rx) = mpsc::channel(STREAM_BUFFER);
-    tokio::spawn(pump_events(bus, tx, deltas, s.shutdown.clone()));
+    tokio::spawn(pump_events(bus, tx, deltas, s.shutdown.clone(), desk_guard));
     Ok(sse_response(rx))
 }
 
@@ -1591,6 +1750,7 @@ async fn pump_events(
     tx: mpsc::Sender<Event>,
     deltas: bool,
     stop: CancellationToken,
+    _desk_guard: Option<ferret_agent::runtime::DeskNotifierGuard>,
 ) {
     loop {
         let next = tokio::select! {
@@ -4554,6 +4714,174 @@ done
         assert_eq!(st, 200, "{detail}");
         assert_eq!(detail["creds"]["profile"], "user_a");
         assert_eq!(detail["creds_profiles"].as_array().map(Vec::len), Some(2));
+        e.rt.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn session_files_raw_downloads_complete_file_and_advisory_and_packs_routes_work() {
+        let e = env(Script::new(|_, _| finish("ok"))).await;
+        let full: String = (1..=2_500).map(|i| format!("row-{i:04}\n")).collect();
+        std::fs::write(e.ws.join("report.log"), full.as_bytes()).unwrap();
+
+        let (st, created) = e.post("/api/sessions", json!({"workspace": e.ws, "role": "lead"})).await;
+        assert_eq!(st, 201, "{created}");
+        let sid = created["id"].as_str().unwrap();
+        let mid = created["mission"].as_str().unwrap();
+
+        // Full-file download (>2,000 lines) with octet-stream + attachment + nosniff.
+        let resp = e.rq(Method::GET, &format!("/api/sessions/{sid}/files/raw?path=report.log")).send().await.unwrap();
+        assert_eq!(resp.status().as_u16(), 200);
+        assert_eq!(
+            resp.headers().get(header::CONTENT_TYPE).and_then(|v| v.to_str().ok()),
+            Some("application/octet-stream")
+        );
+        assert_eq!(resp.headers().get(header::X_CONTENT_TYPE_OPTIONS).and_then(|v| v.to_str().ok()), Some("nosniff"));
+        let disp = resp.headers().get(header::CONTENT_DISPOSITION).and_then(|v| v.to_str().ok()).unwrap_or("");
+        assert!(disp.contains("attachment") && disp.contains("report.log"), "{disp}");
+        let downloaded = resp.bytes().await.unwrap();
+        assert_eq!(downloaded.as_ref(), full.as_bytes());
+
+        // Missing query or traversal refused cleanly.
+        let (st_bad, _) = e.get(&format!("/api/sessions/{sid}/files/raw")).await;
+        assert_eq!(st_bad, 400);
+        let (st_trav, _) = e.get(&format!("/api/sessions/{sid}/files/raw?path=../outside")).await;
+        assert_eq!(st_trav, 409);
+
+        // Enriched GET /api/packs exposes tools and may_spawn for role preview.
+        let (st_packs, packs_json) = e.get("/api/packs").await;
+        assert_eq!(st_packs, 200, "{packs_json}");
+        let core_lead = packs_json
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|p| p["name"] == "core")
+            .and_then(|p| p["roles"].as_array())
+            .and_then(|rs| rs.iter().find(|r| r["name"] == "lead"))
+            .expect("core lead role");
+        assert!(core_lead["tools"].as_array().is_some_and(|t| !t.is_empty()), "{core_lead}");
+        assert!(core_lead["may_spawn"].as_array().is_some_and(|m| !m.is_empty()), "{core_lead}");
+
+        // GET /api/missions/{id}/advisory.md exports Markdown attachment (and 404 on unknown finding).
+        let adv_resp = e.rq(Method::GET, &format!("/api/missions/{mid}/advisory.md")).send().await.unwrap();
+        assert_eq!(adv_resp.status().as_u16(), 200);
+        assert_eq!(
+            adv_resp.headers().get(header::CONTENT_TYPE).and_then(|v| v.to_str().ok()),
+            Some("text/markdown; charset=utf-8")
+        );
+        let adv_text = adv_resp.text().await.unwrap();
+        assert!(adv_text.contains(mid), "{adv_text}");
+
+        let missing_fn =
+            e.rq(Method::GET, &format!("/api/missions/{mid}/advisory.md?finding=fn-nope")).send().await.unwrap();
+        assert_eq!(missing_fn.status().as_u16(), 404);
+
+        // Cross-crate GraphView surfaces findings, dispositions, dead_ends, passive, and resolves.
+        let (st_t, _) = e.post("/api/targets", json!({"name": "acme", "scope": ["api.acme.test"]})).await;
+        assert_eq!(st_t, 201);
+        let store = ferret_core::target::TargetStore::new(e.rt.paths().targets_dir());
+        store
+            .append(
+                "acme",
+                vec![
+                    ferret_core::target::GraphLine::Resolves {
+                        host: "api.acme.test".into(),
+                        ip: "93.184.216.34".into(),
+                        mission: mid.into(),
+                        at_ms: 100,
+                        prev: String::new(),
+                    },
+                    ferret_core::target::GraphLine::SecurityFinding {
+                        id: "fn-1".into(),
+                        mission: mid.into(),
+                        title: "IDOR on /v2/users".into(),
+                        vuln_class: "cwe_639".into(),
+                        surface: "https://api.acme.test/v2/users".into(),
+                        param_or_sink: "id".into(),
+                        severity: "high".into(),
+                        confidence: "high".into(),
+                        at_ms: 200,
+                        prev: String::new(),
+                    },
+                    ferret_core::target::GraphLine::Disposition {
+                        mission: mid.into(),
+                        surface: "https://api.acme.test/v2/login".into(),
+                        risk_area: "sqli".into(),
+                        disposition: "ruled_out".into(),
+                        note: "bound params".into(),
+                        at_ms: 300,
+                        control_sha256: None,
+                        control_location: None,
+                        prev: String::new(),
+                    },
+                ],
+            )
+            .unwrap();
+        let (st_g, graph) = e.get("/api/targets/acme/graph").await;
+        assert_eq!(st_g, 200, "{graph}");
+        assert_eq!(graph["findings"].as_array().map(Vec::len), Some(1));
+        assert_eq!(graph["dispositions"].as_array().map(Vec::len), Some(1));
+        assert_eq!(graph["resolves"].as_array().map(Vec::len), Some(1));
+        assert!(
+            graph["nodes"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|n| n["locator"] == "api.acme.test" && n["status"] == "finding"),
+            "{graph}"
+        );
+
+        // DeskNotifierGuard increments and decrements cleanly on drop.
+        let guard = e.rt.register_desk_notifier();
+        drop(guard);
+
+        e.rt.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn message_endpoint_accepts_optional_request_id_idempotently_and_rejects_unknown_fields() {
+        let e = env(Script::sequence(vec![Reply::text("ok").into()])).await;
+        let (_, body) = e.post("/api/sessions", json!({ "workspace": e.ws, "role": "chat" })).await;
+        let id = body["id"].as_str().unwrap().to_string();
+
+        // Unknown field is rejected with 400 (`deny_unknown_fields`).
+        let (st_bad, _) =
+            e.post(&format!("/api/sessions/{id}/messages"), json!({ "text": "hi", "unexpected": 1 })).await;
+        assert_eq!(st_bad, 400);
+
+        // Retrying with the same `request_id` returns 202 both times and records the message once.
+        let (st1, _) = e
+            .post(&format!("/api/sessions/{id}/messages"), json!({ "text": "hello once", "request_id": "req-api-1" }))
+            .await;
+        assert_eq!(st1, 202);
+        let (st2, _) = e
+            .post(&format!("/api/sessions/{id}/messages"), json!({ "text": "hello once", "request_id": "req-api-1" }))
+            .await;
+        assert_eq!(st2, 202);
+
+        let mut completed = false;
+        for _ in 0..200 {
+            if e.rt
+                .records(&SessionId::from(id.as_str()), None, 100)
+                .is_ok_and(|rs| rs.iter().any(|r| matches!(r.event, LogEvent::TurnEnd { .. })))
+            {
+                completed = true;
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        assert!(completed, "turn did not complete");
+        let (st3, _) = e
+            .post(&format!("/api/sessions/{id}/messages"), json!({ "text": "hello once", "request_id": "req-api-1" }))
+            .await;
+        assert_eq!(st3, 202);
+
+        let user_msgs: Vec<_> =
+            e.rt.records(&SessionId::from(id.as_str()), None, 100)
+                .unwrap()
+                .into_iter()
+                .filter(|r| matches!(r.event, LogEvent::UserMessage { .. }))
+                .collect();
+        assert_eq!(user_msgs.len(), 1);
         e.rt.shutdown().await;
     }
 }

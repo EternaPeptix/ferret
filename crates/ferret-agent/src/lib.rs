@@ -29,6 +29,7 @@ pub mod infra;
 pub mod mcp;
 pub mod monitor;
 pub mod pack;
+pub mod playbooks;
 pub mod prior;
 pub mod rtools;
 pub mod runtime;

@@ -81,6 +81,11 @@
 //! - Not looked at: `observe::unviewed(records, input.unviewed_min_lines)`; gaps as `a-b` joined by
 //!   `, `, at most 4 gaps then `, …`.
 //! - Repeated: `observe::repetitions(records, 3)`.
+//! - Failing tool streak: when the trailing `ToolResult` records end with `>= 4` consecutive
+//!   `Error | Invalid | Denied | Timeout` results for the same tool name, emit `Failing tool streak (1)
+//!   — read the refusal and change arguments or tool:` with `- {tool} — {n} consecutive non-ok calls
+//!   (latest: {status})`. Clears as soon as any call succeeds (`Ok`), is `Interrupted`, or uses a
+//!   different tool.
 //! - Out of date: `observe::stale(records)`. For `ExecBeforeWrite` the command shown is the `command`
 //!   argument of the `tool_call` at `Stale::seq` (first line, cut to 80 chars with `…`), or the tool
 //!   name when it has none. Entries are de-duplicated by (kind, path, command) keeping the newest,
@@ -104,17 +109,20 @@
 
 use crate::{frontier, texts};
 use ferret_core::event::{
-    Budget, Event, Record, ToolClass, ToolResult, ToolStatus, META_EXIT_CODE, META_PATH, META_SIGNAL,
+    Budget, Event, Record, Termination, ToolClass, ToolResult, ToolStatus, META_EXIT_CODE, META_PATH, META_SIGNAL,
 };
+use ferret_core::file_coverage;
 use ferret_core::ids::CallId;
 use ferret_core::ledger::{BriefOpts, LedgerState, ObligationKind};
 use ferret_core::observe::{self, StaleKind};
-use ferret_core::security_state::SecurityState;
+use ferret_core::security_state::{SecurityState, StaleControl};
 use serde_json::Value;
 use std::collections::HashSet;
+use std::path::Path;
 
 pub const MAX_ITEMS: usize = 8;
 pub const MAX_LINE: usize = 240;
+pub const NON_OK_STREAK_MIN: usize = 4;
 const RECENT_FILES_LIMIT: usize = 5;
 const RECENT_COMMANDS_LIMIT: usize = 3;
 
@@ -136,6 +144,28 @@ pub struct HudChild {
     pub step: u32,
 }
 
+/// Neutral, advice-free runtime meter shown only when `context_meter` is explicitly enabled on the
+/// model profile or role (ephemeral `<harness-state>` tail; zero KV prefix impact).
+#[derive(Clone, Debug, PartialEq)]
+pub struct HudMeter {
+    /// Completed step requests in this session.
+    pub step: u32,
+    /// Current request context size in tokens (measured when available, else estimated).
+    pub context_tokens: u64,
+    /// Compaction threshold (`compact_at`) or known model window, when available.
+    pub context_limit: Option<u64>,
+    /// Cumulative prompt tokens across requests in this session.
+    pub total_prompt_tokens: u64,
+    /// Cumulative cached prompt tokens across requests in this session.
+    pub total_cached_tokens: u64,
+    /// Cumulative completion tokens across requests in this session.
+    pub total_completion_tokens: u64,
+    /// Active elapsed session time in milliseconds.
+    pub elapsed_ms: u64,
+    /// Cumulative USD cost when pricing is configured on the model profile; `None` otherwise.
+    pub cost_usd: Option<f64>,
+}
+
 pub struct HudInput<'a> {
     pub now_ms: u64,
     pub records: &'a [Record],
@@ -155,6 +185,10 @@ pub struct HudInput<'a> {
     pub finish_gated: bool,
     /// The role's pack is solvable: the finish line never offers a conclusion of `unreachable`.
     pub solvable: bool,
+    /// Pre-computed stale `ruled_out` controls whose backing workspace file changed or disappeared.
+    pub stale_controls: &'a [StaleControl],
+    /// Optional neutral meter line (off by default; enabled via `context_meter = true`).
+    pub meter: Option<HudMeter>,
 }
 
 /// The brief options for a reader holding `tools`: the capped defaults when it can call `ledger` to read
@@ -167,8 +201,60 @@ pub fn brief_opts(tools: &[String]) -> BriefOpts {
     }
 }
 
+fn format_compact_tokens(n: u64) -> String {
+    if n >= 1_000_000 {
+        format!("{:.1}M", n as f64 / 1_000_000.0)
+    } else if n >= 1_000 {
+        format!("{}k", n / 1_000)
+    } else {
+        n.to_string()
+    }
+}
+
+fn format_elapsed(ms: u64) -> String {
+    let secs = ms / 1_000;
+    if secs < 60 {
+        format!("{secs}s")
+    } else if secs < 3_600 {
+        format!("{}m", secs / 60)
+    } else {
+        let h = secs / 3_600;
+        let m = (secs % 3_600) / 60;
+        format!("{h}h{m:02}m")
+    }
+}
+
+/// Format a strictly factual, advice-free runtime meter line.
+pub fn format_meter(m: &HudMeter) -> String {
+    let ctx = match m.context_limit.and_then(|l| m.context_tokens.saturating_mul(100).checked_div(l).map(|p| (l, p))) {
+        Some((limit, pct)) => {
+            format!("ctx {} / {} ({pct}%)", format_compact_tokens(m.context_tokens), format_compact_tokens(limit))
+        }
+        None => format!("ctx {}", format_compact_tokens(m.context_tokens)),
+    };
+    let totals =
+        match m.total_cached_tokens.min(m.total_prompt_tokens).saturating_mul(100).checked_div(m.total_prompt_tokens) {
+            Some(cached_pct) => format!(
+                "total in {} ({cached_pct}% cached) out {}",
+                format_compact_tokens(m.total_prompt_tokens),
+                format_compact_tokens(m.total_completion_tokens)
+            ),
+            None => format!("total in 0 out {}", format_compact_tokens(m.total_completion_tokens)),
+        };
+    let mut line = format!("Meter: step {} · {ctx} · {totals} · {}", m.step, format_elapsed(m.elapsed_ms));
+    if let Some(usd) = m.cost_usd.filter(|v| v.is_finite() && *v >= 0.0) {
+        line.push_str(&format!(" · ${usd:.2}"));
+    }
+    line
+}
+
 pub fn render(input: &HudInput<'_>) -> String {
-    let mut sections: Vec<String> = vec![format!("Now: {}", format_utc(input.now_ms))];
+    let mut head = format!("Now: {}", format_utc(input.now_ms));
+    if let Some(meter) = &input.meter {
+        head.push('\n');
+        head.push_str(&format_meter(meter));
+    }
+    let mut sections: Vec<String> = vec![head];
 
     if let Some(ledger) = input.ledger {
         let brief = ledger.brief(&input.brief);
@@ -176,12 +262,12 @@ pub fn render(input: &HudInput<'_>) -> String {
             sections
                 .push(format!("Mission state (from the ledger — the ledger tools change it):\n{}", brief.trim_end()));
         }
-        let mut f = frontier::frontier(ledger, input.now_ms);
+        let mut f = frontier::frontier_with_stale(ledger, input.now_ms, input.stale_controls);
         f.attempts_run = frontier::attempts_run(input.records);
         if let Some(block) = frontier::render(&f) {
             sections.push(block);
         }
-        security_sections(&mut sections, &ledger.security, input.now_ms);
+        security_sections(&mut sections, &ledger.security, input.now_ms, input.stale_controls);
         if !input.is_child {
             if let Some(line) = finish_line(ledger, input.finish_gated, input.solvable) {
                 sections.push(line);
@@ -195,6 +281,10 @@ pub fn render(input: &HudInput<'_>) -> String {
                 format!("{n} ledger entries written by a newer ferret are not shown")
             });
         }
+    }
+
+    if let Some(line) = source_coverage_line(input) {
+        sections.push(line);
     }
 
     let unviewed: Vec<String> = observe::unviewed(input.records, input.unviewed_min_lines)
@@ -221,6 +311,15 @@ pub fn render(input: &HudInput<'_>) -> String {
         .map(|r| format!("- {} {} — {} times, same result", r.tool, r.args, r.count))
         .collect();
     push_list(&mut sections, "Repeated calls", " — the result will not change; do something different", repeated);
+
+    if let Some(streak) = trailing_non_ok_streak(input.records) {
+        push_list(
+            &mut sections,
+            "Failing tool streak",
+            " — read the refusal and change arguments or tool",
+            vec![streak],
+        );
+    }
 
     push_list(&mut sections, "Out of date", "", stale_lines(input.records));
 
@@ -250,7 +349,7 @@ pub fn render(input: &HudInput<'_>) -> String {
 
 /// A compact index, not a copy of the security ledger: credentials and free-form observations can
 /// contain secrets. Explicit queries supply details only when the agent actually needs them.
-fn security_sections(sections: &mut Vec<String>, state: &SecurityState, now_ms: u64) {
+fn security_sections(sections: &mut Vec<String>, state: &SecurityState, now_ms: u64, stale_controls: &[StaleControl]) {
     let mandatory = state
         .mandatory_open()
         .into_iter()
@@ -270,6 +369,20 @@ fn security_sections(sections: &mut Vec<String>, state: &SecurityState, now_ms: 
         })
         .collect();
     push_list(sections, "Open surface coverage follow-ups", "", follow_ups);
+    if !stale_controls.is_empty() {
+        let stale_items: Vec<String> = stale_controls
+            .iter()
+            .map(|s| {
+                let short_id: String = s.coverage_id.chars().take(12).collect();
+                format!(
+                    "- {short_id} ({}): backing file {} — inspect security_query view: stale and re-verify",
+                    s.file_path,
+                    s.reason.as_str()
+                )
+            })
+            .collect();
+        push_list(sections, "Stale ruled-out controls", "", stale_items);
+    }
     let active_findings = state.active_findings();
     if !active_findings.is_empty() {
         let items = active_findings
@@ -278,14 +391,26 @@ fn security_sections(sections: &mut Vec<String>, state: &SecurityState, now_ms: 
                 let short_id: String = f.id.chars().take(12).collect();
                 let score = f.cvss.map(|s| format!(" CVSS {}", s.format_one_decimal())).unwrap_or_default();
                 format!(
-                    "- {short_id} [{}{score}, confidence: {}]: {}",
+                    "- {short_id} [{}{score}, confidence: {}, {}]: {}",
                     f.severity.as_str(),
                     f.confidence.as_str(),
+                    f.verification_status.as_str(),
                     f.title
                 )
             })
             .collect();
         push_list(sections, "Recorded security findings", "", items);
+    }
+    let refuted = state.refuted_findings();
+    if !refuted.is_empty() {
+        let items = refuted
+            .into_iter()
+            .map(|f| {
+                let short_id: String = f.id.chars().take(12).collect();
+                format!("- {short_id}: refuted by verifier — inspect security_query view: findings and address objections or withdraw")
+            })
+            .collect();
+        push_list(sections, "Refuted security findings", "", items);
     }
     let unlocked = state.newly_unlocked_at(now_ms).into_iter()
         .map(|id| format!("- {id}: prerequisites available; inspect the route, then acknowledge with security_record revisit_acknowledge"))
@@ -296,6 +421,46 @@ fn security_sections(sections: &mut Vec<String>, state: &SecurityState, now_ms: 
     if attempts > 0 || !state.crashes.is_empty() {
         sections.push(format!("Security attempts: {} vector groups, {attempts} retained attempts; {} distinct crash signatures, {crash_attempts} retained crash attempts. Query typed state before repeating a vector.", state.vector_attempts.len(), state.crashes.len()));
     }
+}
+
+fn is_security_audit_pack(pack: &str) -> bool {
+    matches!(pack, "vr" | "webapp" | "redteam" | "ctf" | "ctf-generalist")
+}
+
+fn has_active_security_state(state: &SecurityState) -> bool {
+    !state.assets.is_empty()
+        || !state.surface_coverage.is_empty()
+        || !state.findings.is_empty()
+        || !state.credentials.is_empty()
+        || !state.footholds.is_empty()
+        || !state.vector_attempts.is_empty()
+        || !state.crashes.is_empty()
+}
+
+/// Concise factual workspace source-file coverage line for active security/audit sessions.
+/// Never shown for trivial chat sessions, non-security sessions without security state, or empty workspaces.
+fn source_coverage_line(input: &HudInput<'_>) -> Option<String> {
+    let start = input.records.iter().find_map(|r| match &r.event {
+        Event::SessionStart(s) => Some(s),
+        _ => None,
+    })?;
+    if start.termination == Termination::Free || start.role == "chat" {
+        return None;
+    }
+    let workspace = start.workspace.trim();
+    if workspace.is_empty() {
+        return None;
+    }
+    let security_pack = is_security_audit_pack(&start.pack)
+        || start
+            .tools
+            .iter()
+            .any(|t| matches!(t.name.as_str(), "security_record" | "security_query" | "security_ingest"));
+    let security_ledger = input.ledger.is_some_and(|l| has_active_security_state(&l.security));
+    if !security_pack && !security_ledger {
+        return None;
+    }
+    file_coverage::analyze_workspace_coverage(Path::new(workspace), input.records).hud_line()
 }
 
 /// The last `BUDGET_WARN_PCT`% of the step or the minute allowance, whichever is reached first. The
@@ -349,6 +514,38 @@ fn cut(s: &str, max: usize) -> String {
     let mut out: String = s.chars().take(max.saturating_sub(1)).collect();
     out.push('…');
     out
+}
+
+/// Deterministic trailing streak warning when the latest `>= NON_OK_STREAK_MIN` `ToolResult` records
+/// all called the same tool and returned `Error | Invalid | Denied | Timeout`.
+fn trailing_non_ok_streak(records: &[Record]) -> Option<String> {
+    let is_streak_fail =
+        |s: ToolStatus| matches!(s, ToolStatus::Error | ToolStatus::Invalid | ToolStatus::Denied | ToolStatus::Timeout);
+    let mut results = records.iter().rev().filter_map(|r| match &r.event {
+        Event::ToolResult(t) => Some(t),
+        _ => None,
+    });
+    let latest = results.next()?;
+    if !is_streak_fail(latest.status) {
+        return None;
+    }
+    let tool = latest.name.as_str();
+    let latest_word = match latest.status {
+        ToolStatus::Error => "error",
+        ToolStatus::Invalid => "invalid",
+        ToolStatus::Denied => "denied",
+        ToolStatus::Timeout => "timeout",
+        ToolStatus::Ok | ToolStatus::Interrupted => return None,
+    };
+    let mut count = 1usize;
+    for prev in results {
+        if prev.name == tool && is_streak_fail(prev.status) {
+            count = count.saturating_add(1);
+        } else {
+            break;
+        }
+    }
+    (count >= NON_OK_STREAK_MIN).then(|| format!("- {tool} — {count} consecutive non-ok calls (latest: {latest_word})"))
 }
 
 /// The "Out of date" entries: de-duplicated by (kind, path, command), newest kept, and a stale read
@@ -579,6 +776,8 @@ mod tests {
             budget: Budget::default(),
             finish_gated: true,
             solvable: false,
+            stale_controls: &[],
+            meter: None,
         }
     }
 
@@ -938,6 +1137,8 @@ Waiting on the operator (1):\n- q2: Which branch should this target?",
         let mut l = ledger();
         l.claims = vec![Claim {
             assets: Vec::new(),
+            branches_from: Vec::new(),
+            challenges: Vec::new(),
             id: "c1".into(),
             text: "the parser drops the last token".into(),
             status: ClaimStatus::Supported,
@@ -1141,6 +1342,8 @@ Waiting on the operator (1):\n- q2: Which branch should this target?",
                 outcome: SurfaceOutcome::NeedsFollowUp,
                 control: None,
                 location: None,
+                control_sha256: None,
+                control_commit: None,
                 reason: Some("Need second tenant token".into()),
                 evidence: vec![],
                 recorded_by: SessionId::from("s-lead"),
@@ -1185,6 +1388,10 @@ Waiting on the operator (1):\n- q2: Which branch should this target?",
                 fingerprint: Some("fp-test".into()),
                 status: FindingStatus::Active,
                 withdrawn_reason: None,
+                verification_status: ferret_core::security_state::VerificationStatus::Unverified,
+                verified_by: None,
+                verification_notes: vec![],
+                verified_at_ms: None,
                 recorded_by: SessionId::from("s-lead"),
                 updated_by: SessionId::from("s-lead"),
                 created_n: 2,
@@ -1274,5 +1481,281 @@ Waiting on the operator (1):\n- q2: Which branch should this target?",
 - `step_2 --flag` — signal TERM\n\
 - `step_3 --flag` — ok"
         );
+    }
+
+    #[test]
+    fn consecutive_non_ok_same_tool_streak_warns_at_four_and_clears_on_ok_or_tool_change() {
+        let non_ok = |seq: u64, name: &str, status: ToolStatus| {
+            rec(
+                seq,
+                Event::ToolResult(ToolResult {
+                    exchanges: Vec::new(),
+                    call_id: CallId::from(format!("c{seq}")),
+                    name: name.into(),
+                    status,
+                    text: format!("err {seq}"),
+                    output: None,
+                    cut: false,
+                    class: ToolClass::State,
+                    meta: Default::default(),
+                    duration_ms: 0,
+                    images: Vec::new(),
+                }),
+            )
+        };
+        let mut recs = vec![
+            non_ok(1, "security_record", ToolStatus::Invalid),
+            non_ok(2, "security_record", ToolStatus::Error),
+            non_ok(3, "security_record", ToolStatus::Denied),
+        ];
+        // 3 in a row: below threshold.
+        assert!(!render(&input(&recs)).contains("Failing tool streak"));
+
+        // 4th non-Ok on the same tool triggers the HUD section.
+        recs.push(non_ok(4, "security_record", ToolStatus::Timeout));
+        let out = render(&input(&recs));
+        assert!(
+            out.contains(
+                "Failing tool streak (1) — read the refusal and change arguments or tool:\n\
+- security_record — 4 consecutive non-ok calls (latest: timeout)"
+            ),
+            "{out}"
+        );
+
+        // Switching to a different tool resets the streak.
+        let mut switched = recs.clone();
+        switched.push(non_ok(5, "security_query", ToolStatus::Error));
+        assert!(!render(&input(&switched)).contains("Failing tool streak"));
+
+        // Succeeding on the same tool clears the streak immediately.
+        recs.push(result(5, "c5", "security_record", ToolClass::State, None, false, json!({})));
+        assert!(!render(&input(&recs)).contains("Failing tool streak"));
+    }
+
+    #[test]
+    fn hud_surfaces_refuted_findings_and_stale_ruled_out_controls() {
+        use ferret_core::security_state::{
+            Finding, FindingConfidence, FindingSeverity, FindingStatus, StaleControl, StalenessReason,
+            VerificationStatus,
+        };
+        use ferret_core::SessionId;
+
+        let mut ledger = LedgerState::default();
+        ledger.security.findings.insert(
+            "fn-refuted0001".into(),
+            Finding {
+                id: "fn-refuted0001".into(),
+                title: "Auth bypass candidate".into(),
+                description: "desc".into(),
+                impact: "impact".into(),
+                target: "https://app.test".into(),
+                severity: FindingSeverity::High,
+                cvss: None,
+                cvss_vector: None,
+                cvss_breakdown: None,
+                evidence: vec!["e1".into()],
+                counterevidence: "none".into(),
+                confidence: FindingConfidence::High,
+                confidence_rationale: None,
+                severity_change_conditions: "auth".into(),
+                technical_analysis: None,
+                remediation_steps: None,
+                assumptions: None,
+                poc_description: None,
+                poc_handle: None,
+                fix_effort: None,
+                endpoint: None,
+                method: None,
+                cve: None,
+                cwe: None,
+                code_locations: vec![],
+                fix_verification: None,
+                http_exchanges: vec![],
+                asset: None,
+                claim: None,
+                fingerprint: None,
+                status: FindingStatus::Active,
+                withdrawn_reason: None,
+                verification_status: VerificationStatus::Refuted,
+                verified_by: Some("s-judge".into()),
+                verification_notes: vec!["Missing repro".into()],
+                verified_at_ms: Some(1234),
+                recorded_by: SessionId::from("s-lead"),
+                updated_by: SessionId::from("s-lead"),
+                created_n: 1,
+                updated_n: 2,
+                revisions: vec![],
+            },
+        );
+        let stale = [StaleControl {
+            coverage_id: "cv-stale0001".into(),
+            surface: "POST /api/admin".into(),
+            risk_area: "authz".into(),
+            control: "check_auth".into(),
+            location: "src/auth.rs:10".into(),
+            file_path: "src/auth.rs".into(),
+            recorded_sha256: "a".repeat(64),
+            current_sha256: Some("b".repeat(64)),
+            control_commit: None,
+            reason: StalenessReason::HashMismatch,
+        }];
+        let mut args = input(&[]);
+        args.ledger = Some(&ledger);
+        args.stale_controls = &stale;
+        let out = render(&args);
+        assert!(out.contains("Stale ruled-out controls (1):"), "{out}");
+        assert!(out.contains("cv-stale0001 (src/auth.rs): backing file hash_mismatch"), "{out}");
+        assert!(out.contains("Recorded security findings (1):"), "{out}");
+        assert!(out.contains("confidence: high, refuted"), "{out}");
+        assert!(out.contains("Refuted security findings (1):"), "{out}");
+    }
+
+    fn session_start_record(workspace: &str, pack: &str, role: &str, termination: Termination) -> Record {
+        use ferret_core::event::{ModelRef, ReasoningReplay, SessionStart, SCHEMA};
+        use ferret_core::{MissionId, SessionId};
+        rec(
+            0,
+            Event::SessionStart(SessionStart {
+                session: SessionId::from("s-cov"),
+                mission: MissionId::from("m-cov"),
+                parent: None,
+                workspace: workspace.into(),
+                pack: pack.into(),
+                role: role.into(),
+                termination,
+                model: ModelRef { profile: "local".into(), model: "m".into(), context_window: 128_000, lineage: None },
+                reasoning_replay: ReasoningReplay::All,
+                system_prompt: "sys".into(),
+                tools: Vec::new(),
+                budget: Budget::default(),
+                unattended: false,
+                title: "audit".into(),
+                project_instructions: Vec::new(),
+                mcp: Vec::new(),
+                intercept: false,
+                target: None,
+                creds: None,
+                creds_profiles: Vec::new(),
+                schema: SCHEMA,
+            }),
+        )
+    }
+
+    #[test]
+    fn source_coverage_line_renders_for_security_pack_and_active_security_state() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join("src")).unwrap();
+        for f in ["a.rs", "b.rs", "c.rs", "d.rs"] {
+            std::fs::write(dir.path().join("src").join(f), "fn f() {}\n").unwrap();
+        }
+        let ws = dir.path().to_str().unwrap();
+        let a_path = dir.path().join("src/a.rs");
+        let recs = vec![
+            session_start_record(ws, "vr", "researcher", Termination::Explicit),
+            call(1, "r1", "read", json!({"path": "src/a.rs"}), ToolClass::Read),
+            result(2, "r1", "read", ToolClass::Read, None, false, json!({"path": a_path.to_str().unwrap()})),
+            call(3, "g1", "grep", json!({"pattern": "fn f"}), ToolClass::Nav),
+            rec(
+                4,
+                Event::ToolResult(ToolResult {
+                    exchanges: Vec::new(),
+                    call_id: CallId::from("g1"),
+                    name: "grep".into(),
+                    status: ToolStatus::Ok,
+                    text: "src/b.rs:1:fn f() {}\n".into(),
+                    output: None,
+                    cut: false,
+                    class: ToolClass::Nav,
+                    meta: Default::default(),
+                    duration_ms: 1,
+                    images: Vec::new(),
+                }),
+            ),
+        ];
+
+        let out = render(&input(&recs));
+        assert!(out.contains("Source files read: 1/4 (25.0%)"), "{out}");
+        assert!(!out.contains("context") && !out.contains("token"), "must never leak context gauges: {out}");
+
+        // Non-security pack still shows the line when security state is active in the ledger.
+        let mut core_recs = recs.clone();
+        core_recs[0] = session_start_record(ws, "core", "lead", Termination::Explicit);
+        assert!(!render(&input(&core_recs)).contains("Source files read:"));
+
+        let mut ledger = LedgerState::default();
+        ledger.security.assets.insert(
+            "as-1".into(),
+            ferret_core::security_state::Asset {
+                id: "as-1".into(),
+                kind: ferret_core::security_state::AssetKind::Host,
+                locator: "local".into(),
+                evidence: vec![],
+                mandatory: false,
+                parent: None,
+                coverage: ferret_core::security_state::CoverageDisposition::Untested,
+                n: 1,
+            },
+        );
+        let mut with_sec = input(&core_recs);
+        with_sec.ledger = Some(&ledger);
+        assert!(render(&with_sec).contains("Source files read: 1/4 (25.0%)"));
+    }
+
+    #[test]
+    fn source_coverage_line_omitted_for_chat_and_empty_workspaces() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("main.rs"), "fn main() {}\n").unwrap();
+        let ws = dir.path().to_str().unwrap();
+
+        let chat_recs = vec![session_start_record(ws, "vr", "chat", Termination::Free)];
+        assert!(!render(&input(&chat_recs)).contains("Source files read:"));
+
+        let free_recs = vec![session_start_record(ws, "vr", "researcher", Termination::Free)];
+        assert!(!render(&input(&free_recs)).contains("Source files read:"));
+
+        let empty_dir = tempfile::tempdir().unwrap();
+        let empty_recs =
+            vec![session_start_record(empty_dir.path().to_str().unwrap(), "vr", "researcher", Termination::Explicit)];
+        assert!(!render(&input(&empty_recs)).contains("Source files read:"));
+    }
+
+    #[test]
+    fn meter_is_off_by_default_and_advice_free_when_enabled() {
+        assert!(!render(&input(EMPTY)).contains("Meter:"));
+
+        let mut i = input(EMPTY);
+        i.meter = Some(HudMeter {
+            step: 14,
+            context_tokens: 84_000,
+            context_limit: Some(400_000),
+            total_prompt_tokens: 500_000,
+            total_cached_tokens: 460_000,
+            total_completion_tokens: 18_500,
+            elapsed_ms: 12 * 60_000,
+            cost_usd: Some(1.425),
+        });
+        let out = render(&i);
+        assert!(
+            out.contains("Meter: step 14 · ctx 84k / 400k (21%) · total in 500k (92% cached) out 18k · 12m · $1.43"),
+            "{out}"
+        );
+        // No advice / pressure wording.
+        assert!(!out.to_lowercase().contains("wrap up") && !out.to_lowercase().contains("hurry"), "{out}");
+
+        // Without pricing configured, cost is omitted.
+        let mut no_cost = input(EMPTY);
+        no_cost.meter = Some(HudMeter {
+            step: 3,
+            context_tokens: 950,
+            context_limit: None,
+            total_prompt_tokens: 0,
+            total_cached_tokens: 0,
+            total_completion_tokens: 200,
+            elapsed_ms: 45_000,
+            cost_usd: None,
+        });
+        let out2 = render(&no_cost);
+        assert!(out2.contains("Meter: step 3 · ctx 950 · total in 0 out 200 · 45s"), "{out2}");
+        assert!(!out2.contains('$'), "{out2}");
     }
 }

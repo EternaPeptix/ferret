@@ -33,6 +33,7 @@ pub mod continuation;
 pub mod ledger;
 pub mod mail;
 pub mod misc;
+pub mod playbooks;
 pub mod scope;
 pub mod security;
 pub mod terminal;
@@ -95,6 +96,18 @@ pub struct FreshStart {
     pub reopened: bool,
 }
 
+/// What the opt-in `compact` tool leaves for the step loop: append a verified `Event::Compaction`
+/// with `reason = "model"` once every call of the reply has its result.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ModelCompact {
+    /// Optional handoff note supplied by the model (still verified for `out:` and ledger citations);
+    /// `None` asks the model via the standard K4 compaction note request.
+    pub note: Option<String>,
+    /// When `false`, compacts with an empty tail (`upto_seq = last`) for a clean subtask reset;
+    /// when `true`, preserves the standard K3 recent tail.
+    pub keep_recent: bool,
+}
+
 /// What a child hands back when it ends itself.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Delivery {
@@ -143,6 +156,9 @@ pub struct SpawnReq {
     pub prerequisite: Option<DispatchPrerequisite>,
     /// Where the child works.
     pub workspace: Workspace,
+    /// When set, this verifier child is independently auditing a structured security finding (`fn-*`);
+    /// upon verdict settlement the runtime folds `SecurityOp::FindingVerify` into the mission journal.
+    pub verifying_finding: Option<String>,
 }
 
 /// Where a child works.
@@ -324,6 +340,30 @@ pub trait Orchestrator: Send + Sync {
     ) -> Vec<ferret_core::target::TargetFinding> {
         Vec::new()
     }
+    /// Look up prior-mission dead ends in the mission target's graph (optionally filtered to `surface`).
+    /// Empty when the mission has no target or on read error. Historical leads are unverified data.
+    fn target_dead_ends(
+        &self,
+        _session: &SessionId,
+        _surface: Option<&str>,
+    ) -> Vec<ferret_core::target::TargetDeadEnd> {
+        Vec::new()
+    }
+    /// Look up prior-mission risk-area dispositions in the mission target's graph matching `surface`.
+    fn target_dispositions_for_surface(
+        &self,
+        _session: &SessionId,
+        _surface: &str,
+    ) -> Vec<ferret_core::target::TargetDisposition> {
+        Vec::new()
+    }
+    /// Look up prior-mission dispositions in the mission target's graph that carry a `control_sha256` hash.
+    fn target_dispositions_with_control_hash(
+        &self,
+        _session: &SessionId,
+    ) -> Vec<ferret_core::target::TargetDisposition> {
+        Vec::new()
+    }
     /// The box of the mission of `session`, made ready to be used. The errors are the sentences the box
     /// tools return: no box configured ([`boxtools::NO_BOX`], the default), a session that works in its own
     /// copy of the workspace ([`boxtools::BOX_IN_COPY`]), a session without a mission.
@@ -358,6 +398,7 @@ struct Slots {
     /// Refusals of the lead's `finish` without new execution evidence since the last rejection. In-memory only.
     stuck_refusals: u32,
     fresh_start: Option<FreshStart>,
+    model_compact: Option<ModelCompact>,
     /// The limits (`cut`, `timeout`, ...) of the stored outputs whose results were not complete.
     output_limits: std::collections::HashMap<BlobId, Vec<String>>,
 }
@@ -381,6 +422,8 @@ pub struct Shared {
     mcp: std::sync::OnceLock<Arc<crate::mcp::McpSession>>,
     /// Operator-scoped read-only email inbox config (`[mail]`), set once before registry is built when enabled.
     mail: std::sync::OnceLock<Arc<ferret_core::config::MailCfg>>,
+    /// Whether the opt-in `compact` tool is enabled for this session (profile or role opt-in).
+    model_compact_enabled: std::sync::atomic::AtomicBool,
 }
 
 impl Shared {
@@ -408,7 +451,18 @@ impl Shared {
             slots: Mutex::new(Slots::default()),
             mcp: std::sync::OnceLock::new(),
             mail: std::sync::OnceLock::new(),
+            model_compact_enabled: std::sync::atomic::AtomicBool::new(false),
         }
+    }
+
+    /// Enable or disable model-initiated compaction (`compact` tool) for this session.
+    pub fn set_model_compact_enabled(&self, enabled: bool) {
+        self.model_compact_enabled.store(enabled, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// Whether the opt-in `compact` tool is enabled for this session.
+    pub fn model_compact_enabled(&self) -> bool {
+        self.model_compact_enabled.load(std::sync::atomic::Ordering::Relaxed)
     }
 
     /// Give the session its MCP servers. Only the first call has an effect.
@@ -496,6 +550,15 @@ impl Shared {
 
     pub fn take_fresh_start(&self) -> Option<FreshStart> {
         self.slots().fresh_start.take()
+    }
+
+    /// Ask the loop to run a model-initiated compaction once the reply's calls have their results.
+    pub fn set_model_compact(&self, req: ModelCompact) {
+        self.slots().model_compact = Some(req);
+    }
+
+    pub fn take_model_compact(&self) -> Option<ModelCompact> {
+        self.slots().model_compact.take()
     }
 
     pub fn set_continuation(&self, plan: crate::continuation::Plan) {
@@ -634,7 +697,9 @@ pub fn tool(name: &str, shared: &Arc<Shared>) -> Option<Arc<dyn ferret_tools::To
         "traffic_query" => Arc::new(traffic_tools::TrafficQuery(s)),
         "traffic_diff" => Arc::new(traffic_tools::TrafficDiff(s)),
         "pin" => Arc::new(misc::Pin(s)),
+        "compact" => Arc::new(misc::Compact(s)),
         "log_search" => Arc::new(misc::LogSearch(s)),
+        "playbook_read" => Arc::new(playbooks::PlaybookRead(s)),
         "finish" => Arc::new(terminal::Finish(s)),
         "verdict" => Arc::new(terminal::Verdict(s)),
         "ask_user" => Arc::new(terminal::AskUser(s)),
@@ -699,6 +764,16 @@ pub fn build_registry(shared: &Arc<Shared>) -> Result<Registry, String> {
             registry.add(Arc::new(mail::InboxRead(shared.clone())));
         }
     }
+    // Opt-in model-initiated compaction (`model_compact = true` on model profile or role).
+    // Never auto-added to read-only verifier roles.
+    if shared.model_compact_enabled() && !shared.role.read_only {
+        if registry.get("compact").is_none() {
+            registry.add(Arc::new(misc::Compact(shared.clone())));
+        }
+        if registry.get("pin").is_none() {
+            registry.add(Arc::new(misc::Pin(shared.clone())));
+        }
+    }
     Ok(registry)
 }
 
@@ -737,7 +812,9 @@ pub const NAMES: &[&str] = &[
     "security_query",
     "security_ingest",
     "pin",
+    "compact",
     "log_search",
+    "playbook_read",
     "finish",
     "verdict",
     "ask_user",
@@ -769,7 +846,12 @@ mod tests {
         let r = rig("lead", false, true);
         assert!(validate_dispatch_prerequisite(&r.shared, true, None, 100).is_err());
         assert_eq!(validate_dispatch_prerequisite(&r.shared, false, None, 100).unwrap(), None);
-        r.model_op(LedgerOp::ClaimAdd { text: "fixture credential observed".into(), assets: Vec::new() });
+        r.model_op(LedgerOp::ClaimAdd {
+            text: "fixture credential observed".into(),
+            assets: Vec::new(),
+            branches_from: Vec::new(),
+            challenges: Vec::new(),
+        });
         r.model_op(LedgerOp::EvidenceAdd(EvidenceInput {
             claim: "c1".into(),
             kind: EvidenceKind::Execution,
@@ -857,7 +939,12 @@ mod tests {
         for (pack, role_name) in [("redteam", "op_judge"), ("ctf", "flag_judge")] {
             let role = packs.role(Some(pack), Some(role_name)).unwrap().clone();
             let r = rig_with(role, true, true, AgentsCfg::default());
-            r.model_op(LedgerOp::ClaimAdd { text: "candidate reaches target".into(), assets: Vec::new() });
+            r.model_op(LedgerOp::ClaimAdd {
+                text: "candidate reaches target".into(),
+                assets: Vec::new(),
+                branches_from: Vec::new(),
+                challenges: Vec::new(),
+            });
             let h = r.output("verified oracle receipt output\n", "oracle_check", ToolClass::Exec);
             let res = r
                 .call(
@@ -875,7 +962,12 @@ mod tests {
             assert_eq!(res.status, ferret_core::event::ToolStatus::Ok, "{pack}/{role_name}: {}", res.text);
             assert_eq!(r.shared.ledger().unwrap().evidence.len(), 1);
             for op in [
-                LedgerOp::ClaimAdd { text: "new claim".into(), assets: Vec::new() },
+                LedgerOp::ClaimAdd {
+                    text: "new claim".into(),
+                    assets: Vec::new(),
+                    branches_from: Vec::new(),
+                    challenges: Vec::new(),
+                },
                 LedgerOp::ClaimUpdate { id: "c1".into(), status: ClaimStatus::Supported, note: String::new() },
                 LedgerOp::Decision { text: "d".into(), reason: "r".into() },
                 LedgerOp::Security(ferret_core::security_state::SecurityOp::AssetUpsert {
@@ -913,7 +1005,12 @@ mod tests {
         // A read-only verifier without `evidence` stays blocked from EvidenceAdd.
         let verifier_role = packs.role(Some("core"), Some("verifier")).unwrap().clone();
         let v = rig_with(verifier_role, true, true, AgentsCfg::default());
-        v.model_op(LedgerOp::ClaimAdd { text: "lead claim".into(), assets: Vec::new() });
+        v.model_op(LedgerOp::ClaimAdd {
+            text: "lead claim".into(),
+            assets: Vec::new(),
+            branches_from: Vec::new(),
+            challenges: Vec::new(),
+        });
         let ev = LedgerOp::EvidenceAdd(EvidenceInput {
             claim: "c1".into(),
             kind: EvidenceKind::Static,
@@ -937,7 +1034,12 @@ mod tests {
             .append(
                 &SessionId::from("s-lead"),
                 false,
-                LedgerOp::ClaimAdd { text: "lead claim".into(), assets: Vec::new() },
+                LedgerOp::ClaimAdd {
+                    text: "lead claim".into(),
+                    assets: Vec::new(),
+                    branches_from: Vec::new(),
+                    challenges: Vec::new(),
+                },
                 &|_| Ok(()),
             )
             .unwrap();

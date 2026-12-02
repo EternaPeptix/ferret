@@ -8,9 +8,13 @@ framework. `core.js` owns pure state and presentation decisions; `app.js` owns D
 
 - Keep the daemon's strict CSP: scripts, styles and requests are same-origin; no inline handlers,
   executable record content, remote images, analytics, or third-party resources.
-- Model prose may use a small presentation subset: headings, paragraphs, lists, bold text, inline
-  code and fenced code. Create each element and text node directly. Source HTML, links and images
-  stay inert. Every formatted response also exposes its exact raw text. Tool output stays raw.
+- Model prose may use a small presentation subset: headings, paragraphs, lists, bold/italic text,
+  tables, blockquotes, horizontal rules, inline code and fenced code. Create each element and text
+  node directly. Source HTML, links and images stay inert: `prose()` never builds an external
+  `<a href>`, rendering `http(s)` links as inert text with a copyable `[host]` button instead, and
+  turning `out:<hex>` handles across model replies, child reports, inbox cards, evidence notes and
+  ledger rows into buttons that open the stored-output viewer. Every formatted response also exposes
+  its exact raw text. Tool output stays raw.
 - The event log remains the record. Overview text is derived deterministically from records and
   typed ledger fields; it is not a generated summary or a substitute for the full record.
 - Display a quote's attestation as “Quote matches stored output.” Keep that distinct from recorded
@@ -25,14 +29,16 @@ framework. `core.js` owns pure state and presentation decisions; `app.js` owns D
 - **Authentication** is a bearer secret; there is no cookie. The page and its three assets need no
   authentication; every `/api` request does, except the code exchange `POST /api/web-sessions`, where
   the login code is the credential. `ferret open` (or ferret-desk) opens the page as
-  `/#code=<login code>`: at load the page takes the single-use code from the fragment, removes the
-  fragment with `history.replaceState`, and trades the code for a web-session secret
+  `/#code=<login code>` (optionally `/#code=<login code>&next=/...` to deep-link directly to an SPA
+  route): at load the page takes the single-use code from the fragment, replaces the URL onto `#<next>`
+  (or strips the fragment) with `history.replaceState`, and trades the code for a web-session secret
   (`POST /api/web-sessions {code}` → `{secret}`). The secret is kept in `sessionStorage` (in memory
   when storage is blocked) and sent as `Authorization: Bearer <secret>` on every request, event
   stream included; every `fetch` uses `credentials: "omit"`. With no code and no stored secret, or
-  on a `401` anywhere, the page is replaced with: `This page is not signed in. Run "ferret open"
-  again.` Web-session secrets live in the daemon's memory, so a daemon restart needs `ferret open`
-  again.
+  on a `401`, the non-destructive `#auth-overlay` opens and sets `document.title = "ferret · not signed in"`
+  (which `ferret-desk` observes via KVO). An HTTP `403` (`Origin`/`Host` refusal) is shown distinctly
+  as an Origin refusal and never sets `document.title = "ferret · not signed in"`. Web-session secrets
+  live in the daemon's memory, so a daemon restart needs `ferret open` again.
 
 ## Missions and navigation
 
@@ -42,8 +48,11 @@ The sidebar lists root sessions grouped by workspace: the heading is the last co
 workspace path (the full path is its tooltip), groups are ordered by most recent activity, and roots
 inside a group likewise. A root's activity is the newest record of its whole mission. A **Needs you**
 group is pinned on top whenever a root has a blocking item (its own or a child's); those roots appear
-there instead of under their workspace. Agents are collapsed under the root by default; opening an
-agent expands its ancestors. Archived roots remain hidden until Show archived is enabled.
+there instead of under their workspace. Each workspace group shows at most the ten most recent missions by
+default (`WORKSPACE_MISSION_CAP`), always pinning any mission that is running, needs you, or holds the open
+session, with a **Show N older** disclosure for the rest. Agents are collapsed under the root by default, and
+within an expanded mission ended child sessions are folded behind **N ended** unless one is the open session;
+opening an agent expands its ancestors. Archived roots remain hidden until Show archived is enabled.
 
 Each row has one status mark, chosen by strict precedence: needs you, running, new since your last
 visit (records after the stored watermark; a session never visited is not marked new), ended
@@ -838,7 +847,7 @@ An `exchange` record is one captured request and its response. The record store 
 - A tool row with exchanges shows a `N requests` badge (`.req-count`) and lists them in its body, one `button.exrow` each: method, host and path, status, size, time, and marks for `intercepted`, `upstream not verified` and `cut`. A `bash` row has none by `call_id`, so it owns the proxy's own exchanges (no call, source `proxy`) recorded between its call and its result.
 - Opening an exchange shows `dialog#exview`: the request on one side and the response on the other, each fetched from its stored message. A call with no response says why (the error) instead of showing an empty side.
 - Headers named in C5 (`Authorization`, `Cookie`, `Set-Cookie`, `Proxy-Authorization`, `X-Api-Key`) show `•••••••• hidden`. The Reveal secrets button (`#exview-reveal`, `aria-pressed`) shows them for that viewer only; closing the dialog hides them again. Bodies over 64 KiB show their first part with a sentence saying so.
-- The inspector's Network tab lists the session's exchanges under the allow and refuse decisions, with a host filter and a status filter and a line saying how many of how many are shown.
+- The inspector's Network tab lists the session's exchanges under the allow and refuse decisions, with client-side host, HTTP method, status, principal, path substring and passive-signal filters and a line saying how many of how many are shown.
 - A claim in the Claims view lists the hosts it names (the same rule as `claim_hosts` in `crates/ferret-core/src/target.rs`, in `core.js` as `claimHosts`): `reached · ex-…` when attested supporting evidence cites a call (or quotes a stored message) that got a response from that host, the id being a link that opens the exchange; `not reached`, in amber, when none did.
 
 Fixture: `#/s/s-fl-web/chat` has one `http_send` with two exchanges (a redirect and its target), a `curl` the proxy captured over plain HTTP, one intercepted HTTPS `curl` (`tls: intercepted`), and one request whose upstream refused. Its mission's claims `c2` (reached) and `c3` (admin.acme.test not reached) are on the Evidence section.
@@ -847,10 +856,18 @@ Fixture: `#/s/s-fl-web/chat` has one `http_send` with two exchanges (a redirect 
 
 The sidebar shows a Targets entry (`#btn-targets`) when `GET /api/targets` answers. A 404 from an older daemon hides it without a message.
 
-- `#/targets` lists the targets with their counts in words. `#/t/{name}` is the target page: the scope (included and excluded entries, editable, saved with `PUT /api/targets/{name}`; a bad entry shows the daemon's sentence), the tree of assets (`.ttree`), the findings and the missions that worked on it.
+- `#/targets` lists the targets with their counts in words. `#/t/{name}` is the target page: the scope (included and excluded entries, editable, saved with `PUT /api/targets/{name}`, or imported from HackerOne/Bugcrowd/Intigriti/YesWeHack/Burp files via **Import scope JSON…** → `POST /api/targets/{name}/import-scope`; a bad entry shows the daemon's sentence), the tree of assets (`.ttree`), the findings and the missions that worked on it.
 - The tree nests nodes under their parent (a node's `parent`, or the graph's edges when it names none), orders siblings by kind and name, and shows each node's status as words and a mark, never by colour alone: finding, tested, deferred, not tested yet, in scope, not seen. Filters by status and kind keep the path to a match open. Past 2 000 rows the tree draws only the rows in view.
 - Choosing a node shows its findings and the exchanges that touched its host (`GET /api/targets/{name}/exchanges?node=`).
-- The new-mission form has a Target field when there is at least one target; the mission's identity chip links to its target.
+- The new-mission form has a Target field when there is at least one target; the mission's identity chip links to its target. It also previews the chosen role's `tools` and `may_spawn` roles (`GET /api/packs`), warns when a git workspace has uncommitted changes (`GET /api/fs/dirs`), and offers collapsible `More options` controls for `budget.{max_steps, max_minutes}`, `intercept`, and per-role `role_models`.
 - Live: a `target` event reloads the page that shows it.
 
 Fixture: target `acme` (scope `*.acme.test`, `10.20.0.0/24`; excluded `pay.acme.test`) with eleven nodes of every kind and status, two missions and one open finding: `#/t/acme`.
+
+## Structured security state, advisories, downloads, and spawn tree
+
+- `LedgerState.security` projects into `C.ledgerModel(view).security` (`activeFindings`, `withdrawnFindings`, `severityCounts`, `surfaceCoverage`, `crashes`, `assets`, `credentials` [handles only], `footholds`, `blocked`).
+- **Evidence** renders structured Finding Cards (severity/CVSS/CWE/CVE badges with shape + text, clickable repo-relative `CodeLocation` workspace-file opener with unified `fix_before`/`fix_after` diff, clickable `poc_handle` and `http_exchanges`, collapsible technical analysis/counterevidence/remediation, and attested evidence cards), the **Surface coverage** table (`reported`, `no_issue_found`, `ruled_out`, `not_applicable`, `needs_follow_up`), and crash signatures. `#evidence-count` reflects active findings even when zero prose claims exist, and Overview, its right rail, and the inspector's **Ledger** tab show concise security summaries.
+- **Export SARIF** (`GET /api/missions/{id}/sarif`) and **Export Markdown** (`GET /api/missions/{id}/advisory.md`) sit side by side in Evidence (and `ferret findings <mission> [finding] [--coverage] [--markdown] [--format ghsa|asf-plain]` renders the same views in the CLI).
+- **Download** in `#viewer` (`#viewer-download`) fetches `GET /api/sessions/{id}/files/raw?path=` (`application/octet-stream`, `Content-Disposition: attachment`, `X-Content-Type-Options: nosniff`) so multi-page and binary workspace files download in full. Under `FerretDesk/<version>` (`EMBEDDED_DESK`), premature web `"Downloaded …"` toasts are suppressed so the native macOS save panel owns completion feedback.
+- **Agents** offers a **By status** / **Spawn tree** toggle (`C.agentTree`) to inspect parent → child delegation hierarchies alongside status groups.

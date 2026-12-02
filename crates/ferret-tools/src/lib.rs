@@ -141,12 +141,23 @@ pub const META_IMAGES: &str = "\u{0}images";
 
 /// Meta `complete`: `false` when the result did not cover everything it was asked about; absent otherwise.
 pub const META_COMPLETE: &str = "complete";
-/// Meta `limits`: the short words (`cut`, `timeout`, `idle stop`, `output limit`, `net denied`,
-/// `unreadable skipped`, `search cap`, `child incomplete`) that say how. A tool may put its own words here;
-/// [`finalize`] adds the ones it can tell from the result and sets `complete`.
+/// Meta `limits`: the short words (`cut`, `timeout`, `idle stop`, `output limit`, `memory limit`,
+/// `net denied`, `unreadable skipped`, `search cap`, `child incomplete`) that say how. A tool may put
+/// its own words here; [`finalize`] adds the ones it can tell from the result and sets `complete`.
 pub const META_LIMITS: &str = "limits";
 /// Meta `net_denied`: how many proxy connections were denied during a `bash`/`box_exec` call.
 pub const META_NET_DENIED: &str = "net_denied";
+/// Meta `stray_reaped`: `true` when foreground command teardown had to SIGKILL detached orphan
+/// process(es) remaining in the command's PGID after its leader exited.
+pub const META_STRAY_REAPED: &str = "stray_reaped";
+/// Meta `stray_reaped_count`: count of live stray process(es) observed in the PGID before reaping.
+pub const META_STRAY_REAPED_COUNT: &str = "stray_reaped_count";
+/// Meta `opsec_guard`: rule identifier when offensive `command_guard` blocked an ArtexPot-class
+/// hostile-artifact execution pattern (`"unsafe_deserialization"`, `"unsafe_yaml"`, `"git_dumper"`,
+/// `"pipe_to_shell"`). Absent on ordinary hygiene blocks (`tail -f`, `sqlmap`, etc.).
+pub const META_OPSEC_GUARD: &str = "opsec_guard";
+/// Meta `opsec_reason`: concise human-readable reason for an `opsec_guard` block.
+pub const META_OPSEC_REASON: &str = "opsec_reason";
 
 /// Add `word` to the `limits` of `meta` (once) and mark the result `complete: false`.
 pub fn add_limit(meta: &mut Map<String, Value>, word: &str) {
@@ -795,6 +806,12 @@ fn finalize_plain(
         }
         if outcome_text.starts_with("stopped: output passed") {
             d.push("output limit");
+        }
+        if outcome_text == "stopped: memory limit"
+            || outcome_text.starts_with("killed: memory limit")
+            || facts.more.iter().any(|m| m.contains("killed: memory limit ("))
+        {
+            d.push("memory limit");
         }
         d
     };

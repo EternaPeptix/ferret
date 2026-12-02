@@ -36,6 +36,11 @@
 //! - A job that settles as `Ended(TrackingFailed)` (its group could not be confirmed stopped, or no longer is
 //!   the recorded one) keeps its pid record and owner marker, so that the clearing below can still find and
 //!   stop it at the next start; every other job removes them.
+//! - When `max_memory_bytes` is set on the table (`JobTable::with_max_memory_bytes` /
+//!   `JobTable::set_max_memory_bytes`, or `FERRET_MAX_MEMORY_BYTES`), a job whose process-group
+//!   resident footprint exceeds `max_memory_bytes` is terminated (`terminate_within`) by its watcher
+//!   and settles as `Killed` with `detail` `killed: memory limit ({measured} MiB exceeded {limit} MiB
+//!   — harness guard, not target OOM evidence)`.
 //! - `JobTable::new` clears what a crashed daemon left in `dir` (`clear_leftovers`, which can also be
 //!   called for a directory without building a table): for every `jN.pid` record it kills the recorded
 //!   process group if that group is confirmed to be the recorded one (`proc::kill_recorded_group`), then
@@ -451,6 +456,7 @@ pub struct JobTable {
     blobs: BlobStore,
     events: UnboundedSender<JobEvent>,
     max_output_bytes: u64,
+    max_memory_bytes: Mutex<Option<u64>>,
     inner: Mutex<Inner>,
     leftovers: Vec<Leftover>,
 }
@@ -480,9 +486,27 @@ impl JobTable {
             blobs,
             events,
             max_output_bytes,
+            max_memory_bytes: Mutex::new(proc::default_max_memory_bytes()),
             inner: Mutex::new(Inner { last, jobs: Vec::new() }),
             leftovers,
         }
+    }
+
+    /// Builder setting an optional process-group resident memory limit in bytes for jobs registered on
+    /// this table (and foreground commands using this table's context).
+    pub fn with_max_memory_bytes(self, max_memory_bytes: Option<u64>) -> JobTable {
+        *lock(&self.max_memory_bytes) = max_memory_bytes;
+        self
+    }
+
+    /// Update the optional process-group resident memory limit in bytes for subsequent jobs/commands.
+    pub fn set_max_memory_bytes(&self, max_memory_bytes: Option<u64>) {
+        *lock(&self.max_memory_bytes) = max_memory_bytes;
+    }
+
+    /// Current optional process-group resident memory limit in bytes.
+    pub fn max_memory_bytes(&self) -> Option<u64> {
+        *lock(&self.max_memory_bytes)
     }
 
     /// The commands of a previous daemon found when this table was created (and cleared).
@@ -567,6 +591,9 @@ impl JobTable {
     ) -> JobInfo {
         // From here on the table (its watcher and its Drop) is responsible for the group.
         running.disarm();
+        if let Some(limit) = self.max_memory_bytes() {
+            running.set_max_memory_bytes(Some(limit));
+        }
         // A command that has already exited and left processes behind (bash hands those over) is known
         // as such from the start, not only once the watcher has looked.
         let leader = running.poll().filter(|_| running.group_alive());
@@ -1098,6 +1125,17 @@ async fn watch(
             detail = format!("stopped by the harness: the output passed the limit of {max_output_bytes} bytes");
             // No grace: a command that ignores TERM would otherwise keep writing.
             match running.kill().await {
+                Ended::TrackingFailed(error) => {
+                    detail.push_str(&format!("; {error}"));
+                    JobState::Ended(Ended::TrackingFailed(error))
+                }
+                _ => JobState::Killed,
+            }
+        }
+        WaitEnd::TooMuchMemory { measured_bytes, limit_bytes } => {
+            detail = proc::memory_limit_fact(measured_bytes, limit_bytes);
+            let grace = *lock(&shared.grace);
+            match running.terminate_within(grace, max_output_bytes).await {
                 Ended::TrackingFailed(error) => {
                     detail.push_str(&format!("; {error}"));
                     JobState::Ended(Ended::TrackingFailed(error))
@@ -2174,5 +2212,28 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(25)).await;
         }
         panic!("the job outlived its table");
+    }
+
+    #[tokio::test]
+    async fn job_exceeding_memory_limit_is_terminated_and_settled_with_guard_fact() {
+        let mut f = fx();
+        let limit = 8 * 1024 * 1024;
+        f.table.set_max_memory_bytes(Some(limit));
+        let info =
+            f.start("x=0123456789abcdef0123456789abcdef; for ((i=0; i<20; i++)); do x=\"$x$x\"; done; sleep 30").await;
+        let view = f.table.wait(&info.id, Duration::from_secs(15), &never()).await.expect("wait");
+        assert_eq!(view.info.state, JobState::Killed);
+        let detail = f.table.detail(&info.id).expect("detail");
+        assert!(detail.starts_with("killed: memory limit ("), "{detail}");
+        assert!(detail.contains("exceeded 8 MiB — harness guard, not target OOM evidence)"), "{detail}");
+        let mut settled = None;
+        while let Ok(ev) = f.rx.try_recv() {
+            if let JobEvent::Settled { info: s_info, detail: s_detail, .. } = ev {
+                settled = Some((s_info, s_detail));
+            }
+        }
+        let (s_info, s_detail) = settled.expect("settled event");
+        assert_eq!(s_info.state, JobState::Killed);
+        assert_eq!(s_detail, detail);
     }
 }

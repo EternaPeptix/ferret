@@ -1,4 +1,4 @@
-//! Attaching a credential profile's items to requests (CONTRACTS-TRAFFIC-TARGETS S3, S6, S8).
+//! Attaching a credential profile's items to requests (CONTRACTS-TRAFFIC-TARGETS S3, S5, S6, S8).
 //!
 //! CONTRACT
 //!
@@ -19,6 +19,9 @@
 //!   added or the head does not parse (it is then forwarded untouched); otherwise the new head, the request
 //!   line and every header line byte-identical, in place, with added `Cookie` pairs and headers in the
 //!   positions [`apply`] gives them.
+//! - [`apply_for_capture`] and [`apply_head_for_capture`]: return `(wire, captured)` where `wire` carries the
+//!   real item values and `captured` carries `[redacted]` for every item ferret itself attached, regardless of
+//!   value length (S5).
 //! - An item is never attached when its name or value holds a CR, LF or NUL, when its name is empty, when a
 //!   `header` name holds `:`, a space or a tab or is a framing or hop header (`Content-Length`,
 //!   `Transfer-Encoding`, `Connection`, `Keep-Alive`, `Upgrade`, `TE`, `Trailer`, `Proxy-Authorization`,
@@ -31,9 +34,11 @@
 //! Tests required: host equality cases (case, trailing dot, IPv6, port ignored, subdomain not matched);
 //! request-wins for a cookie of the same name in either of two `Cookie` headers and for a header in another
 //! case; `already`; append to an existing `Cookie`; header added when absent; untouched for another host;
-//! `apply_head` byte identity outside the additions and `None` on garbage.
+//! `apply_head` byte identity outside the additions and `None` on garbage; `apply_for_capture` and
+//! `apply_head_for_capture` redact injected values of any length (including `< 8` bytes) while keeping
+//! request-supplied values and skipping unattachable items.
 
-use ferret_core::creds::{Item, ItemKind};
+use ferret_core::creds::{Item, ItemKind, REDACTED};
 
 /// The items one session attaches.
 #[derive(Clone, Default)]
@@ -145,8 +150,42 @@ pub fn apply(items: &[Item], host: &str, headers: &mut Vec<(String, Vec<u8>)>, a
     added
 }
 
+/// Attachable items of `items` with every value replaced by `[redacted]` (S5).
+pub fn masked_items(items: &[Item]) -> Vec<Item> {
+    items.iter().filter(|i| attachable(i)).map(|i| Item { value: REDACTED.to_string(), ..i.clone() }).collect()
+}
+
+/// Like [`apply`], returning `(wire_headers, captured_headers)` where every item ferret itself added is
+/// `[redacted]` in `captured_headers` regardless of value length (S5). `None` when nothing was added.
+#[allow(clippy::type_complexity)]
+pub fn apply_for_capture(
+    items: &[Item],
+    host: &str,
+    headers: &[(String, Vec<u8>)],
+    already: &[String],
+) -> Option<(Vec<(String, Vec<u8>)>, Vec<(String, Vec<u8>)>)> {
+    let host_norm = norm_host(host);
+    if !items.iter().any(|i| norm_host(&i.host) == host_norm) {
+        return None;
+    }
+    let mut wire = headers.to_vec();
+    if apply(items, host, &mut wire, already) == 0 {
+        return None;
+    }
+    let masked = masked_items(items);
+    let mut shown = headers.to_vec();
+    apply(&masked, host, &mut shown, already);
+    Some((wire, shown))
+}
+
 /// Attach the items for `host` to a raw request head.
 pub fn apply_head(items: &[Item], host: &str, head: &[u8]) -> Option<Vec<u8>> {
+    apply_head_for_capture(items, host, head).map(|(wire, _)| wire)
+}
+
+/// Like [`apply_head`], returning `(wire_head, captured_head)` where every item ferret itself added is
+/// `[redacted]` in `captured_head` regardless of value length (S5).
+pub fn apply_head_for_capture(items: &[Item], host: &str, head: &[u8]) -> Option<(Vec<u8>, Vec<u8>)> {
     let host_norm = norm_host(host);
     if !items.iter().any(|i| norm_host(&i.host) == host_norm) {
         return None;
@@ -163,36 +202,37 @@ pub fn apply_head(items: &[Item], host: &str, head: &[u8]) -> Option<Vec<u8>> {
     for l in head.split(|b| *b == b'\n').take(req.headers.len() + 1) {
         raw.push(l.strip_suffix(b"\r")?);
     }
-    let used: usize = raw.iter().map(|l| l.len() + 2).sum();
-    if used + 2 != head.len() {
+    let used: usize = raw.iter().map(|l| l.len().saturating_add(2)).sum();
+    if used.saturating_add(2) != head.len() {
         return None;
     }
-    let mut headers: Vec<(String, Vec<u8>)> =
+    let orig_headers: Vec<(String, Vec<u8>)> =
         req.headers.iter().map(|h| (h.name.to_string(), h.value.to_vec())).collect();
-    let before: Vec<Vec<u8>> = headers.iter().map(|(_, v)| v.clone()).collect();
-    if apply(items, host, &mut headers, &[]) == 0 {
-        return None;
-    }
-    let mut out = Vec::with_capacity(head.len() + 64);
-    out.extend_from_slice(raw.first()?);
-    out.extend_from_slice(b"\r\n");
-    for (i, old) in before.iter().enumerate() {
-        out.extend_from_slice(raw.get(i + 1)?);
-        let new = &headers.get(i)?.1;
-        if new != old {
-            // A cookie pair was appended to this header: its original line stays, the addition follows it.
-            out.extend_from_slice(new.get(old.len()..)?);
+    let before: Vec<Vec<u8>> = orig_headers.iter().map(|(_, v)| v.clone()).collect();
+    let (wire_headers, cap_headers) = apply_for_capture(items, host, &orig_headers, &[])?;
+    let render = |hdrs: &[(String, Vec<u8>)]| -> Option<Vec<u8>> {
+        let mut out = Vec::with_capacity(head.len().saturating_add(64));
+        out.extend_from_slice(raw.first()?);
+        out.extend_from_slice(b"\r\n");
+        for (i, old) in before.iter().enumerate() {
+            out.extend_from_slice(raw.get(i.saturating_add(1))?);
+            let new = &hdrs.get(i)?.1;
+            if new != old {
+                // A cookie pair was appended to this header: its original line stays, the addition follows it.
+                out.extend_from_slice(new.get(old.len()..)?);
+            }
+            out.extend_from_slice(b"\r\n");
+        }
+        for (name, value) in hdrs.get(before.len()..)? {
+            out.extend_from_slice(name.as_bytes());
+            out.extend_from_slice(b": ");
+            out.extend_from_slice(value);
+            out.extend_from_slice(b"\r\n");
         }
         out.extend_from_slice(b"\r\n");
-    }
-    for (name, value) in headers.get(before.len()..)? {
-        out.extend_from_slice(name.as_bytes());
-        out.extend_from_slice(b": ");
-        out.extend_from_slice(value);
-        out.extend_from_slice(b"\r\n");
-    }
-    out.extend_from_slice(b"\r\n");
-    Some(out)
+        Some(out)
+    };
+    Some((render(&wire_headers)?, render(&cap_headers)?))
 }
 
 #[cfg(test)]
@@ -339,5 +379,43 @@ mod tests {
         ] {
             assert_eq!(apply_head(&items, "acme.test", g), None, "{g:?}");
         }
+    }
+
+    #[test]
+    fn apply_for_capture_and_head_redact_short_values_and_skip_unattachable_items() {
+        let items = [
+            cookie("uid", "1042", "acme.test"),
+            header("X-Pin", "0429", "acme.test"),
+            header("X-Bad", "v\r\nSmuggled: 1", "acme.test"),
+        ];
+        let orig = h(&[("Host", "acme.test"), ("Cookie", "own=keep")]);
+        let (wire, shown) = apply_for_capture(&items, "acme.test", &orig, &[]).unwrap();
+        assert_eq!(
+            s(&wire),
+            vec![
+                ("Host".into(), "acme.test".into()),
+                ("Cookie".into(), "own=keep; uid=1042".into()),
+                ("X-Pin".into(), "0429".into()),
+            ]
+        );
+        assert_eq!(
+            s(&shown),
+            vec![
+                ("Host".into(), "acme.test".into()),
+                ("Cookie".into(), "own=keep; uid=[redacted]".into()),
+                ("X-Pin".into(), "[redacted]".into()),
+            ]
+        );
+
+        let raw = b"GET /profile HTTP/1.1\r\nHost: acme.test\r\nCookie: own=keep\r\n\r\n";
+        let (wire_head, cap_head) = apply_head_for_capture(&items, "acme.test", raw).unwrap();
+        assert_eq!(
+            String::from_utf8(wire_head).unwrap(),
+            "GET /profile HTTP/1.1\r\nHost: acme.test\r\nCookie: own=keep; uid=1042\r\nX-Pin: 0429\r\n\r\n"
+        );
+        assert_eq!(
+            String::from_utf8(cap_head).unwrap(),
+            "GET /profile HTTP/1.1\r\nHost: acme.test\r\nCookie: own=keep; uid=[redacted]\r\nX-Pin: [redacted]\r\n\r\n"
+        );
     }
 }

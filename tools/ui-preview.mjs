@@ -442,10 +442,213 @@ const COMPACTION_TABLE_2 = [
   append(id, "turn_end", { ts_ms: t + 1000, reason: "waiting" }, "harness");
 }
 
-const ledger = { entries: 9, goal: "Find actionable reliability defects and preserve source evidence.", constraints: [{ id: "k1", text: "Read-only review." }], plan: [{ id: "p1", text: "Inspect recovery paths", status: "done", note: "Source finding recorded." }, { id: "p2", text: "Review tool execution", status: "doing" }, { id: "p3", text: "Independently verify findings", status: "todo" }], claims: [{ id: "c1", text: "Recovered reports may omit the answer.", status: "open", evidence: ["e1"], note: "Crash reproduction pending." }, { id: "c2", text: "Process tracking ends when the shell exits.", status: "supported", evidence: ["e2", "e3"] }], evidence: [{ id: "e1", supports: true, kind: "static", attested: true, quote: "full: None,", blob, lines: [1596, 1596], session: "s-audit", call_id: "read1", note: "Source text only." }, { id: "e2", supports: true, kind: "execution", attested: true, quote: "job settled (exit 0) while pid 4127 still running", blob, lines: [212, 214], session: "s-worker", call_id: "bash7" }, { id: "e3", supports: false, kind: "note", attested: false, quote: "a foreground pipeline was tracked to completion", note: "Only observed with a backgrounded child." }], obligations: [{ id: "o1", kind: "agent", text: "Recovery review", outcome: null }], decisions: [], dead_ends: [], questions: [] };
+const ledger = {
+  entries: 9,
+  goal: "Find actionable reliability defects and preserve source evidence.",
+  constraints: [{ id: "k1", text: "Read-only review." }],
+  plan: [{ id: "p1", text: "Inspect recovery paths", status: "done", note: "Source finding recorded." }, { id: "p2", text: "Review tool execution", status: "doing" }, { id: "p3", text: "Independently verify findings", status: "todo" }],
+  claims: [{ id: "c1", text: "Recovered reports may omit the answer.", status: "open", evidence: ["e1"], note: "Crash reproduction pending." }, { id: "c2", text: "Process tracking ends when the shell exits.", status: "supported", evidence: ["e2", "e3"] }],
+  evidence: [
+    { id: "e1", supports: true, kind: "static", attested: true, quote: "full: None,", blob, lines: [1596, 1596], session: "s-audit", call_id: "read1", note: "Source text only." },
+    { id: "e2", supports: true, kind: "execution", attested: true, quote: "job settled (exit 0) while pid 4127 still running", blob, lines: [212, 214], session: "s-worker", call_id: "bash7" },
+    { id: "e3", supports: false, kind: "note", attested: false, quote: "a foreground pipeline was tracked to completion", note: "Only observed with a backgrounded child." },
+  ],
+  obligations: [{ id: "o1", kind: "agent", text: "Recovery review", outcome: null }],
+  decisions: [],
+  dead_ends: [],
+  questions: [],
+  security: {
+    findings: {
+      "fn-audit-recovery": {
+        id: "fn-audit-recovery",
+        title: "Recovered child settlement drops full report handle on crash recovery",
+        description: "When a child session recovers from an interrupted write, `full` is reconstructed as `None`, hiding the stored report handle.",
+        impact: "Operators and parent sessions lose direct provenance links to full child verification outputs.",
+        target: "crates/ferret-agent",
+        severity: "medium",
+        cvss: 5.3,
+        cvss_vector: "CVSS:3.1/AV:L/AC:L/PR:L/UI:N/S:U/C:N/I:L/A:L",
+        evidence: ["e1"],
+        counterevidence: "Normal non-crashed child turns preserve `full: Some(blob)`.",
+        confidence: "high",
+        confidence_rationale: "Confirmed directly in the recovery constructor.",
+        severity_change_conditions: "Higher if verifier objections are also omitted.",
+        remediation_steps: "Persist the blob handle in the child settlement journal entry.",
+        fix_effort: "low",
+        cwe: "CWE-755",
+        code_locations: [{
+          file: "crates/ferret-agent/src/runtime.rs",
+          start_line: 35,
+          end_line: 38,
+          snippet: "fn step_36() -> usize { 36 }",
+          label: "recovery constructor",
+          fix_before: "    full: None,",
+          fix_after: "    full: stored.full.clone(),",
+        }],
+        status: "active",
+        recorded_by: "s-audit",
+        updated_by: "s-audit",
+        created_n: 4,
+        updated_n: 4,
+      },
+    },
+    surface_coverage: {
+      "cv-recovery": {
+        id: "cv-recovery",
+        surface: "crates/ferret-agent/src/runtime.rs",
+        risk_area: "crash_recovery_integrity",
+        outcome: "reported",
+        evidence: ["e1"],
+        recorded_by: "s-audit",
+        updated_by: "s-audit",
+        created_n: 5,
+        updated_n: 5,
+      },
+      "cv-sandbox": {
+        id: "cv-sandbox",
+        surface: "crates/ferret-tools/src/sandbox.rs",
+        risk_area: "workspace_symlink_escape",
+        outcome: "ruled_out",
+        control: "Descriptor-relative canonicalization check in resolve_in",
+        location: "crates/ferret-agent/src/session.rs:18",
+        evidence: ["e2"],
+        recorded_by: "s-audit",
+        updated_by: "s-audit",
+        created_n: 6,
+        updated_n: 6,
+      },
+    },
+    crashes: {
+      "cs-asan-parser": {
+        id: "cs-asan-parser",
+        signature: {
+          sanitizer: "AddressSanitizer: heap-buffer-overflow",
+          frames: [{ function: "parse_frame", file: "crates/ferret-core/src/event.rs", line: 27 }],
+          outcome: "crash",
+        },
+        attempts: [{ vector: "fuzz_seed_04", summary: "Truncated multibyte header triggered 4-byte read past buffer.", evidence: ["e2"] }],
+        count: 3,
+      },
+    },
+  },
+};
 
-// m-fleet keeps a ledger too: a six-step plan (two done, one doing) for the progress line, and an open claim.
-const fleetLedger = { entries: 14, goal: "Find where a release of the build pipeline could ship unverified.", constraints: [{ id: "k1", text: "Read-only: change nothing in the pipeline." }], plan: [{ id: "p1", text: "Inventory the dependencies", status: "done", note: "" }, { id: "p2", text: "Trace the release signing path", status: "done", note: "Signing key is out of the workspace." }, { id: "p3", text: "Audit the web build hooks", status: "doing", note: "" }, { id: "p4", text: "Check the registry mirrors", status: "todo", note: "" }, { id: "p5", text: "Re-check the release binary claims", status: "todo", note: "" }, { id: "p6", text: "Write up the findings", status: "todo", note: "" }], claims: [{ id: "c1", text: "build/sign.sh skips verification when verify=false.", status: "open", evidence: [], note: "Reproduction pending." }], evidence: [], obligations: [], decisions: [], dead_ends: [], questions: [{ id: "q2", text: "Is the signing key in the vault?", status: "open" }] };
+// m-fleet keeps a ledger too: a six-step plan (two done, one doing) for the progress line, an open claim, and full web security state.
+const fleetLedger = {
+  entries: 14,
+  goal: "Find where a release of the build pipeline could ship unverified.",
+  constraints: [{ id: "k1", text: "Read-only: change nothing in the pipeline." }],
+  plan: [{ id: "p1", text: "Inventory the dependencies", status: "done", note: "" }, { id: "p2", text: "Trace the release signing path", status: "done", note: "Signing key is out of the workspace." }, { id: "p3", text: "Audit the web build hooks", status: "doing", note: "" }, { id: "p4", text: "Check the registry mirrors", status: "todo", note: "" }, { id: "p5", text: "Re-check the release binary claims", status: "todo", note: "" }, { id: "p6", text: "Write up the findings", status: "todo", note: "" }],
+  claims: [{ id: "c1", text: "build/sign.sh skips verification when verify=false.", status: "open", evidence: [], note: "Reproduction pending." }],
+  evidence: [],
+  obligations: [],
+  decisions: [],
+  dead_ends: [],
+  questions: [{ id: "q2", text: "Is the signing key in the vault?", status: "open" }],
+  security: {
+    assets: {
+      "as-api": { id: "as-api", kind: "host", locator: "api.acme.test", evidence: ["e10"], mandatory: true, parent: null, coverage: { status: "tested", evidence: ["e10"] }, n: 2 },
+      "as-admin": { id: "as-admin", kind: "host", locator: "admin.acme.test", evidence: ["e11"], mandatory: true, parent: null, coverage: { status: "untested" }, n: 3 },
+    },
+    credentials: {
+      "cr-user-a": { id: "cr-user-a", input: { asset: "as-api", principal: "alice@acme.test", secret_handle: "cred:user_a_session", evidence: ["e10"], unlocks: [] }, n: 4 },
+    },
+    footholds: {
+      "fh-api-read": { id: "fh-api-read", input: { asset: "as-api", principal: "alice@acme.test", access: "cross-tenant user profile read via /v2/users/{id}", evidence: ["e10"], unlocks: [] }, n: 5 },
+    },
+    blocked: {
+      "admin.acme.test": { target: "admin.acme.test", conditions: [{ kind: "auth", value: "vpn_mtls_cert" }], n: 6 },
+    },
+    findings: {
+      "fn-bola-users": {
+        id: "fn-bola-users",
+        title: "Broken object-level authorization on GET /v2/users/{id}",
+        description: "Any authenticated low-privilege caller (`user_a`) can fetch arbitrary user records, including administrator role assignments.",
+        impact: "Full enumeration of tenant accounts and privilege levels across `api.acme.test`.",
+        target: "https://api.acme.test",
+        endpoint: "/v2/users/2",
+        method: "GET",
+        severity: "critical",
+        cvss: 9.1,
+        cvss_vector: "CVSS:3.1/AV:N/AC:L/PR:L/UI:N/S:C/C:H/I:L/A:N",
+        cwe: "CWE-639",
+        confidence: "high",
+        confidence_rationale: "Replayed with `user_a` credentials against admin UID 2 (`ex-1`).",
+        counterevidence: "Checked whether UID 2 is a public directory profile; response includes private `role` and billing fields.",
+        severity_change_conditions: "Lower to High if tenant IDs are unguessable UUIDv4 in production.",
+        poc_description: "Send GET /v2/users/2 as `user_a` and observe HTTP 200 with `\"role\":\"admin\"`.",
+        poc_handle: "out:" + blob.slice(0, 16),
+        remediation_steps: "Enforce caller tenant and subject ownership before returning user records.",
+        fix_effort: "low",
+        http_exchanges: ["ex-1"],
+        evidence: ["e10"],
+        status: "active",
+        recorded_by: "s-fl-web",
+        updated_by: "s-fl-web",
+        created_n: 10,
+        updated_n: 10,
+      },
+      "fn-withdrawn-cors": {
+        id: "fn-withdrawn-cors",
+        title: "Wildcard CORS header on /v2/public/catalog",
+        description: "Endpoint emits `Access-Control-Allow-Origin: *` without `Access-Control-Allow-Credentials`.",
+        impact: "None: catalog data is unauthenticated public pricing.",
+        target: "https://api.acme.test",
+        endpoint: "/v2/public/catalog",
+        method: "GET",
+        severity: "low",
+        cwe: "CWE-942",
+        confidence: "low",
+        counterevidence: "No cookies or auth headers are accepted on `/v2/public/catalog`.",
+        severity_change_conditions: "Only exploitable if credentialed responses were reflected.",
+        evidence: ["e10"],
+        status: "withdrawn",
+        withdrawn_reason: "Verified public unauthenticated endpoint without credentials.",
+        recorded_by: "s-fl-web",
+        updated_by: "s-fl-verify",
+        created_n: 11,
+        updated_n: 12,
+      },
+    },
+    surface_coverage: {
+      "cv-users-authz": {
+        id: "cv-users-authz",
+        surface: "GET /v2/users/{id}",
+        risk_area: "bola_idor",
+        outcome: "reported",
+        evidence: ["e10"],
+        recorded_by: "s-fl-web",
+        updated_by: "s-fl-web",
+        created_n: 10,
+        updated_n: 10,
+      },
+      "cv-auth-sqli": {
+        id: "cv-auth-sqli",
+        surface: "POST /auth",
+        risk_area: "sql_injection",
+        outcome: "no_issue_found",
+        reason: "Parameterized queries confirmed; error responses constant across quote payloads.",
+        evidence: ["e10"],
+        recorded_by: "s-fl-web",
+        updated_by: "s-fl-web",
+        created_n: 11,
+        updated_n: 11,
+      },
+      "cv-admin-panel": {
+        id: "cv-admin-panel",
+        surface: "https://admin.acme.test/",
+        risk_area: "auth_bypass",
+        outcome: "needs_follow_up",
+        reason: "Connection refused from current egress IP; requires internal VPN foothold.",
+        evidence: ["e11"],
+        recorded_by: "s-fl-web",
+        updated_by: "s-fl-web",
+        created_n: 12,
+        updated_n: 12,
+      },
+    },
+  },
+};
 
 // Two claims that name hosts, with evidence that cites the calls above: c2 reached api.acme.test, c3 names admin.acme.test whose one request was refused.
 fleetLedger.evidence.push(
@@ -655,7 +858,12 @@ function fsListing(rawPath) {
     return { name: d.name, path: target || full, hidden: d.name.startsWith("."), link: !!target };
   }).sort((a, b) => a.name.toLowerCase().localeCompare(b.name.toLowerCase()));
   const shown = entries.slice(0, 2000);
-  return { status: 200, value: { path: resolved, parent: resolved === "/" ? null : resolved.slice(0, resolved.lastIndexOf("/")) || "/", home: USER_HOME, entries: shown, more: entries.length - shown.length } };
+  const git = inside(resolved, "/fixture/ferret")
+    ? { dirty: true, changed: 3, branch: "main" }
+    : inside(resolved, "/fixture/indexer")
+      ? { dirty: false, changed: 0, branch: "main" }
+      : undefined;
+  return { status: 200, value: { path: resolved, parent: resolved === "/" ? null : resolved.slice(0, resolved.lastIndexOf("/")) || "/", home: USER_HOME, entries: shown, more: entries.length - shown.length, ...(git ? { git } : {}) } };
 }
 const workspaceOf = (id) => (sessions.find((s) => s.id === id) || {}).workspace;
 /** Resolve a workspace-relative path as the daemon's fsview::resolve_in does (every refusal is a 409 except a missing path, 404). */
@@ -863,10 +1071,17 @@ const server = createServer(async (req, res) => {
     }
     if (path === "/api/targets" && req.method === "GET") return json(res, [...TARGETS.values()].map(t => ({ ...t, counts: targetCounts() })));
     if (path === "/api/targets" && req.method === "POST") { const b = await body(req); TARGETS.set(b.name, { upstream_insecure: [], intercept_passthrough: [], notes: "", exclude: [], ...b }); return json(res, TARGETS.get(b.name), 201); }
-    const targetMatch = path.match(/^\/api\/targets\/([^/]+)(?:\/(graph|exchanges))?$/);
+    const targetMatch = path.match(/^\/api\/targets\/([^/]+)(?:\/(graph|exchanges|import-scope))?$/);
     if (targetMatch) {
       const name = decodeURIComponent(targetMatch[1]);
       if (!TARGETS.has(name)) return json(res, { error: "No such target." }, 404);
+      if (targetMatch[2] === "import-scope" && req.method === "POST") {
+        const b = await body(req);
+        if (!String(b.payload || "").trim()) return json(res, { error: "Scope payload is empty." }, 400);
+        const cur = TARGETS.get(name);
+        if (!cur.scope.includes("imported.acme.test")) cur.scope.push("imported.acme.test");
+        return json(res, { target: name, format: b.format === "auto" ? "hackerone" : (b.format || "hackerone"), added_scope: 1, total_scope: cur.scope.length, added_exclude: 0, total_exclude: cur.exclude.length, notes: [] });
+      }
       if (targetMatch[2] === "graph") {
         const status = url.searchParams.get("status"); const kind = url.searchParams.get("kind");
         const nodes = TARGET_NODES.filter(n => (!status || n.status === status) && (!kind || n.kind === kind));
@@ -1027,6 +1242,20 @@ const server = createServer(async (req, res) => {
     const modelsMatch = path.match(/^\/api\/sessions\/([^/]+)\/models$/);
     if (modelsMatch && req.method === "GET") { const v = missionModels(decodeURIComponent(modelsMatch[1])); return v ? json(res, v) : json(res, { error: "No such fixture session." }, 404); }
     if (path === "/api/fs/dirs") { const r = fsListing(url.searchParams.get("path")); return r.error ? json(res, { error: r.error }, r.status) : json(res, r.value); }
+    const filesRawMatch = path.match(/^\/api\/sessions\/([^/]+)\/files\/raw$/);
+    if (filesRawMatch && req.method === "GET") {
+      const sid = decodeURIComponent(filesRawMatch[1]);
+      const rel = url.searchParams.get("path") || "";
+      if (!rel.trim()) return json(res, { error: "path is required: the file's path relative to the workspace" }, 400);
+      const r = wsResolve(sid, rel);
+      if (r.error) return json(res, { error: r.error }, r.status);
+      if (r.node.kind !== "file") return json(res, { error: `${r.text} is not a regular file.` }, 409);
+      if (r.node.huge) return json(res, { error: `${r.text} exceeds the 32 MiB limit.` }, 409);
+      const rawBytes = r.node.binary ? Buffer.alloc(r.node.binary, 0x42) : Buffer.from(r.node.text || "", "utf-8");
+      const fname = r.text.split("/").pop().replace(/[^A-Za-z0-9._-]/g, "_") || "download";
+      res.writeHead(200, { "content-type": "application/octet-stream", "content-length": rawBytes.length, "content-disposition": `attachment; filename="${fname}"`, "x-content-type-options": "nosniff" });
+      return res.end(rawBytes);
+    }
     const filesMatch = path.match(/^\/api\/sessions\/([^/]+)\/files(\/lines)?$/);
     if (filesMatch && req.method === "GET") {
       const sid = decodeURIComponent(filesMatch[1]);
@@ -1043,7 +1272,37 @@ const server = createServer(async (req, res) => {
     if (path === "/api/sessions") return json(res, sessions.map(s => ({ ...s, status: { ...s.status, open_inbox: inbox.filter(e => e.session === s.id).length } })));
     if (path === "/api/inbox") return json(res, inbox);
     if (path === "/api/status") return json(res, { version: "fixture", pid: 0, started_ms: now, bind: "127.0.0.1:7878", proxy_port: 0, home: "/fixture/home", sandbox: "seatbelt", network: "allowlist", disk: { free_bytes: 200e9, total_bytes: 500e9 }, models: profiles, sessions_total: sessions.length, sessions_active: sessions.filter(s => s.active).length, sessions_running: sessions.filter(s => s.status.phase === "running").length, inbox_open: inbox.length });
+    if (path === "/api/packs") {
+      return json(res, [
+        { name: "core", description: "General engineering and verification pack.", default_role: "lead", intercept: false, requires_restricted_network: false, roles: [
+          { name: "lead", description: "Coordinates investigation, delegates agents, and records verified claims.", top_level: true, starts_agents: true, tools: ["bash", "read", "edit", "grep", "agent_spawn", "finish"], may_spawn: ["worker", "reviewer"], verifier: "verifier", read_only: false },
+          { name: "chat", description: "Interactive single-session conversation.", top_level: true, starts_agents: false, tools: ["bash", "read", "edit", "grep"], may_spawn: [], read_only: false },
+          { name: "reviewer", description: "Read-only code and reliability auditor.", top_level: true, starts_agents: false, tools: ["read", "grep", "glob"], may_spawn: [], read_only: true },
+        ] },
+        { name: "webapp", description: "Authorized web application security assessment pack.", default_role: "lead", intercept: true, requires_restricted_network: true, roles: [
+          { name: "lead", description: "Maps attack surface, dispatches probers, and records attested findings.", top_level: true, starts_agents: true, tools: ["http_send", "http_authz_matrix", "finding_record", "coverage_record", "agent_spawn", "finish"], may_spawn: ["prober", "verifier"], verifier: "verifier", read_only: true },
+          { name: "prober", description: "Tests a specific endpoint and risk class.", top_level: false, starts_agents: false, tools: ["http_send", "http_fuzz", "out_read"], may_spawn: [], read_only: true },
+        ] },
+      ]);
+    }
     if (path === "/api/models") return json(res, { default_model: "dsv41", models: profiles });
+    const sarifMatch = path.match(/^\/api\/missions\/([^/]+)\/sarif$/);
+    if (sarifMatch && req.method === "GET") {
+      const mid = decodeURIComponent(sarifMatch[1]);
+      if (!ledgers.has(mid)) return json(res, { error: `There is no mission ${mid}.` }, 404);
+      res.writeHead(200, { "content-type": "application/sarif+json; charset=utf-8" });
+      return res.end(JSON.stringify({ version: "2.1.0", runs: [{ tool: { driver: { name: "ferret" } }, results: [] }] }, null, 2));
+    }
+    const advMatch = path.match(/^\/api\/missions\/([^/]+)\/advisory\.md$/);
+    if (advMatch && req.method === "GET") {
+      const mid = decodeURIComponent(advMatch[1]);
+      const st = ledgers.get(mid);
+      if (!st) return json(res, { error: `There is no mission ${mid}.` }, 404);
+      const findings = Object.values((st.security && st.security.findings) || {}).filter((f) => f.status !== "withdrawn");
+      const md = `# Security Advisory (${mid})\n\n` + (findings.length ? findings.map((f) => `## [${String(f.severity).toUpperCase()}] ${f.title}\n\n${f.description}\n`).join("\n") : "No active findings.\n");
+      res.writeHead(200, { "content-type": "text/markdown; charset=utf-8", "content-disposition": `attachment; filename="${mid}-advisory.md"`, "x-content-type-options": "nosniff" });
+      return res.end(md);
+    }
     if (path.endsWith("/records")) {
       // The daemon's paging: `after` pages forward (next_after), `before` pages backward (the last n before seq, oldest first, prev_before).
       const log = logs.get(path.split("/")[3]) || [];

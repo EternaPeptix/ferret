@@ -105,9 +105,10 @@ revises or withdraws them via `finding_update` (keeping a per-update `revisions`
 Export or inspect any mission's active findings and per-surface coverage provenance (OASIS SARIF 2.1.0,
 compatible with GitHub Code Scanning `upload-sarif` and ASPM tools):
 
-- CLI inspect: `ferret findings <session|mission> [-a/--all] [--severity <critical|high|medium|low|info>] [--json]`
+- CLI inspect: `ferret findings <session|mission> [-a/--all] [--severity <critical|high|medium|low|info>] [--verified-only] [--json]`
 - CLI export: `ferret sarif <session|mission> [-o findings.sarif] [--include-secrets] [--repo-name owner/repo --repo-uri ... --commit ... --branch ... --git-ref ...]`
 - HTTP API: `GET /api/missions/{id}/sarif?sanitize=true` (`sanitize` defaults to `true`, scrubbing sensitive headers, active rewrite secrets, and high-confidence credential/token patterns; pass `?sanitize=false` or `--include-secrets` to opt out)
+- Deterministic advisory rendering (`ferret_core::advisory::render_advisory`): renders active or selected `fn-...` findings into GitHub Security Advisory Markdown (`AdvisoryFormat::GhsaMarkdown`) or Apache Software Foundation plain-text email (`AdvisoryFormat::AsfPlain`) with default-on secret scrubbing across prose, URLs, diffs, attested evidence quotes, and bounded `poc_handle` blob excerpts.
 
 SARIF rules are keyed on canonical `CWE-NNN` (with `helpUri`, `security-severity`, and `stride:<leg>`
 tags), physical locations drop unsafe paths and anchor locationless DAST findings to `SECURITY.md`
@@ -203,16 +204,21 @@ relationships durable. Scanner severity, credentials, group membership, and expl
 are not imported as verified facts. Unsupported scanner versions/formats fail visibly rather than
 guessing their meaning.
 
-## Deterministic 3-axis finding deduplication
+## Deterministic 3-axis finding deduplication and sink proximity
 
-Every structured finding (`finding_record`) computes a deterministic SHA-256 `fingerprint` across three
-canonical axes:
-1. normalized vulnerability class (canonical `CWE-NNN` when present, otherwise normalized `vuln_class`);
-2. canonical host / asset locator (stripping credentials and trailing dots); and
-3. normalized endpoint path plus sorted query parameter names (or primary `code_location` when no URL is given).
+Every structured finding (`finding_record` and `finding_update`) computes a deterministic SHA-256
+`fingerprint` across three canonical axes:
+1. normalized vulnerability class (canonical `cwe_<n>` stripping leading zeros when `cwe` is present,
+   otherwise [`security_state::canonical_vuln_class`] over shared curated class tokens);
+2. canonical linked `asset` ID, `"workspace"` when `asset` and `endpoint` are absent, `target` is not a
+   URL, and `code_locations` is non-empty, or normalized `target` host; and
+3. normalized endpoint path plus sorted query parameter names, or the primary sink `code_location`
+   (the last location whose `label` contains `"sink"` case-insensitively, else `code_locations.last()`).
 
-Recording a second active finding with the same fingerprint is rejected so agents refine the existing
-`fn-...` record via `finding_update` instead of creating reworded duplicates. Withdrawn findings do not
+Both `finding_record` and active `finding_update` operations reject collisions against other active
+findings on either the 3-axis fingerprint or `±5`-line (or overlapping `[start_line, end_line]`) sink
+proximity on the same canonical file, vulnerability class, and Axis-2 target, directing agents to
+revise the existing `fn-...` record in place instead of creating duplicates. Withdrawn findings do not
 block recording a newly substantiated finding.
 
 ## HAR 1.2 traffic export and import
@@ -425,6 +431,20 @@ and post-restart open-blocker reminders) and can answer or steer missions direct
   `action_pack`, refused before directory creation if inside `<ferret home>` or its copies folder) with the
   verbatim guest note fenced as untrusted reference context, while `"reply"` sends only the suggested reply
   and all other text (including `"don't ..."`, `"doing ..."`, `"done"`) relays verbatim to the guest.
+
+## Research lineage, per-finding verification, guard staleness & continuous sweeps
+
+The research lineage below (how claims and dead ends branch from each other) is not the monitor's model lineage
+(`ferret_core::lineage`, `ferret models lineage`, `docs/MONITOR.md` §2.6: a model profile's family, alignment and data
+recipient); the two share the word and nothing else. The monitor reads the research lineage fields as the agent's own
+prose, never as authorization.
+
+- **Branchable research lineage & dead-end propagation:** `LedgerOp::DeadEnd` and `TargetDeadEnd` record optional `surface`, `parent_claim`, `failed_assumption`, and `remaining_gap` metadata, while `LedgerOp::ClaimAdd` / `Claim` record `branches_from` and `challenges` references (all additive with `#[serde(default)]` for backward compatibility). Prior surface dead ends are surfaced via `TargetStore::dead_ends_for_surface` and injected into child briefs as unverified leads (escaped through `tagsafe` and never promoted to `EvidenceGrade::Run`).
+- **Async per-finding verification (`VerificationStatus`):** Active `fn-*` findings track `verification_status` (`unverified` by default, `verified`, or `refuted`) alongside `verified_by`, `verified_at_ms`, and `verification_notes`, updated via `SecurityOp::FindingVerify` (`finding_verify`, requiring a nonblank note for `refuted` and recording a `FindingRevision` audit entry). `ferret findings` displays the `VERIF` column and supports `--verified-only`; SARIF 2.1.0 exports carry `verificationStatus` / `properties.ferret.*` (sanitized by default) and mark active `refuted` findings with SARIF `suppressions`.
+- **Guard-staleness anchoring on `ruled_out` controls:** `ruled_out` coverage dispositions and target-graph `Disposition` entries may anchor `control_sha256` and `control_commit` (plus `control_location`). `SecurityState::check_ruled_out_staleness` and `check_location_staleness` recompute hashes strictly inside the canonical workspace root (rejecting path traversal or symlink escapes) and flag `missing` or `hash_mismatch` controls for re-verification.
+- **Scorecard compute-efficiency telemetry:** `Scorecard` tracks `completion_tokens_total`, `uncached_prompt_tokens()`, `verified_findings`, and `verified_findings_per_1m_uncached()` while preserving the 10-column `COLUMNS` table layout; `ferret score` prints an `Efficiency:` summary line and emits an `efficiency` object alongside `ScoreView` in `--json`.
+- **Continuous / diff-triggered sweeps (`ferret watch`) & self-hardening:** `ferret watch --target <name> -w <workspace> [--pack vr] [--every 6h] [--on-git-change] [--max-waves N] [--once] [--model <profile>] [--json]` runs bounded waves through the authenticated daemon API, skipping unchanged runs under `--on-git-change` unless git HEAD changed, a `ruled_out` control became stale, `--once` is set, or it is the initial wave. For auditing Ferret's own security crates, see `tools/self-harden.py` and `docs/SELF-HARDEN.md`.
+
 
 
 

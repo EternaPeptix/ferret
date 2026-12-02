@@ -4,7 +4,10 @@
 //! messages as blobs, attributes the exchange to the call that was running when it started (between the
 //! call's `exec_started` and its `tool_result`, else to none) and queues it. The session appends the queue
 //! to its log at its next flush. [`MissionTraffic`] is the mission's index of every exchange recorded by any
-//! of its sessions: the replay by `ex-` id and the finding gate read it.
+//! of its sessions: the replay by `ex-` id and the finding gate read it. [`finding_reach`] inspects only a
+//! finding's structured locator fields (`asset`, `target`, `endpoint`), never free-text prose (`title`,
+//! `description`, `poc_description`), so XML namespaces, spec URIs, and repository links cited in prose do
+//! not demand HTTP traffic.
 
 use ferret_core::blob::BlobStore;
 use ferret_core::event::Exchange;
@@ -59,8 +62,9 @@ pub struct Traffic {
     note_due: AtomicBool,
     pending: Mutex<Vec<Exchange>>,
     windows: Mutex<VecDeque<Window>>,
-    /// The session secret set (CONTRACTS-TRAFFIC-TARGETS S5): `ingest` stores the request and response of a
-    /// captured exchange with these values replaced. Set by the runtime with the grant; unset = none.
+    /// The session secret set (CONTRACTS-TRAFFIC-TARGETS S5): `ingest` stores the request, response, target,
+    /// error and passive signals of a captured exchange with these values replaced. Set by the runtime with
+    /// the grant; unset = none.
     pub secrets: std::sync::OnceLock<Arc<ferret_core::creds::Secrets>>,
     /// The mission target's parsed scope (CONTRACTS-TRAFFIC-TARGETS T2/F1), set by the runtime when
     /// the mission has a target. Used by [`check_traffic`] to extract bare in-scope hostnames.
@@ -157,6 +161,12 @@ impl Traffic {
             Transport::Intercepted => ("https", "intercepted"),
         };
         let call_id = self.attribute(cap.ts_ms);
+        let clean_str = |s: String| -> String {
+            match secrets {
+                Some(sec) => sec.redact(&s).into_owned(),
+                None => s,
+            }
+        };
         let passive_signals = cap
             .passive_signals
             .into_iter()
@@ -178,9 +188,9 @@ impl Traffic {
             method: cap.method,
             host: cap.host,
             port: cap.port,
-            target: cap.target,
+            target: clean_str(cap.target),
             status: cap.status,
-            error: cap.error,
+            error: cap.error.map(&clean_str),
             request,
             response,
             request_bytes: cap.request_bytes,
@@ -492,8 +502,10 @@ pub fn claim_reach(
         .collect()
 }
 
-/// The hosts an active structured finding names and whether its attested supporting evidence or
-/// cited `http_exchanges` reached each with a response (empty: not reached).
+/// The hosts an active structured finding names in its structured locator fields (`asset`, `target`,
+/// `endpoint`) and whether its attested supporting evidence or cited `http_exchanges` reached each
+/// with a response (empty: not reached). Free-text prose (`title`, `description`, `poc_description`)
+/// is excluded so XML namespace URIs, spec links, and repo URLs never demand HTTP traffic.
 pub fn finding_reach(
     state: &ferret_core::ledger::LedgerState,
     finding: &ferret_core::security_state::Finding,
@@ -510,16 +522,7 @@ pub fn finding_reach(
         }
     }
     let mut combined = String::new();
-    for piece in [
-        Some(finding.target.as_str()),
-        finding.endpoint.as_deref(),
-        Some(finding.title.as_str()),
-        Some(finding.description.as_str()),
-        finding.poc_description.as_deref(),
-    ]
-    .into_iter()
-    .flatten()
-    {
+    for piece in [Some(finding.target.as_str()), finding.endpoint.as_deref()].into_iter().flatten() {
         if !piece.is_empty() {
             if !combined.is_empty() {
                 combined.push('\n');
@@ -817,6 +820,37 @@ mod tests {
         assert!(!sig.detail.contains(secret) && sig.detail.contains("[redacted]"), "{}", sig.detail);
     }
 
+    #[test]
+    fn ingest_redacts_secrets_in_target_and_error_before_storing_and_indexing() {
+        let dir = tempfile::tempdir().unwrap();
+        let blobs = BlobStore::open(dir.path()).unwrap();
+        let mission = Arc::new(MissionTraffic::default());
+        let t = Traffic::new(mission.clone(), false, 16);
+        let secret = "s3cr3t-query-token-7742";
+        let item = ferret_core::creds::Item {
+            kind: ferret_core::creds::ItemKind::Header,
+            name: "Authorization".into(),
+            value: format!("Bearer {secret}"),
+            host: "t.test".into(),
+        };
+        let _ = t.secrets.set(Arc::new(ferret_core::creds::Secrets::for_items(&[item])));
+        let mut c = cap(1);
+        c.target = format!("/v1/callback?access_token={secret}&ok=1");
+        c.status = None;
+        c.response = None;
+        c.error = Some(format!("upstream TLS rejected query /v1/callback?access_token={secret}"));
+        assert!(t.ingest(&blobs, c));
+        let (xs, _) = t.take_pending();
+        assert_eq!(xs.len(), 1);
+        assert!(!xs[0].target.contains(secret) && xs[0].target.contains("[redacted]"), "{}", xs[0].target);
+        let err_text = xs[0].error.as_deref().unwrap_or_default();
+        assert!(!err_text.contains(secret) && err_text.contains("[redacted]"), "{err_text}");
+        mission.add(&xs[0]);
+        let indexed = mission.find(&xs[0].id).unwrap();
+        assert!(!indexed.target.contains(secret) && indexed.target.contains("[redacted]"));
+        assert!(!indexed.error.as_deref().unwrap_or_default().contains(secret));
+    }
+
     fn make_role(require_traffic: bool) -> crate::pack::RoleDef {
         let mut r = crate::pack::Packs::builtin().unwrap().role(None, Some("lead")).unwrap().clone();
         r.require_traffic = require_traffic;
@@ -878,7 +912,12 @@ mod tests {
             });
         };
         // Bare hostname (no http:// scheme) matched ONLY when real target Scope is wired.
-        apply(LedgerOp::ClaimAdd { text: "api.acme.test leaks admin tokens".into(), assets: vec![] });
+        apply(LedgerOp::ClaimAdd {
+            text: "api.acme.test leaks admin tokens".into(),
+            assets: vec![],
+            branches_from: vec![],
+            challenges: vec![],
+        });
         apply(LedgerOp::EvidenceAdd(EvidenceInput {
             claim: "c1".into(),
             kind: EvidenceKind::Execution,
@@ -928,7 +967,12 @@ mod tests {
                 mac: String::new(),
             });
         };
-        apply(LedgerOp::ClaimAdd { text: "finding evidence holder".into(), assets: vec![] });
+        apply(LedgerOp::ClaimAdd {
+            text: "finding evidence holder".into(),
+            assets: vec![],
+            branches_from: vec![],
+            challenges: vec![],
+        });
         apply(LedgerOp::EvidenceAdd(EvidenceInput {
             claim: "c1".into(),
             kind: EvidenceKind::Execution,
@@ -992,7 +1036,7 @@ mod tests {
             ts_ms: 1,
             session: SessionId::from("s-1"),
             from_user: false,
-            op: LedgerOp::ClaimAdd { text: "holder".into(), assets: vec![] },
+            op: LedgerOp::ClaimAdd { text: "holder".into(), assets: vec![], branches_from: vec![], challenges: vec![] },
             mac: String::new(),
         });
         state2.apply(&Entry {
@@ -1053,7 +1097,7 @@ mod tests {
                     mac: String::new(),
                 });
             };
-            apply(LedgerOp::ClaimAdd { text: text.into(), assets: vec![] });
+            apply(LedgerOp::ClaimAdd { text: text.into(), assets: vec![], branches_from: vec![], challenges: vec![] });
             apply(LedgerOp::EvidenceAdd(EvidenceInput {
                 claim: "c1".into(),
                 kind: EvidenceKind::Execution,
@@ -1098,5 +1142,106 @@ mod tests {
         let mixed = build_state("Uses wallet.acme.test, NOT auth.idp.test. Later auth.idp.test returned 200.");
         let err = check_traffic(&role, "finish", &mixed, &["e1".into()], &traffic).unwrap_err();
         assert!(err.contains("auth.idp.test"), "{err}");
+    }
+
+    #[test]
+    fn check_traffic_does_not_refuse_local_vr_finding_citing_prose_urls() {
+        use ferret_core::ids::SessionId;
+        use ferret_core::ledger::{Entry, EvidenceInput, EvidenceKind, LedgerOp, LedgerState};
+        use ferret_core::security_state::{
+            AssetInput, AssetKind, CodeLocation, FindingConfidence, FindingInput, FindingSeverity, SecurityOp,
+        };
+
+        let traffic = Traffic::none();
+        let mut state = LedgerState::default();
+        let mut n = 0u64;
+        let mut apply = |op: LedgerOp| {
+            n += 1;
+            state.apply(&Entry {
+                n,
+                ts_ms: n,
+                session: SessionId::from("s-1"),
+                from_user: false,
+                op,
+                mac: String::new(),
+            });
+        };
+        apply(LedgerOp::ClaimAdd {
+            text: "KMLReader parses external entities in local JTS build".into(),
+            assets: vec![],
+            branches_from: vec![],
+            challenges: vec![],
+        });
+        apply(LedgerOp::EvidenceAdd(EvidenceInput {
+            claim: "c1".into(),
+            kind: EvidenceKind::Execution,
+            supports: true,
+            session: SessionId::from("s-1"),
+            call_id: CallId::from("call-local"),
+            blob: None,
+            lines: None,
+            quote: None,
+            note: "mvn test reproduced XXE against local file".into(),
+            attested: true,
+            tool: Some("bash".into()),
+            grade: Some(ferret_core::event::EvidenceGrade::Run),
+        }));
+        let file_asset = AssetInput {
+            kind: AssetKind::File,
+            locator: "modules/io/common/src/main/java/org/locationtech/jts/io/kml/KMLReader.java".into(),
+            evidence: vec!["e1".into()],
+            mandatory: false,
+            parent: None,
+        };
+        let file_asset_id = file_asset.id().unwrap();
+        apply(LedgerOp::Security(SecurityOp::AssetUpsert { asset: file_asset }));
+
+        let finding = FindingInput {
+            title: "XXE in KMLReader (http://www.opengis.net/kml/2.2)".into(),
+            description: "Parsing untrusted KML with xmlns=\"http://www.opengis.net/kml/2.2\" resolves external entities; see https://github.com/locationtech/jts/blob/master/modules/io/common/src/main/java/org/locationtech/jts/io/kml/KMLReader.java.".into(),
+            impact: "Local file disclosure and SSRF when parsing untrusted KML".into(),
+            target: "jts-io-common".into(),
+            severity: Some(FindingSeverity::High),
+            cvss_breakdown: None,
+            evidence: vec!["e1".into()],
+            counterevidence: "Verified SAXParserFactory feature flags.".into(),
+            confidence: FindingConfidence::High,
+            confidence_rationale: None,
+            severity_change_conditions: "Requires untrusted XML input.".into(),
+            technical_analysis: None,
+            remediation_steps: None,
+            assumptions: None,
+            poc_description: Some(
+                "Feed `<kml xmlns=\"http://www.opengis.net/kml/2.2\">` payload (cf. https://github.com/locationtech/jts/issues/1) to KMLReader.read().".into(),
+            ),
+            poc_handle: None,
+            fix_effort: None,
+            endpoint: None,
+            method: None,
+            cve: None,
+            cwe: Some("CWE-611".into()),
+            code_locations: vec![CodeLocation {
+                file: "modules/io/common/src/main/java/org/locationtech/jts/io/kml/KMLReader.java".into(),
+                start_line: 112,
+                end_line: 120,
+                snippet: None,
+                label: Some("sink".into()),
+                fix_before: None,
+                fix_after: None,
+            }],
+            fix_verification: None,
+            http_exchanges: vec![],
+            asset: Some(file_asset_id),
+            claim: Some("c1".into()),
+        };
+        apply(LedgerOp::Security(SecurityOp::FindingRecord { finding: Box::new(finding) }));
+
+        let active = state.security.active_findings();
+        assert_eq!(active.len(), 1);
+        assert!(finding_reach(&state, active[0], &traffic.mission, None).is_empty());
+
+        let role = make_role(true);
+        check_traffic(&role, "conclude", &state, &["e1".into()], &traffic).unwrap();
+        check_traffic(&role, "finish", &state, &["e1".into()], &traffic).unwrap();
     }
 }
