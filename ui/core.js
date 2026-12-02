@@ -515,7 +515,16 @@ export const REWEAVE_NOTE = "Folded items stay in the record above and can be re
 
 // ---- compaction (docs/CONTRACTS-COMPACTION.md Part K and U)
 
-const COMPACT_REASONS = { size: "size", refused: "refused", stall: "stall", operator: "operator", fresh_start: "fresh start" };
+const COMPACT_REASONS = {
+  size: "size",
+  boundary: "boundary",
+  settlement_fold: "settlement fold",
+  model: "model",
+  refused: "refused",
+  stall: "stall",
+  operator: "operator",
+  fresh_start: "fresh start",
+};
 export function compactionReasonWords(reason) {
   return COMPACT_REASONS[reason] || String(reason || "unknown").replace(/_/g, " ");
 }

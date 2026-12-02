@@ -34,7 +34,7 @@ K1. Record. New `Event::Compaction(Compaction)`, additive (old logs load unchang
 pub struct Compaction {
     pub epoch: u32,            // previous epoch + 1 (re-weaves count as epochs)
     pub upto_seq: Seq,         // records <= upto_seq leave the window
-    pub reason: String,        // "size" | "boundary" | "refused" | "stall" | "operator" | "fresh_start" | "settlement_fold"
+    pub reason: String,        // "size" | "boundary" | "model" | "refused" | "stall" | "operator" | "fresh_start" | "settlement_fold"
     pub before_tokens: u64,    // request size that triggered it (measured, else estimated)
     pub after_tokens_est: u64, // estimate of the first request after it
     pub note: Option<String>,  // the model's note; None when the note request failed
@@ -69,6 +69,13 @@ K2. When. Before each model request of a step:
 - `operator`: `POST /api/sessions/{id}/compact` (`/reweave` stays as an alias), `ferret compact <id>`
   (`ferret reweave` alias). Runs before the next request; on an idle session it compacts without
   starting a turn.
+- `model`: opt-in (`model_compact = true` on the model profile or pack role; off by default). The
+  model calls `compact(note?, pin?, keep_recent?)` to schedule a verified compaction right after the
+  step's tool calls finish (skipping if the turn ends). When `note` is provided inline, the harness
+  verifies `out:` / ledger citations directly (replacing unknown keys with `[unknown key]` in
+  `dropped_keys`) without an extra LLM round-trip; `keep_recent = false` compacts with an empty tail.
+  Operator messages, sealed ledger brief, pinned outputs, deterministic key table, and hard
+  `compact_at` backstops remain strictly harness-enforced.
 - `fresh_start`: where a fresh start happens today (a `finish` its verifier did not accept, with
   `agents.fresh_start` on). Tail is empty; `objections` carries the verifier's objections.
 A compaction whose `after_tokens_est` would not be below 70% of `before_tokens` is still recorded

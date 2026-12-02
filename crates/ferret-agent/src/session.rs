@@ -386,13 +386,13 @@
 
 use crate::completeness;
 use crate::gate::{self, Yield, YieldCtx};
-use crate::hud::{self, HudChild, HudInput, HudJob};
-use crate::rtools::{build_registry, ChildInfo, Delivery, Effect, FreshStart, Settlement, Shared};
+use crate::hud::{self, HudChild, HudInput, HudJob, HudMeter};
+use crate::rtools::{build_registry, ChildInfo, Delivery, Effect, FreshStart, ModelCompact, Settlement, Shared};
 use crate::texts;
 use futures_util::FutureExt;
 use ferret_core::admit::AdmitPolicy;
 use ferret_core::compaction::{self, TableInput};
-use ferret_core::config::{AgentsCfg, ContextCfg, Paths};
+use ferret_core::config::{AgentsCfg, ContextCfg, Paths, ToolProfile};
 use ferret_core::estimate::TokenEstimator;
 use ferret_core::event::{
     Author, Budget, ChildCompleted, ChildOutcome, ChildSettled, Compaction, Event, EvidenceGrade, FinishReason, Forked,
@@ -1420,19 +1420,70 @@ const COMPACT_HIDDEN_TOOLS: &[&str] = &[
     "step",
 ];
 
+/// Thin shell-redundant wrappers omitted from wire `ToolSpec`s under `ToolProfile::Frontier` (and `Minimal`).
+/// Keeps `read`/`write`/`edit` (preserving `file_coverage`, staleness, `Files changed`), `bin_decompile`/`bin_xrefs`
+/// (preserving `META_EVIDENCE_GRADE = "analysis"`), `http_*` (quarantine & principal matrices), and every privilege,
+/// ledger, and verification boundary. Every hidden tool remains runnable via aliases if called.
+const FRONTIER_HIDDEN_TOOLS: &[&str] = &[
+    "glob",
+    "grep",
+    "out_grep",
+    "codec_calc",
+    "bin_survey",
+    "gdb_probe",
+    "cve_lookup",
+    "cve_search",
+    "advisory_lookup",
+    "dep_scan",
+    "web_fetch",
+    "pty_open",
+    "pty_exec",
+    "pty_close",
+];
+
+/// Additional wrappers omitted under `ToolProfile::Minimal` (Freehand-style A/B tier: pure `bash` + `read`
+/// for `out:<handle>`/images + privilege, ledger, and verification spine). Still runnable if called.
+const MINIMAL_HIDDEN_TOOLS: &[&str] = &[
+    "write",
+    "edit",
+    "http_send",
+    "http_repeat",
+    "http_authz_matrix",
+    "security_ingest",
+    "bin_decompile",
+    "bin_xrefs",
+];
+
 /// Build the static wire `ToolSpec` list once at session creation so KV prompt cache stays stable.
 fn wire_tools(registry: &Registry, deps: &Deps) -> Vec<ToolSpec> {
     let dialect = deps.ctx.cfg.dialect;
     let hidden = &deps.shared.role.hidden_tools;
     let compact = deps.agents.compact_tools;
+    let tool_profile = deps.shared.role.tool_profile.unwrap_or(deps.client.profile().tool_profile);
+    let model_compact = deps.shared.model_compact_enabled() && !deps.shared.role.read_only;
     registry
         .specs()
         .into_iter()
         .filter(|spec| {
-            let compacted = compact && COMPACT_HIDDEN_TOOLS.contains(&spec.name.as_str());
-            !compacted && !hidden.iter().any(|h| h == &spec.name)
+            let name = spec.name.as_str();
+            // When opt-in model-initiated compaction is active, expose `compact` and `pin` even if hidden by default.
+            if model_compact && matches!(name, "compact" | "pin") {
+                return true;
+            }
+            if !model_compact && name == "compact" {
+                return false;
+            }
+            let compacted = compact && COMPACT_HIDDEN_TOOLS.contains(&name);
+            let profile_hidden = match tool_profile {
+                ToolProfile::Full => false,
+                ToolProfile::Frontier => FRONTIER_HIDDEN_TOOLS.contains(&name),
+                ToolProfile::Minimal => {
+                    FRONTIER_HIDDEN_TOOLS.contains(&name) || MINIMAL_HIDDEN_TOOLS.contains(&name)
+                }
+            };
+            !compacted && !profile_hidden && !hidden.iter().any(|h| h == name)
         })
-        .map(|spec| ferret_tools::dialect::present(&spec, dialect))
+        .map(|spec| ferret_tools::dialect::present_for_profile(&spec, dialect, tool_profile))
         .collect()
 }
 
@@ -2383,6 +2434,8 @@ impl Session {
     fn prepare(deps: &Deps) -> Result<Registry, String> {
         std::fs::create_dir_all(&deps.ctx.tmp_dir)
             .map_err(|e| format!("cannot create the session's temp directory {}: {e}", deps.ctx.tmp_dir.display()))?;
+        let model_compact = deps.shared.role.model_compact.unwrap_or(deps.client.profile().model_compact);
+        deps.shared.set_model_compact_enabled(model_compact);
         build_registry(&deps.shared)
     }
 
@@ -2546,6 +2599,8 @@ Name them when you start a new mission instead."
         let ModelSwitch { client, limiter, context_window, model, reasoning_replay, reason, settings_changed } = sw;
         self.deps.client = client;
         self.estimator.set_vision(self.deps.client.profile().vision);
+        let model_compact = self.deps.shared.role.model_compact.unwrap_or(self.deps.client.profile().model_compact);
+        self.deps.shared.set_model_compact_enabled(model_compact);
         self.deps.limiter = limiter;
         self.deps.context_window = context_window;
         self.deps.model = model;
@@ -4070,7 +4125,8 @@ Name them when you start a new mission instead."
             if let PrefixCheck::Break { first_diff_message, detail } = self.guard.check(w.epoch, &w.messages) {
                 self.append(Author::Harness, Event::CacheBreak { req_id: req_id.clone(), first_diff_message, detail })?;
             }
-            let hud_text = self.render_hud().await;
+            let ctx_tokens = self.measured_size(w).unwrap_or_else(|| self.estimate(w));
+            let hud_text = self.render_hud(ctx_tokens).await;
             let hud_blob = self.deps.ctx.blobs.put_bytes(hud_text.as_bytes()).ok();
             let mut messages = w.messages.clone();
             messages.push(hud_message(&hud_text));
@@ -4553,7 +4609,48 @@ Name them when you start a new mission instead."
         completion
     }
 
-    async fn render_hud(&mut self) -> String {
+    fn hud_meter(&self, now: u64, context_tokens: u64) -> Option<HudMeter> {
+        let profile = self.deps.client.profile();
+        let enabled = self.deps.shared.role.context_meter.unwrap_or(profile.context_meter);
+        if !enabled {
+            return None;
+        }
+        let elapsed_ms = self.st.clock.as_ref().map_or_else(
+            || now.saturating_sub(self.st.started_ms),
+            |c| c.elapsed(now),
+        );
+        let total_in = self.st.usage.prompt_tokens;
+        let total_cached = self.st.usage.cached_tokens.min(total_in);
+        let total_out = self.st.usage.completion_tokens;
+        let cost_usd = if profile.cost_input_per_1m.is_some()
+            || profile.cost_cached_per_1m.is_some()
+            || profile.cost_output_per_1m.is_some()
+        {
+            let in_rate = profile.cost_input_per_1m.unwrap_or(0.0);
+            let cached_rate = profile.cost_cached_per_1m.unwrap_or(in_rate);
+            let out_rate = profile.cost_output_per_1m.unwrap_or(0.0);
+            let uncached = total_in.saturating_sub(total_cached) as f64;
+            Some(
+                (uncached * in_rate + (total_cached as f64) * cached_rate + (total_out as f64) * out_rate)
+                    / 1_000_000.0,
+            )
+        } else {
+            None
+        };
+        Some(HudMeter {
+            step: self.st.step,
+            context_tokens,
+            context_limit: Some(self.compact_at()),
+            total_prompt_tokens: total_in,
+            total_cached_tokens: total_cached,
+            total_completion_tokens: total_out,
+            elapsed_ms,
+            cost_usd,
+        })
+    }
+
+    async fn render_hud(&mut self, context_tokens: u64) -> String {
+        let now = now_ms();
         let running = self.running_jobs().await;
         self.line_counts.retain(&running);
         let jobs: Vec<HudJob> = running
@@ -4596,8 +4693,9 @@ Name them when you start a new mission instead."
             })
             .map(|l| crate::rtools::security::sandbox_safe_stale_controls(&self.deps.ctx, &l.security))
             .unwrap_or_default();
+        let meter = self.hud_meter(now, context_tokens);
         let mut text = hud::render(&HudInput {
-            now_ms: now_ms(),
+            now_ms: now,
             records: self.own(),
             ledger: ledger.as_ref(),
             ledger_skipped,
@@ -4609,13 +4707,14 @@ Name them when you start a new mission instead."
             // Counted from where the budget was granted: a root's fresh budget starts at its turn.
             step: self.st.step.saturating_sub(self.st.budget_step_base),
             started_ms: self.st.clock.as_ref().map_or(self.st.budget_from_ms.unwrap_or(self.st.started_ms), |c| {
-                now_ms().saturating_sub(c.elapsed(now_ms()))
+                now.saturating_sub(c.elapsed(now))
             }),
             budget,
             finish_gated: shared.role.termination == ferret_core::event::Termination::Explicit
                 && shared.role.tools.iter().any(|t| t == "conclude"),
             solvable: shared.role.solvable,
             stale_controls: &stale_controls,
+            meter,
         });
         if let Some(activity) = hud::recent_activity(self.own()) {
             text.push_str("\n\n");
@@ -5002,20 +5101,42 @@ Name them when you start a new mission instead."
         objections: Option<String>,
         token: &CancellationToken,
     ) -> R<bool> {
+        self.compact_with_options(woven, reason, objections, None, false, token).await
+    }
+
+    async fn compact_with_options(
+        &mut self,
+        woven: &Woven,
+        reason: &str,
+        objections: Option<String>,
+        supplied_note: Option<&str>,
+        force_empty_tail: bool,
+        token: &CancellationToken,
+    ) -> R<bool> {
         let w = &woven.weave;
         let compact_at = self.compact_at();
         let est = self.estimate(w);
         let size = self.measured_size(w).unwrap_or(est);
         // An operator's compaction while the server is refusing this very window behaves as a refused one.
         let refused_like = reason == "refused" || (reason == "operator" && self.refused_epoch == Some(w.epoch));
-        let upto = self.compaction_upto(w, reason, refused_like, compact_at);
-        let note = self
-            .ask_note(w, refused_like || reason == "stall", reason, objections.as_deref(), token)
-            .await?;
+        let upto = self.compaction_upto(w, reason, refused_like || force_empty_tail, compact_at);
+        let (brief, ledger_ids, cited_calls) = self.ledger_for_compaction();
+        let note = if let Some(raw) = supplied_note.map(str::trim).filter(|s| !s.is_empty()) {
+            let cites = self.check_cites(raw, ledger_ids.as_ref());
+            let (cleaned, dropped) = drop_unknown(raw, &cites);
+            let mut keys = Vec::new();
+            for c in cites.iter().filter(|c| c.known && c.out) {
+                if !keys.contains(&c.key) {
+                    keys.push(c.key.clone());
+                }
+            }
+            Note { text: Some(cleaned), req: None, keys, dropped }
+        } else {
+            self.ask_note(w, refused_like || reason == "stall", reason, objections.as_deref(), token).await?
+        };
         if token.is_cancelled() {
             return Ok(false);
         }
-        let (brief, _, cited_calls) = self.ledger_for_compaction();
         let prev_keys = self
             .records
             .iter()
@@ -5572,9 +5693,15 @@ Name them when you start a new mission instead."
             out.ran = out.ran.saturating_add(1);
         }
         early.discard().await;
-        // Every call of the reply has its result: a fresh start folds them all.
+        // Every call of the reply has its result: a fresh start folds them all; otherwise run a
+        // model-initiated compaction if `compact` was invoked in this step.
         if let Some(fresh) = self.deps.shared.take_fresh_start() {
+            let _ = self.deps.shared.take_model_compact();
             self.fresh_start(&fresh).await?;
+        } else if let Some(mc) = self.deps.shared.take_model_compact() {
+            if out.effect.is_none() {
+                self.model_compact(&mc).await?;
+            }
         }
         Ok(out)
     }
@@ -5586,6 +5713,24 @@ Name them when you start a new mission instead."
         let objections: Vec<&str> = fresh.objections.iter().map(|o| o.trim()).filter(|o| !o.is_empty()).collect();
         let token = self.token.clone();
         self.compact(&woven, texts::FRESH_START_REASON, Some(objections.join(" ")), &token).await?;
+        Ok(())
+    }
+
+    /// Run a model-initiated compaction scheduled by the opt-in `compact` tool, preserving all
+    /// harness invariants (verbatim operator messages, sealed ledger brief, pinned outputs,
+    /// deterministic key table, and verified `out:` / ledger citations).
+    async fn model_compact(&mut self, mc: &ModelCompact) -> R<()> {
+        let woven = self.woven();
+        let token = self.token.clone();
+        self.compact_with_options(
+            &woven,
+            texts::MODEL_COMPACT_REASON,
+            None,
+            mc.note.as_deref(),
+            !mc.keep_recent,
+            &token,
+        )
+        .await?;
         Ok(())
     }
 
@@ -7150,7 +7295,7 @@ mod tests {
             } else {
                 kid.create_with(Budget::default(), Some((operator.clone(), "A deliberately minimal brief.".into())))
             };
-            let first = session.render_hud().await;
+            let first = session.render_hud(0).await;
             for text in [&goal, &constraint, &approval] {
                 assert!(first.contains(text), "protected text must be complete in the HUD: {first}");
             }
@@ -7159,7 +7304,7 @@ mod tests {
                     Ok(())
                 })
                 .unwrap();
-            let current = session.render_hud().await;
+            let current = session.render_hud(0).await;
             assert!(current.contains("NEW_LIVE_RULE: do not push"));
             assert!(current.contains("Mission ledger access: notes and your own claims/evidence"));
             assert!(matches!(run_with(session, vec![]).await, End::Settled(_)));
@@ -11390,5 +11535,129 @@ mod tests {
         assert_eq!(cs[0].epoch, 1);
         assert_no_cache_break(&rs);
         assert_eq!(ferret_core::scorecard::score(&rs).fresh_starts, 0);
+    }
+
+    #[tokio::test]
+    async fn frontier_and_minimal_tool_profiles_slim_wire_specs_while_keeping_aliases_runnable() {
+        // Frontier profile hides thin shell wrappers (`glob`, `grep`, `web_fetch`, `dep_scan`) while keeping
+        // `bash` (with unambiguous `timeout_s`), `read`, `write`, `edit`, ledger, and terminal tools.
+        // Hidden tools remain runnable when invoked.
+        let script = seq(vec![
+            Reply::tool("glob", r#"{"pattern":"*.txt"}"#).into(),
+            Reply::tool("finish", r#"{"answer":"ok"}"#).into(),
+        ]);
+        let mut role = lead_role_without_conclude();
+        role.tool_profile = Some(ToolProfile::Frontier);
+        let agents = AgentsCfg { verify_finish: false, ..AgentsCfg::default() };
+        let mut fx = Fx::build_with(role, "lead", false, true, agents, script).await;
+        std::fs::write(fx.ctx.workspace.join("a.txt"), "hi\n").unwrap();
+        let session = fx.create();
+        run_with(session, vec![user("list files")]).await;
+
+        let req0 = &fx.server.requests()[0];
+        let names: Vec<&str> = req0["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|t| t["function"]["name"].as_str())
+            .collect();
+        assert!(names.contains(&"bash") && names.contains(&"read") && names.contains(&"write") && names.contains(&"edit"), "{names:?}");
+        assert!(!names.contains(&"glob") && !names.contains(&"grep") && !names.contains(&"web_fetch"), "{names:?}");
+        let bash_tool = req0["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|t| t["function"]["name"] == "bash")
+            .unwrap();
+        assert!(bash_tool["function"]["parameters"]["properties"].get("timeout_s").is_some(), "{bash_tool}");
+        assert!(bash_tool["function"]["parameters"]["properties"].get("timeout").is_none(), "{bash_tool}");
+
+        // The hidden `glob` call still ran and succeeded.
+        let rs = fx.sink.records();
+        assert!(
+            rs.iter().any(|r| matches!(&r.event, Event::ToolResult(t) if t.name == "glob" && t.status == ToolStatus::Ok && t.text.contains("a.txt"))),
+            "hidden wrapper tool must still run when invoked"
+        );
+
+        // Minimal profile additionally hides `write` and `edit`, leaving `bash` + `read` + spine.
+        let mut min_role = lead_role_without_conclude();
+        min_role.tool_profile = Some(ToolProfile::Minimal);
+        let mut fx_min = Fx::build_with(
+            min_role,
+            "lead",
+            false,
+            true,
+            AgentsCfg { verify_finish: false, ..AgentsCfg::default() },
+            seq(vec![Reply::tool("finish", r#"{"answer":"ok"}"#).into()]),
+        )
+        .await;
+        let session_min = fx_min.create();
+        run_with(session_min, vec![user("go")]).await;
+        let min_reqs = fx_min.server.requests();
+        let min_names: Vec<&str> = min_reqs[0]["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|t| t["function"]["name"].as_str())
+            .collect();
+        assert!(min_names.contains(&"bash") && min_names.contains(&"read") && min_names.contains(&"finish"), "{min_names:?}");
+        assert!(!min_names.contains(&"write") && !min_names.contains(&"edit") && !min_names.contains(&"glob"), "{min_names:?}");
+    }
+
+    #[tokio::test]
+    async fn model_compact_and_context_meter_opt_in_work_without_cache_breaks() {
+        let script = Script::new(|body, n| {
+            let tools = body["tools"].as_array().unwrap();
+            let names: Vec<&str> = tools.iter().filter_map(|t| t["function"]["name"].as_str()).collect();
+            assert!(names.contains(&"compact") && names.contains(&"pin"), "expected compact+pin exposed: {names:?}");
+            let hud = body["messages"].as_array().unwrap().last().unwrap()["content"].as_str().unwrap_or("");
+            assert!(hud.contains("Meter: step "), "expected neutral meter in HUD: {hud}");
+            match n {
+                0 => reply_with_prompt_tokens(bash("echo ALPHA_PROOF"), 8_000),
+                1 => {
+                    // Extract the out:<handle> from the previous tool result to cite & pin it.
+                    let all = body.to_string();
+                    let pos = all.find("out:").expect("out handle");
+                    let handle: String = all[pos..]
+                        .chars()
+                        .take_while(|c| *c == ':' || c.is_ascii_alphanumeric())
+                        .collect();
+                    let args = json!({
+                        "note": format!("Established proof in {handle}; fabricated key out:deadbeefcafebabe must drop."),
+                        "pin": [handle],
+                        "keep_recent": false
+                    });
+                    Reply::tool("compact", args.to_string()).into()
+                }
+                _ => {
+                    // Next request after model compaction must carry the compaction block with verified note,
+                    // stripped unknown key, preserved operator message, and pinned output.
+                    let joined = all_text(body);
+                    assert!(joined.contains("Context was compacted at step 2 (model)"), "{joined}");
+                    assert!(joined.contains("OPERATOR_ANCHOR_MSG"), "{joined}");
+                    assert!(joined.contains("ALPHA_PROOF"), "{joined}");
+                    assert!(joined.contains("[unknown key]"), "fabricated key must be scrubbed: {joined}");
+                    assert!(!joined.contains("deadbeefcafebabe"), "{joined}");
+                    Reply::tool("finish", r#"{"answer":"done after model compact"}"#).into()
+                }
+            }
+        });
+        let mut role = lead_role_without_conclude();
+        role.model_compact = Some(true);
+        role.context_meter = Some(true);
+        let agents = AgentsCfg { verify_finish: false, ..AgentsCfg::default() };
+        let mut fx = Fx::build_with(role, "lead", false, true, agents, script).await;
+        *fx.sink.orch.lock().unwrap() = Some(fx.orch.clone());
+        let session = fx.create();
+        run_with(session, vec![user("OPERATOR_ANCHOR_MSG")]).await;
+
+        let rs = fx.sink.records();
+        let cs = compactions(&rs);
+        assert_eq!(cs.len(), 1, "expected 1 model compaction: {cs:?}");
+        assert_eq!(cs[0].reason, texts::MODEL_COMPACT_REASON);
+        assert_eq!(cs[0].epoch, 1);
+        assert!(cs[0].dropped_keys.iter().any(|k| k.contains("deadbeefcafebabe")), "{:?}", cs[0].dropped_keys);
+        assert!(cs[0].note_req.is_none(), "inline model note should not spend an extra Compact LLM request");
+        assert_no_cache_break(&rs);
     }
 }

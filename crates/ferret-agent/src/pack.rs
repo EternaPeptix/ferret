@@ -137,6 +137,12 @@ pub struct RoleDef {
     pub require_traffic: bool,
     /// Copied from the pack's `intercept` key at load: missions of this pack decrypt HTTPS by default.
     pub intercept: bool,
+    /// Optional per-role override of the model profile's `tool_profile` (`full` | `frontier` | `minimal`).
+    pub tool_profile: Option<ferret_core::config::ToolProfile>,
+    /// Optional per-role override enabling the `compact` tool (`Event::Compaction { reason: "model" }`).
+    pub model_compact: Option<bool>,
+    /// Optional per-role override enabling the advice-free `Meter:` line in `<harness-state>`.
+    pub context_meter: Option<bool>,
     /// Shared read-only map of this pack's progressive-disclosure methodology playbooks.
     pub playbooks: Arc<BTreeMap<String, Playbook>>,
 }
@@ -311,7 +317,7 @@ const WEBAPP_FILES: [(&str, &str); 6] = [
     ("roles/exploit_worker.md", include_str!("../../../packs/webapp/roles/exploit_worker.md")),
     ("roles/triage_judge.md", include_str!("../../../packs/webapp/roles/triage_judge.md")),
 ];
-const WEBAPP_PLAYBOOKS: [(&str, &str); 2] = [
+const WEBAPP_PLAYBOOKS: [(&str, &str); 3] = [
     (
         "playbooks/self-xss-and-client-escalation.md",
         include_str!("../../../packs/webapp/playbooks/self-xss-and-client-escalation.md"),
@@ -319,6 +325,10 @@ const WEBAPP_PLAYBOOKS: [(&str, &str); 2] = [
     (
         "playbooks/waf-parser-differential.md",
         include_str!("../../../packs/webapp/playbooks/waf-parser-differential.md"),
+    ),
+    (
+        "playbooks/web-assessment-workflow.md",
+        include_str!("../../../packs/webapp/playbooks/web-assessment-workflow.md"),
     ),
 ];
 
@@ -331,7 +341,7 @@ const VR_FILES: [(&str, &str); 5] = [
     ("roles/judge.md", include_str!("../../../packs/vr/roles/judge.md")),
     ("roles/chat.md", include_str!("../../../packs/vr/roles/chat.md")),
 ];
-const VR_PLAYBOOKS: [(&str, &str); 2] = [
+const VR_PLAYBOOKS: [(&str, &str); 4] = [
     (
         "playbooks/client-parser-escalation.md",
         include_str!("../../../packs/vr/playbooks/client-parser-escalation.md"),
@@ -339,6 +349,14 @@ const VR_PLAYBOOKS: [(&str, &str); 2] = [
     (
         "playbooks/deterministic-sink-sweep.md",
         include_str!("../../../packs/vr/playbooks/deterministic-sink-sweep.md"),
+    ),
+    (
+        "playbooks/source-audit-and-repro.md",
+        include_str!("../../../packs/vr/playbooks/source-audit-and-repro.md"),
+    ),
+    (
+        "playbooks/triage-and-prioritization.md",
+        include_str!("../../../packs/vr/playbooks/triage-and-prioritization.md"),
     ),
 ];
 
@@ -428,6 +446,9 @@ struct RawRole {
     hidden_tools: Vec<String>,
     #[serde(default)]
     require_traffic: bool,
+    tool_profile: Option<ferret_core::config::ToolProfile>,
+    model_compact: Option<bool>,
+    context_meter: Option<bool>,
 }
 
 fn valid_name(s: &str) -> bool {
@@ -643,6 +664,9 @@ fn parse_pack(
                 hidden_tools: r.hidden_tools.clone(),
                 require_traffic: r.require_traffic,
                 intercept: raw.intercept,
+                tool_profile: r.tool_profile,
+                model_compact: r.model_compact,
+                context_meter: r.context_meter,
                 playbooks: shared_playbooks.clone(),
             },
         );
@@ -1903,13 +1927,22 @@ mod tests {
             let vr = packs.get("vr").unwrap();
             assert_eq!(
                 vr.playbooks.keys().cloned().collect::<Vec<_>>(),
-                vec!["client-parser-escalation", "deterministic-sink-sweep"],
+                vec![
+                    "client-parser-escalation",
+                    "deterministic-sink-sweep",
+                    "source-audit-and-repro",
+                    "triage-and-prioritization",
+                ],
                 "{label} vr playbooks"
             );
             let webapp = packs.get("webapp").unwrap();
             assert_eq!(
                 webapp.playbooks.keys().cloned().collect::<Vec<_>>(),
-                vec!["self-xss-and-client-escalation", "waf-parser-differential"],
+                vec![
+                    "self-xss-and-client-escalation",
+                    "waf-parser-differential",
+                    "web-assessment-workflow",
+                ],
                 "{label} webapp playbooks"
             );
             assert!(packs.get("core").unwrap().playbooks.is_empty());

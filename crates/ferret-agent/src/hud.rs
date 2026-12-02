@@ -144,6 +144,28 @@ pub struct HudChild {
     pub step: u32,
 }
 
+/// Neutral, advice-free runtime meter shown only when `context_meter` is explicitly enabled on the
+/// model profile or role (ephemeral `<harness-state>` tail; zero KV prefix impact).
+#[derive(Clone, Debug, PartialEq)]
+pub struct HudMeter {
+    /// Completed step requests in this session.
+    pub step: u32,
+    /// Current request context size in tokens (measured when available, else estimated).
+    pub context_tokens: u64,
+    /// Compaction threshold (`compact_at`) or known model window, when available.
+    pub context_limit: Option<u64>,
+    /// Cumulative prompt tokens across requests in this session.
+    pub total_prompt_tokens: u64,
+    /// Cumulative cached prompt tokens across requests in this session.
+    pub total_cached_tokens: u64,
+    /// Cumulative completion tokens across requests in this session.
+    pub total_completion_tokens: u64,
+    /// Active elapsed session time in milliseconds.
+    pub elapsed_ms: u64,
+    /// Cumulative USD cost when pricing is configured on the model profile; `None` otherwise.
+    pub cost_usd: Option<f64>,
+}
+
 pub struct HudInput<'a> {
     pub now_ms: u64,
     pub records: &'a [Record],
@@ -165,6 +187,8 @@ pub struct HudInput<'a> {
     pub solvable: bool,
     /// Pre-computed stale `ruled_out` controls whose backing workspace file changed or disappeared.
     pub stale_controls: &'a [StaleControl],
+    /// Optional neutral meter line (off by default; enabled via `context_meter = true`).
+    pub meter: Option<HudMeter>,
 }
 
 /// The brief options for a reader holding `tools`: the capped defaults when it can call `ledger` to read
@@ -177,8 +201,59 @@ pub fn brief_opts(tools: &[String]) -> BriefOpts {
     }
 }
 
+fn format_compact_tokens(n: u64) -> String {
+    if n >= 1_000_000 {
+        format!("{:.1}M", n as f64 / 1_000_000.0)
+    } else if n >= 1_000 {
+        format!("{}k", n / 1_000)
+    } else {
+        n.to_string()
+    }
+}
+
+fn format_elapsed(ms: u64) -> String {
+    let secs = ms / 1_000;
+    if secs < 60 {
+        format!("{secs}s")
+    } else if secs < 3_600 {
+        format!("{}m", secs / 60)
+    } else {
+        let h = secs / 3_600;
+        let m = (secs % 3_600) / 60;
+        format!("{h}h{m:02}m")
+    }
+}
+
+/// Format a strictly factual, advice-free runtime meter line.
+pub fn format_meter(m: &HudMeter) -> String {
+    let ctx = match m.context_limit.and_then(|l| m.context_tokens.saturating_mul(100).checked_div(l).map(|p| (l, p))) {
+        Some((limit, pct)) => {
+            format!("ctx {} / {} ({pct}%)", format_compact_tokens(m.context_tokens), format_compact_tokens(limit))
+        }
+        None => format!("ctx {}", format_compact_tokens(m.context_tokens)),
+    };
+    let totals = match m.total_cached_tokens.min(m.total_prompt_tokens).saturating_mul(100).checked_div(m.total_prompt_tokens) {
+        Some(cached_pct) => format!(
+            "total in {} ({cached_pct}% cached) out {}",
+            format_compact_tokens(m.total_prompt_tokens),
+            format_compact_tokens(m.total_completion_tokens)
+        ),
+        None => format!("total in 0 out {}", format_compact_tokens(m.total_completion_tokens)),
+    };
+    let mut line = format!("Meter: step {} · {ctx} · {totals} · {}", m.step, format_elapsed(m.elapsed_ms));
+    if let Some(usd) = m.cost_usd.filter(|v| v.is_finite() && *v >= 0.0) {
+        line.push_str(&format!(" · ${usd:.2}"));
+    }
+    line
+}
+
 pub fn render(input: &HudInput<'_>) -> String {
-    let mut sections: Vec<String> = vec![format!("Now: {}", format_utc(input.now_ms))];
+    let mut head = format!("Now: {}", format_utc(input.now_ms));
+    if let Some(meter) = &input.meter {
+        head.push('\n');
+        head.push_str(&format_meter(meter));
+    }
+    let mut sections: Vec<String> = vec![head];
 
     if let Some(ledger) = input.ledger {
         let brief = ledger.brief(&input.brief);
@@ -702,6 +777,7 @@ mod tests {
             finish_gated: true,
             solvable: false,
             stale_controls: &[],
+            meter: None,
         }
     }
 
@@ -1645,5 +1721,45 @@ Waiting on the operator (1):\n- q2: Which branch should this target?",
             Termination::Explicit,
         )];
         assert!(!render(&input(&empty_recs)).contains("Source files read:"));
+    }
+
+    #[test]
+    fn meter_is_off_by_default_and_advice_free_when_enabled() {
+        assert!(!render(&input(EMPTY)).contains("Meter:"));
+
+        let mut i = input(EMPTY);
+        i.meter = Some(HudMeter {
+            step: 14,
+            context_tokens: 84_000,
+            context_limit: Some(400_000),
+            total_prompt_tokens: 500_000,
+            total_cached_tokens: 460_000,
+            total_completion_tokens: 18_500,
+            elapsed_ms: 12 * 60_000,
+            cost_usd: Some(1.425),
+        });
+        let out = render(&i);
+        assert!(
+            out.contains("Meter: step 14 · ctx 84k / 400k (21%) · total in 500k (92% cached) out 18k · 12m · $1.43"),
+            "{out}"
+        );
+        // No advice / pressure wording.
+        assert!(!out.to_lowercase().contains("wrap up") && !out.to_lowercase().contains("hurry"), "{out}");
+
+        // Without pricing configured, cost is omitted.
+        let mut no_cost = input(EMPTY);
+        no_cost.meter = Some(HudMeter {
+            step: 3,
+            context_tokens: 950,
+            context_limit: None,
+            total_prompt_tokens: 0,
+            total_cached_tokens: 0,
+            total_completion_tokens: 200,
+            elapsed_ms: 45_000,
+            cost_usd: None,
+        });
+        let out2 = render(&no_cost);
+        assert!(out2.contains("Meter: step 3 · ctx 950 · total in 0 out 200 · 45s"), "{out2}");
+        assert!(!out2.contains('$'), "{out2}");
     }
 }

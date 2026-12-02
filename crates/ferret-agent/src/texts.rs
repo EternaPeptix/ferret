@@ -1097,6 +1097,9 @@ pub const SETTLEMENT_FOLD_REASON: &str = "settlement_fold";
 /// `Compaction::reason` of a soft-zone compaction triggered at a clean structural sub-task boundary.
 pub const BOUNDARY_COMPACT_REASON: &str = "boundary";
 
+/// `Compaction::reason` of a compaction requested directly by the model via the opt-in `compact` tool.
+pub const MODEL_COMPACT_REASON: &str = "model";
+
 /// Added to the note request of a periodic settlement fold.
 pub const COMPACT_SETTLEMENT_FOLD_NOTE: &str = "A wave of child sessions has settled. Fold their reports and earlier coordination chatter into attested ledger state, remaining open leads, and the immediate next directions; do not re-run settled branches unless you have a concrete doubt to re-test.";
 

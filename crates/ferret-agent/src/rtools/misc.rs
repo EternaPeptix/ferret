@@ -40,7 +40,7 @@
 //! one; unknown handle; an output from elsewhere; `log_search` over a hand-built log covering every
 //! record kind, the `in` filter, the cap and its header, line cutting, no match, invalid pattern.
 
-use super::Shared;
+use super::{ModelCompact, Shared};
 use async_trait::async_trait;
 use ferret_core::event::{Author, Event, ToolClass, ToolSpec, META_OF_BLOB};
 use ferret_core::log::read_records;
@@ -55,8 +55,11 @@ use std::sync::Arc;
 const LINE_CHARS: usize = 300;
 /// Most matches taken from one stored output, so that "the newest" is not decided by a tiny `max`.
 const PER_OUTPUT_CAP: usize = 2_000;
+/// Upper bound on a handoff note passed directly to `compact`.
+const MAX_COMPACT_NOTE_CHARS: usize = 48_000;
 
 pub struct Pin(pub Arc<Shared>);
+pub struct Compact(pub Arc<Shared>);
 pub struct LogSearch(pub Arc<Shared>);
 
 #[async_trait]
@@ -113,6 +116,154 @@ impl Tool for Pin {
         } else {
             ToolOutput::ok("pinned", Body::Message(format!("{handle} ({tool}) will stay in view.")))
         }
+    }
+}
+
+#[async_trait]
+impl Tool for Compact {
+    fn spec(&self) -> ToolSpec {
+        let mut s = spec(
+            "compact",
+            "Compact your context window after this step finishes (clean subtask-boundary reset). Nothing is deleted from the immutable session log: operator messages, the sealed mission ledger, pinned outputs, and a deterministic table of output/file/agent/job keys are preserved by the harness, and every stored output stays readable via `read` (`out:…`) or `log_search`. Use after completing a noisy sub-investigation when earlier outputs are no longer needed in view.",
+            ToolClass::State,
+            &[
+                opt(
+                    "note",
+                    "string",
+                    "Handoff note for the next epoch: state, established facts, ruled-out paths, open leads, and next step. Cite stored outputs as `out:<key>` and ledger items by id (`p1`, `c2`, `e3`); unknown keys are stripped by the harness. Omit to have the harness ask for the note.",
+                ),
+                opt(
+                    "keep_recent",
+                    "boolean",
+                    "Keep the recent tail of steps in view (default true). Set false for an empty-tail reset at a clean subtask boundary.",
+                )
+                .default(json!(true)),
+            ],
+        );
+        if let Some(props) = s.parameters.get_mut("properties").and_then(Value::as_object_mut) {
+            props.insert(
+                "pin".into(),
+                json!({
+                    "type": "array",
+                    "description": "Optional list of `out:…` handles (strings or `{handle, reason}` objects) to pin verbatim across the compaction.",
+                    "items": {
+                        "anyOf": [
+                            {"type": "string"},
+                            {
+                                "type": "object",
+                                "properties": {
+                                    "handle": {"type": "string"},
+                                    "reason": {"type": "string"}
+                                },
+                                "required": ["handle"],
+                                "additionalProperties": false
+                            }
+                        ]
+                    }
+                }),
+            );
+        }
+        s
+    }
+
+    async fn run(&self, ctx: &ToolCtx, args: &Map<String, Value>) -> ToolOutput {
+        if !self.0.model_compact_enabled() {
+            return ToolOutput::denied(
+                "Model-initiated compaction is disabled for this session (enable `model_compact = true` on the model profile or role). Nothing was compacted.",
+            );
+        }
+        let note = match args.get("note").and_then(Value::as_str).map(str::trim) {
+            Some(s) if !s.is_empty() => {
+                if s.chars().count() > MAX_COMPACT_NOTE_CHARS {
+                    return ToolOutput::error(format!(
+                        "`note` is too long ({} chars; max {MAX_COMPACT_NOTE_CHARS}). Cite `out:` handles instead of pasting raw output. Nothing was compacted.",
+                        s.chars().count()
+                    ));
+                }
+                Some(s.to_string())
+            }
+            _ => None,
+        };
+        let keep_recent = args.get("keep_recent").and_then(Value::as_bool).unwrap_or(true);
+
+        // Validate any requested pins atomically before emitting events or scheduling compaction.
+        let mut pins_to_emit: Vec<(ferret_core::CallId, String)> = Vec::new();
+        let mut pinned_handles: Vec<String> = Vec::new();
+        if let Some(items) = args.get("pin").and_then(Value::as_array) {
+            if !items.is_empty() {
+                let report = match read_records(&self.0.log_path) {
+                    Ok(r) => r,
+                    Err(e) => return ToolOutput::error(log_fault(&e)),
+                };
+                for (idx, item) in items.iter().enumerate() {
+                    let (handle, reason) = match item {
+                        Value::String(h) => (h.as_str(), "pinned during compaction".to_string()),
+                        Value::Object(obj) => {
+                            let Some(h) = obj.get("handle").and_then(Value::as_str) else {
+                                return ToolOutput::error(format!(
+                                    "pin[{idx}] is missing `handle`. Nothing was compacted."
+                                ));
+                            };
+                            let r = obj
+                                .get("reason")
+                                .and_then(Value::as_str)
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                                .unwrap_or("pinned during compaction")
+                                .to_string();
+                            (h, r)
+                        }
+                        _ => {
+                            return ToolOutput::error(format!(
+                                "pin[{idx}] must be an `out:…` string or `{{handle, reason}}` object. Nothing was compacted."
+                            ));
+                        }
+                    };
+                    let blob = match outputs::open(ctx, handle).await {
+                        Ok(blob) => blob,
+                        Err(e) => return ToolOutput::error(format!("{} Nothing was compacted.", e.sentence(handle))),
+                    };
+                    let mut matched = false;
+                    for rec in &report.records {
+                        if let Event::ToolResult(tr) = &rec.event {
+                            let own = tr.output.as_ref().is_some_and(|o| o.id == blob);
+                            let of = tr
+                                .meta
+                                .get(META_OF_BLOB)
+                                .and_then(Value::as_str)
+                                .is_some_and(|id| id == blob.as_str());
+                            if own || of {
+                                matched = true;
+                                if !pins_to_emit.iter().any(|(id, _)| *id == tr.call_id) {
+                                    pins_to_emit.push((tr.call_id.clone(), reason.clone()));
+                                }
+                            }
+                        }
+                    }
+                    if !matched {
+                        return ToolOutput::error(format!(
+                            "{handle} was not produced in this session, so it cannot be pinned. Nothing was compacted."
+                        ));
+                    }
+                    pinned_handles.push(handle.to_string());
+                }
+            }
+        }
+
+        for (call_id, reason) in pins_to_emit {
+            self.0.emit(Author::Model, Event::Pin { call_id, reason });
+        }
+        self.0.set_model_compact(ModelCompact { note, keep_recent });
+
+        let mut msg = if keep_recent {
+            "Context compaction scheduled after this step completes (keeping the recent tail; operator messages, mission ledger, pinned outputs, and key table are preserved).".to_string()
+        } else {
+            "Context compaction scheduled after this step completes (empty-tail subtask reset; operator messages, mission ledger, pinned outputs, and key table are preserved).".to_string()
+        };
+        if !pinned_handles.is_empty() {
+            msg.push_str(&format!(" Pinned: {}.", pinned_handles.join(", ")));
+        }
+        ToolOutput::ok("scheduled", Body::Message(msg))
     }
 }
 
@@ -491,5 +642,54 @@ mod tests {
         let (status, text) = search(&rig, json!({"pattern": "(unclosed"})).await;
         assert_eq!(status, ToolStatus::Error);
         assert!(text.contains("Nothing was searched."), "{text}");
+    }
+
+    #[tokio::test]
+    async fn compact_requires_opt_in_validates_pins_and_schedules_slot() {
+        let mut r = rig("lead", false, true);
+        // Off by default: compact is not in registry unless enabled, and denies if called directly.
+        assert!(r.registry.get("compact").is_none());
+        r.registry.add(std::sync::Arc::new(super::Compact(r.shared.clone())));
+        let denied = r.call("compact", json!({"note": "hello"})).await;
+        assert_eq!(denied.status, ToolStatus::Denied, "{}", denied.text);
+        assert!(r.shared.take_model_compact().is_none());
+
+        // Enable opt-in model_compact: rebuild registry includes compact + pin.
+        r.shared.set_model_compact_enabled(true);
+        r.registry = super::super::build_registry(&r.shared).unwrap();
+        assert!(r.registry.get("compact").is_some());
+        assert!(r.registry.get("pin").is_some());
+
+        // Seed one output in the log.
+        let blob = r.env.ctx.blobs.put_bytes(b"output body\n").unwrap();
+        r.orch.in_scope(&blob.id);
+        let handle = blob.handle();
+        let mut log = SessionLog::create(&r.shared.log_path, Durability::Batch).unwrap();
+        log.append(Author::Tool, result("c1", "bash", "output body", Some(blob), Map::new())).unwrap();
+
+        // Unknown pin handle fails atomically (nothing emitted, nothing scheduled).
+        let bad = r.call("compact", json!({"note": "ok", "pin": ["out:0000000000000000"]})).await;
+        assert_eq!(bad.status, ToolStatus::Error, "{}", bad.text);
+        assert!(r.shared.take_emitted().is_empty());
+        assert!(r.shared.take_model_compact().is_none());
+
+        // Valid pin + note + keep_recent:false emits Pin and schedules ModelCompact.
+        let ok = r
+            .call(
+                "compact",
+                json!({
+                    "note": format!("Checked {handle}; moving to phase 2."),
+                    "pin": [{"handle": handle, "reason": "key proof"}],
+                    "keep_recent": false
+                }),
+            )
+            .await;
+        assert_eq!(ok.status, ToolStatus::Ok, "{}", ok.text);
+        let emitted = r.shared.take_emitted();
+        assert_eq!(emitted.len(), 1);
+        assert!(matches!(&emitted[0].1, Event::Pin { call_id, reason } if call_id.0 == "c1" && reason == "key proof"));
+        let mc = r.shared.take_model_compact().expect("scheduled");
+        assert!(!mc.keep_recent);
+        assert!(mc.note.as_deref().unwrap().contains("moving to phase 2"));
     }
 }

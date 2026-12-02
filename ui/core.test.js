@@ -3818,6 +3818,9 @@ const COMPACTION = {
 test("compactionHead: step, sizes and the reason in words", () => {
   assert.equal(C.compactionHead(COMPACTION, 412), "Context compacted · step 412 · 312k → 38k tokens · size");
   assert.match(C.compactionHead({ ...COMPACTION, reason: "fresh_start" }, 3), /fresh start$/);
+  assert.match(C.compactionHead({ ...COMPACTION, reason: "model" }, 5), /model$/);
+  assert.match(C.compactionHead({ ...COMPACTION, reason: "boundary" }, 6), /boundary$/);
+  assert.match(C.compactionHead({ ...COMPACTION, reason: "settlement_fold" }, 7), /settlement fold$/);
   assert.equal(C.compactionHead({ reason: "operator" }, undefined), "Context compacted · operator");
 });
 

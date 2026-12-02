@@ -2,6 +2,36 @@
 
 ## Unreleased
 
+### Frontier model autonomy controls, timeout/dialect fixes, model-initiated compaction, HUD meter, and progressive prompt diet
+
+- **Frontier autonomy profile controls (`ferret-core`, `ferret-tools`, `ferret-agent`)**: added opt-in per-profile
+  (`[models.<p>]`) and per-role (`pack.toml`) `tool_profile` (`full` default | `frontier` | `minimal`),
+  `model_compact` (default `false`), `context_meter` (default `false`), and optional `cost_*_per_1m` pricing
+  settings. `ToolProfile::Frontier` hides thin shell-redundant wrappers (`glob`, `grep`, `codec_calc`,
+  `bin_survey`, `gdb_probe`, `cve_*`, `advisory_lookup`, `dep_scan`, `web_fetch`, `pty_*`) while keeping
+  `bash`, `read`/`write`/`edit` (preserving `file_coverage`, staleness, and `Files changed`), `bin_decompile`/
+  `bin_xrefs` (`analysis` evidence grade), `http_*`, and every privilege/ledger/verifier boundary; `Minimal`
+  further trims to `bash` + `read` + privilege/ledger/verifier spine. All hidden wrappers remain runnable via
+  aliases (`docs/TOOL-SHAPES.md`).
+- **Execution & timeout autonomy (`ferret-tools`, `ferret-agent`)**: lifted `idle_timeout_s` cap from `300s` to
+  `86400s` (`MAX_TIMEOUT_S`) on `bash` and `box_exec`; documented `bash_foreground_s` (300s) vs explicit
+  synchronous `timeout_s` deadlines; added explicit clamping and a seconds-as-ms warning note in
+  `dialect::adapt` (`timeout: 1800` → advises `timeout_s`); and presented unambiguous `timeout_s` (seconds) on
+  `bash` under `frontier` / `minimal` tool profiles.
+- **Loom-native opt-in `compact` tool & advice-free HUD meter (`ferret-agent`, `ui/`)**: added opt-in
+  `compact(note?, pin?, keep_recent?)` (plus exposing `pin`) that schedules a verified `Event::Compaction`
+  (`reason = "model"`) after the step's calls settle, preserving verbatim operator messages, sealed ledger
+  brief, pinned outputs, deterministic key table, K4 key verification (`dropped_keys`), and `PrefixGuard`
+  epochs without ever exposing `log.jsonl` to bash; added an opt-in advice-free `Meter:` line in the ephemeral
+  `<harness-state>` tail (zero KV-cache impact, off by default); and added explicit `model`/`boundary`/
+  `settlement_fold` labels in `ui/core.js`.
+- **Progressive prompt diet for `vr` and `webapp` (`packs/vr`, `packs/webapp`, `ferret-agent`)**: moved heavy
+  tactical methodology out of frozen system prompts (`packs/vr/{harness.md,roles/researcher.md,roles/scout.md}`
+  and `packs/webapp/{harness.md,roles/lead.md,roles/exploit_worker.md,roles/authz_tester.md}`, cutting frozen
+  prompt bytes by ~67%) into on-demand embedded playbooks (`triage-and-prioritization`, `source-audit-and-repro`,
+  `web-assessment-workflow`) while keeping every authorization, OPSEC, evidence-grading, and finish-gate
+  invariant intact.
+
 ### Credential leak closure, durable steering fencing, `[box]` VM & CA fixes, referential ledger guards, and oracle preflight
 
 - **Proxy S5 credential isolation & protected-endpoint hard-deny (`ferret-net`, `ferret-core`, `ferret-agent`)**:

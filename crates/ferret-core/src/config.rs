@@ -423,6 +423,51 @@ pub struct ModelProfile {
     /// format, a named format takes only that one, `"off"` takes none. Whatever the format, only
     /// calls that end the reply are taken, and only in a step of a role that ends by calling a tool.
     pub text_tool_calls: TextToolCalls,
+    /// Wire tool-surface tier for frontier vs smaller models (`"full"` default, `"frontier"`, `"minimal"`).
+    /// Hidden wrappers remain runnable via aliases (`docs/TOOL-SHAPES.md`); privilege, sandbox, ledger,
+    /// and verification boundaries are unaffected.
+    pub tool_profile: ToolProfile,
+    /// Allow the model to trigger a verified harness compaction (`Event::Compaction { reason: "model" }`)
+    /// at subtask boundaries via the `compact` tool (and expose `pin`). Off by default so local KV-cached
+    /// and smaller models do not prematurely compact or invalidate prefixes.
+    pub model_compact: bool,
+    /// Append a neutral, advice-free meter line (step, context size, cached share, elapsed time, and
+    /// optional cost when pricing is configured) to the ephemeral `<harness-state>` tail. Off by default
+    /// (`docs/DESIGN.md` §2.2).
+    pub context_meter: bool,
+    /// Optional cloud-API pricing (USD per 1M uncached input tokens) shown in the meter when `context_meter = true`.
+    pub cost_input_per_1m: Option<f64>,
+    /// Optional cloud-API pricing (USD per 1M cached input tokens); defaults to `cost_input_per_1m` when omitted.
+    pub cost_cached_per_1m: Option<f64>,
+    /// Optional cloud-API pricing (USD per 1M output tokens) shown in the meter when `context_meter = true`.
+    pub cost_output_per_1m: Option<f64>,
+}
+
+/// Wire tool-surface autonomy tier (`[models.<p>] tool_profile` or pack role override).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ToolProfile {
+    /// Default: every tool the pack role shows. Best for smaller / local models.
+    #[default]
+    Full,
+    /// Frontier autonomy tier: keeps `bash`, `read`/`write`/`edit` (preserving `file_coverage`, staleness,
+    /// and `Files changed`), plus privilege/evidence/ledger/verifier boundaries, while hiding thin shell-redundant
+    /// wrappers (`glob`, `grep`, `codec_calc`, `bin_survey`, `gdb_probe`, `cve_*`, `advisory_lookup`,
+    /// `dep_scan`, `web_fetch`, `pty_*`) and presenting unambiguous `timeout_s` on `bash`.
+    Frontier,
+    /// Minimal Freehand-style A/B tier: pure `bash` + `read` (for `out:<handle>` and images) + privilege,
+    /// ledger, and verification spine (also hides `write`, `edit`, `http_*`, `security_ingest`).
+    Minimal,
+}
+
+impl ToolProfile {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            ToolProfile::Full => "full",
+            ToolProfile::Frontier => "frontier",
+            ToolProfile::Minimal => "minimal",
+        }
+    }
 }
 
 /// The text form of tool calls a model is known to write when its server does not parse them.
@@ -461,6 +506,12 @@ impl Default for ModelProfile {
             retry_window_s: 300,
             retry_max_delay_s: 30,
             text_tool_calls: TextToolCalls::Any,
+            tool_profile: ToolProfile::Full,
+            model_compact: false,
+            context_meter: false,
+            cost_input_per_1m: None,
+            cost_cached_per_1m: None,
+            cost_output_per_1m: None,
         }
     }
 }
@@ -1872,6 +1923,19 @@ impl Config {
             }
             if profile.api_key_file.is_some() && profile.api_key_env.is_some() {
                 return Err(ConfigError::Invalid(format!("models.{name}: set api_key_file or api_key_env, not both.")));
+            }
+            for (field, val) in [
+                ("cost_input_per_1m", profile.cost_input_per_1m),
+                ("cost_cached_per_1m", profile.cost_cached_per_1m),
+                ("cost_output_per_1m", profile.cost_output_per_1m),
+            ] {
+                if let Some(v) = val {
+                    if !v.is_finite() || v < 0.0 {
+                        return Err(ConfigError::Invalid(format!(
+                            "models.{name}.{field} must be a non-negative finite number, got {v}."
+                        )));
+                    }
+                }
             }
             if let Some(file) = &profile.api_key_file {
                 check_key_file_name(file).map_err(|rule| ConfigError::Invalid(format!("models.{name}: {rule}")))?;
@@ -3413,5 +3477,51 @@ enabled = true
             .unwrap();
             assert!(cfg.check().is_err(), "{bad_url}");
         }
+    }
+
+    #[test]
+    fn model_profile_frontier_autonomy_fields_parse_and_validate() {
+        let cfg = Config::parse(
+            r#"
+default_model = "frontier"
+[models.frontier]
+base_url = "https://api.example.com/v1"
+model = "opus-5.5"
+tool_profile = "frontier"
+model_compact = true
+context_meter = true
+cost_input_per_1m = 5.0
+cost_cached_per_1m = 0.5
+cost_output_per_1m = 25.0
+
+[models.minimal]
+base_url = "https://api.example.com/v1"
+model = "astra"
+tool_profile = "minimal"
+"#,
+        )
+        .unwrap();
+        cfg.check().unwrap();
+        let f = &cfg.models["frontier"];
+        assert_eq!(f.tool_profile, ToolProfile::Frontier);
+        assert!(f.model_compact && f.context_meter);
+        assert_eq!(f.cost_input_per_1m, Some(5.0));
+        assert_eq!(f.cost_cached_per_1m, Some(0.5));
+        assert_eq!(f.cost_output_per_1m, Some(25.0));
+        let m = &cfg.models["minimal"];
+        assert_eq!(m.tool_profile, ToolProfile::Minimal);
+        assert!(!m.model_compact && !m.context_meter);
+
+        // Negative pricing is refused.
+        let bad = Config::parse(
+            r#"
+[models.bad]
+base_url = "http://127.0.0.1:8000/v1"
+model = "m"
+cost_input_per_1m = -1.0
+"#,
+        )
+        .unwrap();
+        assert!(bad.check().unwrap_err().to_string().contains("cost_input_per_1m"));
     }
 }

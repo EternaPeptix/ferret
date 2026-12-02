@@ -129,6 +129,10 @@ const SANDBOX_REMINDER: &str = "sandboxed: writes only under the workspace and t
 const SANDBOX_OFFLINE_REMINDER: &str =
     "sandboxed (offline): writes only under the workspace and temp dir; all network access is disabled";
 
+/// Maximum explicit per-command timeout or idle watchdog accepted by `bash` / `box_exec` (24 hours).
+/// Session cancellation and time budgets remain the outer guard.
+pub const MAX_TIMEOUT_S: u64 = 86_400;
+
 /// How long a foreground command's process group gets to empty after its leader has exited before
 /// what is left of it is handed over as a job.
 const GROUP_SETTLE: Duration = Duration::from_millis(200);
@@ -270,16 +274,16 @@ impl Tool for Bash {
     fn spec(&self) -> ToolSpec {
         params::spec(
             "bash",
-            "Run a shell command with bash and return what it printed. stdout and stderr are captured together, in the order they were written. The complete output is always stored: when it is long you are shown its start and end, with a marker that says exactly which lines are missing and how to read them (`read` or `grep` on its handle). The result header gives the exit status. The working directory persists between calls: after `cd dir`, later commands run in `dir`. Environment variables do not persist. A command that is still running after the foreground limit is not stopped: it continues as a background job and the result tells you its job id.",
+            "Run a shell command with bash and return what it printed. stdout and stderr are captured together, in the order they were written. The complete output is always stored: when it is long you are shown its start and end, with a marker that says exactly which lines are missing and how to read them (`read` or `grep` on its handle). The result header gives the exit status. The working directory persists between calls: after `cd dir`, later commands run in `dir`. Environment variables do not persist. When no timeout is given, a command still running after the foreground limit (default 300s) is not killed — it continues as a background job (`job_wait`). To wait synchronously for a longer build, test, or solver run without polling loops, set an explicit timeout (up to 24h; the process group is killed only if it exceeds that deadline).",
             ToolClass::Exec,
             &[
                 params::req("command", "string", "The command line to run."),
                 params::opt("description", "string", "A few words saying what the command is for. It labels the call; it does not change what runs."),
-                params::opt("timeout_s", "integer", "Stop the command if it has not finished after this many seconds. Leave it out to let the command run as long as it needs.").min(1),
+                params::opt("timeout_s", "integer", "Synchronous deadline in seconds (1..=86400): waits inline up to this duration without auto-backgrounding, and kills the process group if exceeded. Omit to auto-promote to a background job after the foreground limit (default 300s).").min(1).max(MAX_TIMEOUT_S as i64),
                 params::opt("background", "boolean", "Start the command as a background job and return immediately (default false). Use for servers and long runs; read its output with job_wait."),
                 params::opt("offline", "boolean", "Run the command in a strictly zero-network OS sandbox with proxy environment variables omitted and all outbound and loopback proxy connections blocked (default false). Use when unpacking, inspecting, or executing untrusted target artifacts, archives, or PoCs. Requires an active OS sandbox (seatbelt or bubblewrap)."),
                 params::opt("cwd", "string", "Directory to run this command in (default: where the last command left the shell, at first the workspace)."),
-                params::opt("idle_timeout_s", "integer", "Stop a foreground command after this many seconds without output. Silent computation can also trigger it; omitted means no idle watchdog.").min(1).max(300),
+                params::opt("idle_timeout_s", "integer", "Stop a foreground command after this many seconds without output (1..=86400). Silent computation can also trigger it; omitted means no idle watchdog.").min(1).max(MAX_TIMEOUT_S as i64),
                 params::opt("wake_on", "string", "For a background job: a regular expression. When a line of the job's output matches it you are told at once, with the matching lines and the handle of that part of the output, and if you had ended your turn with `job_wait` and no `job` you are resumed, as when a job ends. Use it for a fuzzer, cracker, scan or listener that runs for hours and matters only when it finds something, e.g. `(?i)crash|panic|FOUND`. Rust regex syntax, matched line by line."),
                 params::opt("wake_every_s", "integer", "With `wake_on`: tell you at most once in this many seconds; lines that match in between come with the next notice (default 30).").min(1).max(3600),
             ],
@@ -950,7 +954,14 @@ async fn run_command_in_shell(
             "No command was given. Call bash again with `command` set to the command line to run.",
         );
     };
-    let timeout_s = args.get("timeout_s").and_then(Value::as_u64);
+    let timeout_s = args.get("timeout_s").and_then(Value::as_u64).map(|raw| {
+        if raw > MAX_TIMEOUT_S {
+            shell_note.facts.push(format!("timeout_s {raw} clamped to {MAX_TIMEOUT_S}s"));
+            MAX_TIMEOUT_S
+        } else {
+            raw
+        }
+    });
     if ctx.capabilities.command_guard {
         if let Err(block) = crate::capabilities::check_script(command) {
             return block.into_tool_output();
@@ -1077,7 +1088,7 @@ async fn run_command_in_shell(
                 size = now_size;
                 last = Instant::now();
             }
-            if last.elapsed() >= Duration::from_secs(idle.clamp(1, 300)) {
+            if last.elapsed() >= Duration::from_secs(idle.clamp(1, MAX_TIMEOUT_S)) {
                 idle_stopped = true;
                 break WaitEnd::Deadline;
             }
