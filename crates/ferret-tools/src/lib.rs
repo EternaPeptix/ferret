@@ -1038,6 +1038,11 @@ pub mod testutil {
         for d in [&ws, &tmp, &home] {
             std::fs::create_dir_all(d).expect("create test dirs");
         }
+        // A session's workspace gets its reserved .ferret before any sandbox is built, and Bubblewrap refuses
+        // to start without it.
+        if sandbox_cfg.mode == SandboxMode::Bubblewrap {
+            ferret_core::config::ensure_private_dir(&ws.join(".ferret")).expect("create workspace .ferret");
+        }
         let blobs = BlobStore::open(home.join("blobs")).expect("blob store");
         let mut sandbox = sandbox::Sandbox::new(&sandbox_cfg, &ws, &tmp, &home, None).expect("sandbox");
         if prod {
