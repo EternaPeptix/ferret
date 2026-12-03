@@ -10971,7 +10971,9 @@ mod tests {
             false,
             false,
             Script::sequence(vec![
-                Reply::tool("read", r#"{"path":"a.txt"}"#).into(),
+                // The delay keeps step 1 in flight long enough for the poll below to see exactly
+                // one model request; without it, step 2 can start between two polls.
+                Reply::tool("read", r#"{"path":"a.txt"}"#).with_delay_ms(400).into(),
                 Reply::text("switched to offline static inspection").into(),
             ]),
         )

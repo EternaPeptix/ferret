@@ -1523,7 +1523,11 @@ mod tests {
     /// Runs a request with an unbounded window and returns its error. The timeout turns a hang into
     /// a failure.
     async fn gives_up(base: &str) -> ModelError {
-        let c = client_with(profile(base), Pacing { window: None, ..fast_pacing() });
+        gives_up_with(base, fast_pacing()).await
+    }
+
+    async fn gives_up_with(base: &str, pacing: Pacing) -> ModelError {
+        let c = client_with(profile(base), Pacing { window: None, ..pacing });
         tokio::time::timeout(Duration::from_secs(20), c.complete(&req("x"), None, &CancellationToken::new()))
             .await
             .expect("the request must give up instead of retrying for ever")
@@ -1532,8 +1536,12 @@ mod tests {
 
     /// As `gives_up`, against a server that always fails the same way.
     async fn fails_with(action: Action) -> (ModelError, MockServer) {
+        fails_with_pacing(action, fast_pacing()).await
+    }
+
+    async fn fails_with_pacing(action: Action, pacing: Pacing) -> (ModelError, MockServer) {
         let s = MockServer::start(Script::new(move |_, _| action.clone())).await.unwrap();
-        (gives_up(&s.base_url()).await, s)
+        (gives_up_with(&s.base_url(), pacing).await, s)
     }
 
     #[tokio::test]
@@ -1588,7 +1596,12 @@ mod tests {
     #[tokio::test]
     async fn an_endless_line_fails_after_three_attempts_naming_the_limit() {
         let body = format!("data: {}", "x".repeat(9 * 1024 * 1024));
-        let (err, s) = fails_with(Action::Status { status: 200, body, retry_after_s: None }).await;
+        // Part of a line is not progress, so on a slow runner the 300 ms stall of `fast_pacing` can
+        // fire before 8 MiB arrive. That failure is curable and resets the count of attempts in a
+        // row, so the client would give up later than the third attempt. The stall here outlasts
+        // the transfer.
+        let pacing = Pacing { stall: Duration::from_secs(10), ..fast_pacing() };
+        let (err, s) = fails_with_pacing(Action::Status { status: 200, body, retry_after_s: None }, pacing).await;
         match err {
             ModelError::Unavailable { attempts, last } => {
                 assert_eq!(attempts, 3);
