@@ -1786,7 +1786,7 @@ mod tests {
 
     #[test]
     fn the_inbox_echo_header_is_not_the_operators_words() {
-        let m = inbox_answer("Am I authorized to use the Docker API on h510.lan?", "No.");
+        let m = inbox_answer("Am I authorized to use the Docker API on boxhost.lan?", "No.");
         assert_eq!(without_inbox_echo(&m), "No.");
         assert_eq!(without_inbox_echo("plain operator text"), "plain operator text");
         assert_eq!(without_inbox_echo("[The operator's answer to: only a header"), "");
@@ -1815,7 +1815,7 @@ mod tests {
         // The header in the middle of a line is the operator's text; an inbox echo's header is still left out.
         let inline = format!("say {MACHINE_CONTEXT_HEADER} to me");
         assert_eq!(operator_words(&inline), inline);
-        assert_eq!(operator_words(&inbox_answer("May I use h510.lan?", "No.")), "No.");
+        assert_eq!(operator_words(&inbox_answer("May I use boxhost.lan?", "No.")), "No.");
         assert_eq!(operator_words("plain operator text"), "plain operator text");
     }
 

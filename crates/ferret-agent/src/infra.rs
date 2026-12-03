@@ -10,7 +10,7 @@
 //!
 //! - `docker_host_of(target)`: the host of an ssh destination, as the policy reads a host: a leading
 //!   `ssh://`, a `user@` and a trailing `:port` (or `/path`) are removed, an IPv6 address is bracketed;
-//!   `None` for an empty or unusable target. `jeweled@ferret-box`, `ssh://jeweled@ferret-box:2222` and
+//!   `None` for an empty or unusable target. `op@ferret-box`, `ssh://op@ferret-box:2222` and
 //!   `ferret-box` are all `ferret-box`.
 //! - `ssh_hostname(output)`: the `hostname` line of `ssh -G <target>` output (its resolved `HostName`),
 //!   `None` when there is none.
@@ -314,8 +314,8 @@ mod tests {
     fn an_ssh_destination_is_reduced_to_its_host() {
         for (target, want) in [
             ("ferret-box", Some("ferret-box")),
-            ("jeweled@ferret-box", Some("ferret-box")),
-            ("ssh://jeweled@ferret-box:2222", Some("ferret-box")),
+            ("op@ferret-box", Some("ferret-box")),
+            ("ssh://op@ferret-box:2222", Some("ferret-box")),
             ("ferret-box:22", Some("ferret-box")),
             ("[::1]:22", Some("[::1]")),
             ("user@10.0.0.5", Some("10.0.0.5")),
@@ -330,8 +330,8 @@ mod tests {
 
     #[test]
     fn ssh_g_output_gives_its_hostname() {
-        let out = "user jeweled\nhostname h510.tail1234.ts.net\nport 22\n";
-        assert_eq!(ssh_hostname(out).as_deref(), Some("h510.tail1234.ts.net"));
+        let out = "user op\nhostname boxhost.tail1234.ts.net\nport 22\n";
+        assert_eq!(ssh_hostname(out).as_deref(), Some("boxhost.tail1234.ts.net"));
         assert_eq!(ssh_hostname("user x\nport 22\n"), None);
     }
 
@@ -345,18 +345,22 @@ mod tests {
 
     #[test]
     fn an_ssh_alias_is_resolved_to_the_host_it_names_and_the_addresses_of_that() {
-        let c = boxed("jeweled@ferret-box");
-        let ssh_g = |t: &str| (t == "jeweled@ferret-box").then(|| "hostname h510.tail1234.ts.net\n".to_string());
+        let c = boxed("op@ferret-box");
+        let ssh_g = |t: &str| (t == "op@ferret-box").then(|| "hostname boxhost.tail1234.ts.net\n".to_string());
         let lookup = |h: &str| match h {
-            "h510.tail1234.ts.net" => vec![ip("100.101.102.103")],
+            "boxhost.tail1234.ts.net" => vec![ip("100.101.102.103")],
             "ferret-box" => vec![],
             _ => vec![ip("203.0.113.9")],
         };
         let r = resolve(&c, &ssh_g, &lookup, vec![]);
-        assert_eq!(r.docker_hosts, ["h510.tail1234.ts.net"]);
+        assert_eq!(r.docker_hosts, ["boxhost.tail1234.ts.net"]);
         assert_eq!(
             r.addrs,
-            [InfraAddr { label: "Docker host h510.tail1234.ts.net".into(), addr: ip("100.101.102.103"), port: None }]
+            [InfraAddr {
+                label: "Docker host boxhost.tail1234.ts.net".into(),
+                addr: ip("100.101.102.103"),
+                port: None
+            }]
         );
         // The alias's HostName is an address: it is the address, and a forward to loopback is dropped.
         let via_ip = |_: &str| Some("hostname 192.168.64.5\n".to_string());
@@ -372,7 +376,7 @@ mod tests {
         let mut c = Config::default();
         c.models.clear();
         for (n, u) in [
-            ("a", "http://spark-one.tail1234.ts.net:8000/v1"),
+            ("a", "http://gpu-node.tail1234.ts.net:8000/v1"),
             ("b", "http://127.0.0.1:9920/v1"),
             ("c", "http://10.0.0.5:8000/v1"),
         ] {
@@ -386,7 +390,7 @@ mod tests {
             vec![ip("100.101.102.103")]
         };
         let r = resolve(&c, &|_| None, &lookup, vec![ip("192.168.1.10")]);
-        assert_eq!(*looked.borrow(), ["spark-one.tail1234.ts.net", "lab-gw"], "only plain names are looked up");
+        assert_eq!(*looked.borrow(), ["gpu-node.tail1234.ts.net", "lab-gw"], "only plain names are looked up");
         assert_eq!(r.addrs.len(), 2);
         assert_eq!(r.addrs[0].port, Some(8000));
         assert_eq!(r.addrs[1].port, Some(5555));

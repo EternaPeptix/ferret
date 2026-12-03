@@ -1957,7 +1957,7 @@ mod tests {
         let spec = InfraSpec {
             daemon_port: None,
             model_endpoints: vec![
-                "spark-one.tail1234.ts.net:8000".into(),
+                "gpu-node.tail1234.ts.net:8000".into(),
                 "127.0.0.1:9920".into(),
                 "10.0.0.5:8000".into(),
             ],
@@ -1968,8 +1968,8 @@ mod tests {
         let p =
             Policy::new(&cfg(NetworkMode::Open, &[], &[], &["0.0.0.0/0"])).unwrap().with_infrastructure(&spec).unwrap();
         for (host, port) in [
-            ("spark-one.tail1234.ts.net", 8000),
-            ("SPARK-ONE.tail1234.ts.net.", 8000),
+            ("gpu-node.tail1234.ts.net", 8000),
+            ("GPU-NODE.tail1234.ts.net.", 8000),
             ("127.0.0.1", 9920),
             ("localhost", 9920),
             ("10.0.0.5", 8000),
@@ -1985,7 +1985,7 @@ mod tests {
         assert!(infra_rule(&p.check_addr("x.test", 8000, ip("10.0.0.5"), "r")));
         assert!(infra_rule(&p.check_addr("x.test", 1, ip("100.64.1.200"), "r")));
         // Port-exact: the same hosts on other ports, and the apex of a wildcard, are not listed.
-        assert!(p.check_name("spark-one.tail1234.ts.net", 22).allowed);
+        assert!(p.check_name("gpu-node.tail1234.ts.net", 22).allowed);
         assert!(p.check_name("127.0.0.1", 9921).allowed);
         assert!(p.check_name("10.0.0.5", 22).allowed);
         assert!(p.check_name("tailnet.test", 1).allowed);
@@ -2093,26 +2093,26 @@ mod tests {
     #[test]
     fn a_named_infrastructure_host_is_refused_by_the_addresses_it_resolves_to_whatever_is_granted() {
         let spec = InfraSpec {
-            model_endpoints: vec!["spark-one.tail1234.ts.net:8000".into()],
-            docker_hosts: vec!["h510".into()],
+            model_endpoints: vec!["gpu-node.tail1234.ts.net:8000".into()],
+            docker_hosts: vec!["boxhost".into()],
             resolved: vec![
                 InfraAddr {
-                    label: "model endpoint spark-one.tail1234.ts.net:8000".into(),
+                    label: "model endpoint gpu-node.tail1234.ts.net:8000".into(),
                     addr: ip("100.101.102.103"),
                     port: Some(8000),
                 },
-                InfraAddr { label: "Docker host h510".into(), addr: ip("192.168.1.50"), port: None },
+                InfraAddr { label: "Docker host boxhost".into(), addr: ip("192.168.1.50"), port: None },
             ],
             ..InfraSpec::default()
         };
-        let grants = hosts(&["100.101.102.103:8000", "192.168.1.50:2375", "h510.lan:2375"]);
+        let grants = hosts(&["100.101.102.103:8000", "192.168.1.50:2375", "boxhost.lan:2375"]);
         let c = cfg(NetworkMode::Open, &[], &[], &["100.64.0.0/10", "192.168.0.0/16"]);
         let p = Policy::with_hosts(&c, &grants).unwrap().with_infrastructure(&spec).unwrap();
         assert!(infra_rule(&p.check_name("100.101.102.103", 8000)));
-        assert!(infra_rule(&p.check_addr("spark-one", 8000, ip("100.101.102.103"), "r")));
+        assert!(infra_rule(&p.check_addr("gpu-node", 8000, ip("100.101.102.103"), "r")));
         assert!(infra_rule(&p.check_name("192.168.1.50", 2375)));
         assert!(infra_rule(&p.check_name("192.168.1.50", 22)));
-        assert!(infra_rule(&p.check_addr("h510.lan", 22, ip("192.168.1.50"), "r")));
+        assert!(infra_rule(&p.check_addr("boxhost.lan", 22, ip("192.168.1.50"), "r")));
         // Other ports of the model host and other hosts of the tailnet are not infrastructure.
         assert!(p.check_name("100.101.102.103", 22).allowed);
         assert!(p.check_addr("lab.test", 8000, ip("100.101.102.104"), "r").allowed);

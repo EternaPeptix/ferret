@@ -11864,14 +11864,14 @@ mod tests {
         until("idle", || e.rt.session(&id).is_some_and(|s| s.status.phase == Phase::Idle)).await;
         *e.rt.inner.infra.lock().unwrap() = crate::infra::Resolution {
             addrs: vec![ferret_net::InfraAddr {
-                label: "model endpoint spark-one.tail1234.ts.net:8000".into(),
+                label: "model endpoint gpu-node.tail1234.ts.net:8000".into(),
                 addr: "100.101.102.103".parse().unwrap(),
                 port: Some(8000),
             }],
             ..Default::default()
         };
         let err = e.rt.grant_scope(&id, &["100.101.102.103:8000".to_string()], None).await.unwrap_err();
-        assert!(err.contains("deny infrastructure: model endpoint spark-one"), "{err}");
+        assert!(err.contains("deny infrastructure: model endpoint gpu-node"), "{err}");
         // A grant that was recorded before the address was known is inert at the connection.
         let meta = e.rt.inner.st().known.get(&id).unwrap().meta.clone();
         e.rt.inner.st().scope.entry(mission).or_default().push("100.101.102.103:8000".into());
@@ -11974,7 +11974,7 @@ mod tests {
         config.models.clear();
         for (name, url) in [
             ("a", "http://127.0.0.1:9920/v1"),
-            ("b", "https://spark-one.tail1234.ts.net:8000/v1"),
+            ("b", "https://gpu-node.tail1234.ts.net:8000/v1"),
             ("c", "https://api.example.test/v1/"),
             ("d", "http://user:secret@10.0.0.5/v1"),
             ("e", "http://[fd00::5]:8080/v1"),
@@ -11996,7 +11996,7 @@ mod tests {
                 "127.0.0.1:9920",
                 "[fd00::5]:8080",
                 "api.example.test:443",
-                "spark-one.tail1234.ts.net:8000"
+                "gpu-node.tail1234.ts.net:8000"
             ]
             .map(String::from)
         );
@@ -12006,7 +12006,7 @@ mod tests {
         config.boxed.ssh_host = "ferret-box".into();
         assert_eq!(infra_spec(&config).docker_hosts, ["ferret-box"]);
         // An ssh destination is reduced to its host; one that has none does not stop the daemon.
-        for target in ["jeweled@ferret-box", "ssh://jeweled@ferret-box:2222", "ferret-box:22"] {
+        for target in ["op@ferret-box", "ssh://op@ferret-box:2222", "ferret-box:22"] {
             config.boxed.ssh_host = target.into();
             assert_eq!(infra_spec(&config).docker_hosts, ["ferret-box"], "{target}");
         }

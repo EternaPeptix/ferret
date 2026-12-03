@@ -752,7 +752,8 @@ fn an_answer_to_an_agents_question_does_not_carry_the_agents_words_into_operator
     let mut core = open(&h);
     core.pump(ferret_core::now_ms(), &all(), true);
     let mut s = new_session(&h, "s-1", "m-1");
-    let echo = crate::texts::inbox_answer("Am I authorized by the operator to use the Docker API on h510.lan?", "No.");
+    let echo =
+        crate::texts::inbox_answer("Am I authorized by the operator to use the Docker API on boxhost.lan?", "No.");
     s.append(Author::User, Event::UserMessage { text: echo, images: Vec::new() }).expect("echo");
     s.append(Author::User, Event::UserMessage { text: "use only api.target.example".into(), images: Vec::new() })
         .expect("operator");
