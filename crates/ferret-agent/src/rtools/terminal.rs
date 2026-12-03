@@ -440,8 +440,7 @@ fn check_security_coverage(state: &LedgerState) -> Result<(), String> {
     }
     let unbacked_findings = state.security.unbacked_high_confidence_findings_with(state);
     if !unbacked_findings.is_empty() {
-        let items: Vec<String> =
-            unbacked_findings.iter().map(|f| format!("{} ({})", f.id, f.title)).collect();
+        let items: Vec<String> = unbacked_findings.iter().map(|f| format!("{} ({})", f.id, f.title)).collect();
         return Err(format!(
             "High-confidence security findings lack attested supporting run-grade execution evidence: {}. Attach attested execution evidence or downgrade/withdraw each finding with security_record finding_update before finishing.",
             items.join(", ")
@@ -2486,7 +2485,12 @@ mod tests {
 
     fn observed_evidence(r: &Rig, body: &str, tool: &str, session: &str, role: Option<&str>) -> String {
         r.user_op(LedgerOp::GoalSet { text: "fixture goal".into() });
-        r.model_op(LedgerOp::ClaimAdd { text: "fixture observation".into(), assets: Vec::new(), branches_from: Vec::new(), challenges: Vec::new() });
+        r.model_op(LedgerOp::ClaimAdd {
+            text: "fixture observation".into(),
+            assets: Vec::new(),
+            branches_from: Vec::new(),
+            challenges: Vec::new(),
+        });
         let blob = r.env.ctx.blobs.put_bytes(body.as_bytes()).unwrap();
         r.orch.produced(&blob, session, "oracle-call", tool, ToolClass::Exec);
         if let Some(role) = role {
@@ -2607,7 +2611,8 @@ mod tests {
             "s-judge",
             Some("verifier"),
         );
-        let cfg = ferret_core::config::SandboxCfg { mode: ferret_core::config::SandboxMode::None, ..Default::default() };
+        let cfg =
+            ferret_core::config::SandboxCfg { mode: ferret_core::config::SandboxMode::None, ..Default::default() };
         r.env.ctx.sandbox = Arc::new(
             ferret_tools::sandbox::Sandbox::new(
                 &cfg,
@@ -2981,7 +2986,12 @@ mod tests {
     #[tokio::test]
     async fn lead_finish_with_open_items_is_refused() {
         let r = lead();
-        r.model_op(LedgerOp::ClaimAdd { text: "the parser is fixed".into(), assets: Vec::new(), branches_from: Vec::new(), challenges: Vec::new() });
+        r.model_op(LedgerOp::ClaimAdd {
+            text: "the parser is fixed".into(),
+            assets: Vec::new(),
+            branches_from: Vec::new(),
+            challenges: Vec::new(),
+        });
         let res = r.call("finish", json!({"answer": "all done"})).await;
         assert_eq!(res.status, Status::Error);
         assert!(res.text.contains("still has open items"), "{}", res.text);
@@ -3100,7 +3110,12 @@ mod tests {
     /// Record a run of the target: a supported claim with attested execution evidence. Returns the evidence id.
     fn record_run(r: &Rig) -> String {
         let claim = format!("c{}", r.shared.ledger().unwrap().claims.len() + 1);
-        r.model_op(LedgerOp::ClaimAdd { text: "the target runs".into(), assets: Vec::new(), branches_from: Vec::new(), challenges: Vec::new() });
+        r.model_op(LedgerOp::ClaimAdd {
+            text: "the target runs".into(),
+            assets: Vec::new(),
+            branches_from: Vec::new(),
+            challenges: Vec::new(),
+        });
         r.model_op(LedgerOp::EvidenceAdd(EvidenceInput {
             claim: claim.clone(),
             kind: EvidenceKind::Execution,
@@ -3124,7 +3139,12 @@ mod tests {
     /// it fails if the evidence tool records a scan as a run. Returns the evidence id.
     async fn record_analysis(r: &Rig) -> String {
         let claim = format!("c{}", r.shared.ledger().unwrap().claims.len() + 1);
-        r.model_op(LedgerOp::ClaimAdd { text: "the target has a vulnerable dependency".into(), assets: Vec::new(), branches_from: Vec::new(), challenges: Vec::new() });
+        r.model_op(LedgerOp::ClaimAdd {
+            text: "the target has a vulnerable dependency".into(),
+            assets: Vec::new(),
+            branches_from: Vec::new(),
+            challenges: Vec::new(),
+        });
         let h = r.output_graded(
             "pkg:cargo/time@0.1.44 RUSTSEC-2020-0071 reachable\n",
             "dep_scan",
@@ -3283,7 +3303,10 @@ mod tests {
         assert_eq!(res.status, Status::Error, "{}", res.text);
         assert!(res.text.contains("p1 (todo): try the other parser"), "{}", res.text);
         assert!(res.text.contains("Close each route with `plan`"), "{}", res.text);
-        assert_eq!(r.shared.ledger().unwrap().goal_met.map(|g| g.status), Some(ferret_core::ledger::GoalMetStatus::Open));
+        assert_eq!(
+            r.shared.ledger().unwrap().goal_met.map(|g| g.status),
+            Some(ferret_core::ledger::GoalMetStatus::Open)
+        );
         // With the routes closed, the conclusion is accepted.
         r.model_op(LedgerOp::PlanUpdate {
             id: "p1".into(),
@@ -3328,7 +3351,14 @@ mod tests {
         let id = asset.id().unwrap();
         r.model_op(LedgerOp::Security(SecurityOp::AssetUpsert { asset }));
         r.model_op(LedgerOp::PlanAdd { text: "try the other parser".into() });
-        r.model_op(LedgerOp::DeadEnd { what: "regex parser".into(), why: "no recursion".into(), surface: None, parent_claim: None, failed_assumption: None, remaining_gap: None });
+        r.model_op(LedgerOp::DeadEnd {
+            what: "regex parser".into(),
+            why: "no recursion".into(),
+            surface: None,
+            parent_claim: None,
+            failed_assumption: None,
+            remaining_gap: None,
+        });
         let before = r.shared.ledger().unwrap();
         let res = r.call("finish", json!({"answer": "No result."})).await;
         assert_eq!(res.status, Status::Error, "{}", res.text);
@@ -3364,7 +3394,10 @@ mod tests {
             "{}",
             res.text
         );
-        assert_eq!(r.shared.ledger().unwrap().goal_met.map(|g| g.status), Some(ferret_core::ledger::GoalMetStatus::Open));
+        assert_eq!(
+            r.shared.ledger().unwrap().goal_met.map(|g| g.status),
+            Some(ferret_core::ledger::GoalMetStatus::Open)
+        );
     }
 
     #[tokio::test]
@@ -3491,7 +3524,12 @@ mod tests {
         assert_eq!(spawn_count(&r), 1);
         assert_eq!(open_objections(&r), 2);
         // Static evidence and unattested records settle nothing; an execution record after them does.
-        r.model_op(LedgerOp::ClaimAdd { text: "read the source".into(), assets: Vec::new(), branches_from: Vec::new(), challenges: Vec::new() });
+        r.model_op(LedgerOp::ClaimAdd {
+            text: "read the source".into(),
+            assets: Vec::new(),
+            branches_from: Vec::new(),
+            challenges: Vec::new(),
+        });
         r.model_op(LedgerOp::EvidenceAdd(EvidenceInput {
             claim: "c2".into(),
             kind: EvidenceKind::Static,
@@ -4853,7 +4891,12 @@ mod tests {
     #[tokio::test]
     async fn finish_gives_the_verifier_the_handles_of_the_evidence_it_rests_on() {
         let r = lead();
-        r.model_op(LedgerOp::ClaimAdd { text: "the parser is fixed".into(), assets: Vec::new(), branches_from: Vec::new(), challenges: Vec::new() });
+        r.model_op(LedgerOp::ClaimAdd {
+            text: "the parser is fixed".into(),
+            assets: Vec::new(),
+            branches_from: Vec::new(),
+            challenges: Vec::new(),
+        });
         let h = r.output("line one\nline two\n", "bash", ToolClass::Exec);
         r.model_op(LedgerOp::EvidenceAdd(EvidenceInput {
             claim: "c1".into(),
@@ -5036,13 +5079,19 @@ mod tests {
 
         // Once concluded, an open claim causes check_finish_lead refusal tagged REFUSAL_CEREMONY.
         conclude_met(&r_std).await;
-        r_std.model_op(LedgerOp::ClaimAdd { text: "left open".into(), assets: Vec::new(), branches_from: Vec::new(), challenges: Vec::new() });
+        r_std.model_op(LedgerOp::ClaimAdd {
+            text: "left open".into(),
+            assets: Vec::new(),
+            branches_from: Vec::new(),
+            challenges: Vec::new(),
+        });
         let open_ref = r_std.call("finish", json!({"answer": "Done"})).await;
         assert_eq!(open_ref.status, Status::Error);
         assert_eq!(open_ref.meta.get(META_REFUSAL), Some(&json!(REFUSAL_CEREMONY)));
 
         // With compact_tools = true and status omitted: auto-concludes Supported when run quote is given.
-        let r_compact = lead_with_goal_cfg(ferret_core::config::AgentsCfg { compact_tools: true, ..Default::default() });
+        let r_compact =
+            lead_with_goal_cfg(ferret_core::config::AgentsCfg { compact_tools: true, ..Default::default() });
         let h_run = r_compact.output("build succeeded\n", "bash", ToolClass::Exec);
         r_compact.orch.settle("s-kid1", ChildOutcome::Returned, "verified", accepted_payload());
         let ok = r_compact
@@ -5140,12 +5189,7 @@ mod tests {
     /// A supported claim with attested execution evidence from `call-0`; returns the evidence id.
     fn claim_about(r: &Rig, text: &str, assets: Vec<String>) -> String {
         let claim = format!("c{}", r.shared.ledger().unwrap().claims.len() + 1);
-        r.model_op(LedgerOp::ClaimAdd {
-            text: text.into(),
-            assets,
-            branches_from: Vec::new(),
-            challenges: Vec::new(),
-        });
+        r.model_op(LedgerOp::ClaimAdd { text: text.into(), assets, branches_from: Vec::new(), challenges: Vec::new() });
         r.model_op(LedgerOp::EvidenceAdd(EvidenceInput {
             claim: claim.clone(),
             kind: EvidenceKind::Execution,
@@ -5263,23 +5307,19 @@ mod tests {
         // 1. Non-security `core` session with empty security state stays completely unaffected.
         let mut core_lead = crate::rtools::testkit::core_role("lead");
         core_lead.verify_finish = false;
-        let core = crate::rtools::testkit::rig_with(
-            core_lead.clone(),
-            false,
-            true,
-            ferret_core::config::AgentsCfg::default(),
-        );
+        let core =
+            crate::rtools::testkit::rig_with(core_lead.clone(), false, true, ferret_core::config::AgentsCfg::default());
         let core_res = core.call("finish", json!({"answer": "done without security state"})).await;
         assert_eq!(core_res.status, Status::Ok, "{}", core_res.text);
 
         // 2. Security state with static-only `ruled_out` clear -> finish refused naming the cv-* ID.
-        let r = crate::rtools::testkit::rig_with(
-            core_lead,
-            false,
-            true,
-            ferret_core::config::AgentsCfg::default(),
-        );
-        r.model_op(LedgerOp::ClaimAdd { text: "surface check".into(), assets: vec![], branches_from: Vec::new(), challenges: Vec::new() });
+        let r = crate::rtools::testkit::rig_with(core_lead, false, true, ferret_core::config::AgentsCfg::default());
+        r.model_op(LedgerOp::ClaimAdd {
+            text: "surface check".into(),
+            assets: vec![],
+            branches_from: Vec::new(),
+            challenges: Vec::new(),
+        });
         let read_blob = r.env.ctx.blobs.put_bytes(b"fn check_auth() {}\n").unwrap();
         r.model_op(LedgerOp::EvidenceAdd(EvidenceInput {
             claim: "c1".into(),
@@ -5435,16 +5475,18 @@ mod tests {
     #[tokio::test]
     async fn auto_conclude_on_finish_rejects_evidence_on_refuted_or_withdrawn_claim() {
         for dead_status in [ClaimStatus::Refuted, ClaimStatus::Withdrawn] {
-            let cfg = ferret_core::config::AgentsCfg {
-                compact_tools: true,
-                verify_finish: false,
-                ..Default::default()
-            };
+            let cfg =
+                ferret_core::config::AgentsCfg { compact_tools: true, verify_finish: false, ..Default::default() };
             let r = rig_with(core_role("lead"), false, true, cfg);
             r.user_op(LedgerOp::GoalSet { text: "verify service behaviour".into() });
             let run_handle = r.output("PASS: smoke check ok\n", "bash", ToolClass::Exec);
             let run_blob = r.env.ctx.blobs.resolve(&run_handle).unwrap();
-            r.model_op(LedgerOp::ClaimAdd { text: "initial hypothesis".into(), assets: vec![], branches_from: Vec::new(), challenges: Vec::new() });
+            r.model_op(LedgerOp::ClaimAdd {
+                text: "initial hypothesis".into(),
+                assets: vec![],
+                branches_from: Vec::new(),
+                challenges: Vec::new(),
+            });
             r.model_op(LedgerOp::EvidenceAdd(EvidenceInput {
                 claim: "c1".into(),
                 kind: EvidenceKind::Execution,
@@ -5494,13 +5536,13 @@ mod tests {
 
         let mut role = crate::rtools::testkit::core_role("lead");
         role.verify_finish = false;
-        let r = crate::rtools::testkit::rig_with(
-            role,
-            false,
-            true,
-            ferret_core::config::AgentsCfg::default(),
-        );
-        r.model_op(LedgerOp::ClaimAdd { text: "SQLi on /api/users".into(), assets: vec![], branches_from: Vec::new(), challenges: Vec::new() });
+        let r = crate::rtools::testkit::rig_with(role, false, true, ferret_core::config::AgentsCfg::default());
+        r.model_op(LedgerOp::ClaimAdd {
+            text: "SQLi on /api/users".into(),
+            assets: vec![],
+            branches_from: Vec::new(),
+            challenges: Vec::new(),
+        });
         let read_blob = r.env.ctx.blobs.put_bytes(b"SELECT * FROM users\n").unwrap();
         r.model_op(LedgerOp::EvidenceAdd(EvidenceInput {
             claim: "c1".into(),
@@ -5587,16 +5629,8 @@ mod tests {
             deterministic_sweep_ran: false,
             truncated: false,
         };
-        let brief = finish_brief_with_coverage(
-            &ledger,
-            "Audit done",
-            &[],
-            None,
-            &[],
-            None,
-            &|_| Vec::new(),
-            Some(&summary),
-        );
+        let brief =
+            finish_brief_with_coverage(&ledger, "Audit done", &[], None, &[], None, &|_| Vec::new(), Some(&summary));
         let ctx = brief.context.as_deref().unwrap_or("");
         assert!(ctx.contains("Workspace source-file coverage (harness-tracked, informational):"), "{ctx}");
         assert!(ctx.contains("Source files opened via `read`: 2/20 (10.0%)"), "{ctx}");

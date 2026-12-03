@@ -152,11 +152,7 @@ pub fn apply(items: &[Item], host: &str, headers: &mut Vec<(String, Vec<u8>)>, a
 
 /// Attachable items of `items` with every value replaced by `[redacted]` (S5).
 pub fn masked_items(items: &[Item]) -> Vec<Item> {
-    items
-        .iter()
-        .filter(|i| attachable(i))
-        .map(|i| Item { value: REDACTED.to_string(), ..i.clone() })
-        .collect()
+    items.iter().filter(|i| attachable(i)).map(|i| Item { value: REDACTED.to_string(), ..i.clone() }).collect()
 }
 
 /// Like [`apply`], returning `(wire_headers, captured_headers)` where every item ferret itself added is

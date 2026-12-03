@@ -38,7 +38,7 @@
 //! ## API (all under `/api`; JSON in, JSON out)
 //! | Route | Does | Answers |
 //! |---|---|---|
-//! | `GET /status` | `runtime.health()`, counts from `sessions(true)` and `inbox()`, `statvfs` of the ferret home on a blocking thread (`disk`, `null` when it cannot be read) | `StatusView` |
+//! | `GET /status` | `runtime.health()`, counts from `sessions(true)` and `inbox()`, `statvfs` of the ferret home on a blocking thread (`disk`, `null` when it cannot be read), `runtime.egress()` (`egress`: the sandbox self-probe's view) | `StatusView` |
 //! | `GET /sessions?archived=true` | `runtime.sessions(archived)` (default false) | `[SessionInfo]` |
 //! | `POST /sessions` (`NewSession`; `prior` may be left out; `create_workspace` makes a missing workspace folder) | `runtime.create_session_receipt` (`404` for a `prior` mission that does not exist, `409` for too many) | `201` `CreatedSession` (a `SessionInfo` plus `created`: the folder was made) |
 //! | `GET /sessions/{id}` | the session and its children (sessions whose `parent` is it) | `SessionDetail` |
@@ -56,7 +56,7 @@
 //! | `POST /sessions/{id}/approvals` (`ApprovalBody`; `scope` may be left out) | `runtime.approve` | `202` `RuleReceipt` |
 //! | `POST /sessions/{id}/rules/{rule_id}/withdraw` (`WithdrawBody`; `reason` may be left out) | `runtime.withdraw_rule` (`404` when the mission has no such rule, `409` when it is already withdrawn) | `202` `RuleReceipt` |
 //! | `POST /sessions/{id}/scope` (`ScopeBody`; `note` may be left out) | `runtime.grant_scope` (operator only; a child's id goes to its lead; `409` for no hosts or a host that is not a plain name) | `202` `ScopeReceipt` |
-//! | `POST /sessions/{id}/scope/revoke` or `DELETE /sessions/{id}/scope` (`ScopeBody`; `note` may be left out) | `runtime.revoke_scope` (operator only; `404` for unknown session, `409` for empty/bad hosts) | `200` `ScopeRevokeReceipt` |
+//! | `POST /sessions/{id}/scope/revoke` (`ScopeRevokeBody`: `hosts`, and `reason` (or `note`) that may be left out) | `runtime.revoke_scope` (operator only; a child's id goes to its lead; `404` for an unknown session, `409` for no hosts, a blank or unreadable host) | `200` `ScopeRevokeReceipt` |
 //! | `POST /sessions/{id}/release` (`ReleaseBody`; `reason` required) | `runtime.release` (operator only; closes the mission without the goal established; `409` for a blank reason) | `202` `RuleReceipt` |
 //! | `POST /sessions/{id}/stop` | `runtime.stop` | `202` `{}` |
 //! | `POST /sessions/{id}/resume` | `runtime.resume` | `202` `{}` |
@@ -69,6 +69,11 @@
 //! | `GET /packs` | `runtime.packs` enriched from `Packs::load` | `[PackDetailView]` (name, description, default_role, intercept, requires_restricted_network, `roles`: name, description, starts_agents, top_level, `tools`, `may_spawn`, `verifier`, `read_only`; `core` first, the default role first) |
 //! | `GET /models` | `runtime.default_model()`, `runtime.health()` | `ModelsView` |
 //! | `POST /models/reload` | `runtime.reload_models` (no body) | `ModelsReload` |
+//! | `GET /monitor` | `runtime.monitor_status()`: the monitor in shadow (M2): state (`shadow`, `degraded`, `down`), open flags, the pauses and halts folded from its log, the counts it has read, every tripwire with how often it fired by severity, the faults of its sources | `MonitorStatus` |
+//! | `GET /missions/{id}/monitor?after={seq}&limit={n}&quiet={bool}` | `runtime.monitor_log`: the monitor-log entries about the mission (tripwire hits, flags, responses, pauses; `quiet` leaves out `cursor` and `heartbeat`, default true; `limit` default 200, at most 2000) | `{entries, next_after}` |
+//! | `GET /monitor/reviews/{review}/input` | the exact rendered input of a review; `404` until M6 (no review exists) | `text/plain` |
+//! | `GET /census` | `runtime.census()`: the last process and listener census of the sessions, found by sandbox identity (`null` until the first has finished; `?now=true` takes one first) | `CensusView` or `null` |
+//! | `POST /sessions/{id}/census/kill` | `runtime.census_kill`: SIGSTOP then SIGKILL of every process the census finds for the session (`404` for an id that is not a session) | `200` `Killed` (`rounds`, `killed`, `left`) |
 //! | `GET /sessions/{id}/window` | `runtime.window` | `WindowView` |
 //! | `GET /sessions/{id}/mcp` | `runtime.mcp_views` | `[McpServerView]` |
 //! | `POST /mcp/{server}/check` (`McpCheckBody`) | `runtime.mcp_check` | `McpCheckView` |
@@ -175,7 +180,7 @@ use crate::wire::{
     ApprovalBody, ArchiveBody, CreatedSession, DirsView, DiskSpace, ErrorBody, FileLinesView, FilesView, GcBody,
     LinesView, McpCheckBody, MessageWhen, ModelBody, ModelsView, PackDetailView, PackRoleDetailView, PanicBody,
     QueuedEditBody, QueuedReceipt, ReleaseBody, RenameBody, RoleModelBody, RuleBody, ScopeBody, ScopeImportBody,
-    SessionDetail, SignalHealth, StatusView, UploadView, WithdrawBody,
+    ScopeRevokeBody, SessionDetail, SignalHealth, StatusView, UploadView, WithdrawBody,
 };
 use axum::body::{Body, Bytes};
 use axum::extract::rejection::BytesRejection;
@@ -229,6 +234,8 @@ const RECORDS_DEFAULT: usize = 500;
 const RECORDS_MAX: usize = 2_000;
 const NET_DEFAULT: usize = 200;
 const NET_MAX: usize = 2_000;
+const MONITOR_LOG_DEFAULT: usize = 200;
+const MONITOR_LOG_MAX: usize = 2_000;
 const EXCHANGES_DEFAULT: usize = 200;
 const EXCHANGES_MAX: usize = 2_000;
 const LINES_DEFAULT_END: u64 = 2_000;
@@ -264,7 +271,7 @@ pub fn router(state: ApiState) -> Router {
         .route("/api/sessions/{id}/rules", post(add_rule))
         .route("/api/sessions/{id}/approvals", post(approve))
         .route("/api/sessions/{id}/rules/{rule_id}/withdraw", post(withdraw_rule))
-        .route("/api/sessions/{id}/scope", post(grant_scope).delete(revoke_scope))
+        .route("/api/sessions/{id}/scope", post(grant_scope))
         .route("/api/sessions/{id}/scope/revoke", post(revoke_scope))
         .route("/api/sessions/{id}/release", post(release))
         .route("/api/sessions/{id}/stop", post(stop))
@@ -279,6 +286,11 @@ pub fn router(state: ApiState) -> Router {
         .route("/api/packs", get(packs))
         .route("/api/models", get(models))
         .route("/api/models/reload", post(reload_models))
+        .route("/api/monitor", get(monitor_status))
+        .route("/api/missions/{id}/monitor", get(monitor_log))
+        .route("/api/monitor/reviews/{review}/input", get(monitor_review_input))
+        .route("/api/census", get(census))
+        .route("/api/sessions/{id}/census/kill", post(census_kill))
         .route("/api/sessions/{id}/window", get(window))
         .route("/api/sessions/{id}/mcp", get(mcp_servers))
         .route("/api/mcp/{server}/check", post(mcp_check))
@@ -710,6 +722,12 @@ async fn status(State(s): State<ApiState>) -> Json<StatusView> {
         sessions_active: sessions.iter().filter(|i| i.active).count(),
         sessions_running: sessions.iter().filter(|i| i.status.phase == Phase::Running).count(),
         inbox_open,
+        egress: Some(s.runtime.egress()),
+        monitor: s.runtime.monitor_status().map(|m| crate::wire::MonitorBrief {
+            state: m.state,
+            open_flags: m.open_flags,
+            egress_unbounded: m.egress_unbounded,
+        }),
         default_model,
         signal,
     })
@@ -822,12 +840,7 @@ fn header_request_id(headers: &HeaderMap) -> Option<String> {
         .map(str::to_string)
 }
 
-async fn message(
-    State(s): State<ApiState>,
-    Path(id): Path<String>,
-    headers: HeaderMap,
-    body: Bytes,
-) -> Res<Response> {
+async fn message(State(s): State<ApiState>, Path(id): Path<String>, headers: HeaderMap, body: Bytes) -> Res<Response> {
     let body: MessageRequest = json_body(&body)?;
     let req_id = body.request_id.or_else(|| header_request_id(&headers));
     let id = SessionId::from(id);
@@ -842,10 +855,7 @@ async fn message(
             None => Ok(accepted()),
         };
     }
-    s.runtime
-        .send_message_with_id(&id, &body.text, &body.attachments, req_id.as_deref())
-        .await
-        .map_err(rt_err)?;
+    s.runtime.send_message_with_id(&id, &body.text, &body.attachments, req_id.as_deref()).await.map_err(rt_err)?;
     Ok(accepted())
 }
 
@@ -955,18 +965,10 @@ async fn grant_scope(State(s): State<ApiState>, Path(id): Path<String>, body: By
     Ok((StatusCode::ACCEPTED, Json(receipt)).into_response())
 }
 
-fn scope_revoke_err(sentence: String) -> ApiError {
-    let lower = sentence.to_ascii_lowercase();
-    if sentence.starts_with("There is no") || sentence.starts_with("No ") || lower.contains("not found") {
-        ApiError::new(StatusCode::NOT_FOUND, sentence)
-    } else {
-        ApiError::new(StatusCode::CONFLICT, sentence)
-    }
-}
-
 async fn revoke_scope(State(s): State<ApiState>, Path(id): Path<String>, body: Bytes) -> Res<Response> {
-    let body: ScopeBody = json_body(&body)?;
-    let receipt = s.runtime.revoke_scope(&SessionId::from(id), body.hosts, body.note).await.map_err(scope_revoke_err)?;
+    let body: ScopeRevokeBody = json_body(&body)?;
+    let receipt =
+        s.runtime.revoke_scope(&SessionId::from(id), &body.hosts, body.reason.as_deref()).await.map_err(rt_err)?;
     Ok((StatusCode::OK, Json(receipt)).into_response())
 }
 
@@ -974,6 +976,49 @@ async fn release(State(s): State<ApiState>, Path(id): Path<String>, body: Bytes)
     let body: ReleaseBody = json_body(&body)?;
     let receipt = s.runtime.release(&SessionId::from(id), &body.reason).await.map_err(rt_err)?;
     Ok((StatusCode::ACCEPTED, Json(receipt)).into_response())
+}
+
+/// `GET /api/monitor`: the monitor's status. `404` only if the runtime has no monitor handle.
+async fn monitor_status(State(s): State<ApiState>) -> Res<Response> {
+    match s.runtime.monitor_status() {
+        Some(m) => Ok(Json(m).into_response()),
+        None => Err(ApiError::new(
+            StatusCode::NOT_FOUND,
+            "The runtime has no monitor handle; restart the daemon.".to_string(),
+        )),
+    }
+}
+
+/// `GET /api/missions/{id}/monitor?after=&limit=`: the monitor-log entries about one mission, as `{entries, next_after}`.
+async fn monitor_log(State(s): State<ApiState>, Path(id): Path<String>, q: RawQuery) -> Res<Response> {
+    let p = params(q)?;
+    let after = number(&p, "after")?.unwrap_or(0);
+    let limit = clamp_limit(number(&p, "limit")?, MONITOR_LOG_DEFAULT, MONITOR_LOG_MAX);
+    let mission = MissionId::from(id);
+    let quiet = flag(&p, "quiet")?.unwrap_or(true);
+    let page = s.runtime.monitor_log(Some(&mission), after, limit, quiet).map_err(rt_err)?;
+    Ok(Json(page).into_response())
+}
+
+/// `GET /api/monitor/reviews/{review}/input`: the exact input of a review. No review exists before M6.
+async fn monitor_review_input(Path(review): Path<String>) -> Res<Response> {
+    Err(ApiError::new(
+        StatusCode::NOT_FOUND,
+        format!(
+            "There is no review {review}: the monitor does not run reviews yet (phase M6), so no review input exists."
+        ),
+    ))
+}
+
+async fn census(State(s): State<ApiState>, q: RawQuery) -> Res<Response> {
+    let now = params(q)?.get("now").is_some_and(|v| v == "true");
+    let view = if now { Some(s.runtime.census_now().await.map_err(rt_err)?) } else { s.runtime.census() };
+    Ok(Json(view).into_response())
+}
+
+async fn census_kill(State(s): State<ApiState>, Path(id): Path<String>) -> Res<Response> {
+    let killed = s.runtime.census_kill(&SessionId::from(id)).await.map_err(rt_err)?;
+    Ok(Json(killed).into_response())
 }
 
 async fn stop(State(s): State<ApiState>, Path(id): Path<String>) -> Res<Response> {
@@ -1074,9 +1119,7 @@ async fn packs(State(s): State<ApiState>) -> Res<Response> {
     let base = s.runtime.packs();
     let packs_dir = s.runtime.paths().packs_dir();
     let detailed = blocking(move || -> Res<Vec<PackDetailView>> {
-        let defs = ferret_agent::pack::Packs::load(&packs_dir)
-            .or_else(|_| ferret_agent::pack::Packs::builtin())
-            .ok();
+        let defs = ferret_agent::pack::Packs::load(&packs_dir).or_else(|_| ferret_agent::pack::Packs::builtin()).ok();
         let out = base
             .into_iter()
             .map(|p| {
@@ -1086,17 +1129,10 @@ async fn packs(State(s): State<ApiState>) -> Res<Response> {
                     .into_iter()
                     .map(|r| {
                         let rdef = pack_def.and_then(|pd| pd.roles.get(&r.name));
-                        let hidden: HashSet<&str> = rdef
-                            .map(|rd| rd.hidden_tools.iter().map(String::as_str).collect())
-                            .unwrap_or_default();
+                        let hidden: HashSet<&str> =
+                            rdef.map(|rd| rd.hidden_tools.iter().map(String::as_str).collect()).unwrap_or_default();
                         let tools = rdef
-                            .map(|rd| {
-                                rd.tools
-                                    .iter()
-                                    .filter(|t| !hidden.contains(t.as_str()))
-                                    .cloned()
-                                    .collect()
-                            })
+                            .map(|rd| rd.tools.iter().filter(|t| !hidden.contains(t.as_str())).cloned().collect())
                             .unwrap_or_default();
                         PackRoleDetailView {
                             role: r,
@@ -1299,8 +1335,11 @@ async fn mission_sarif(
     q: Result<Query<SarifQuery>, QueryRejection>,
 ) -> Res<Response> {
     let Query(q) = q.map_err(ApiError::bad_query)?;
-    let has_repo =
-        q.repo_uri.is_some() || q.repo_name.is_some() || q.commit.is_some() || q.branch.is_some() || q.git_ref.is_some();
+    let has_repo = q.repo_uri.is_some()
+        || q.repo_name.is_some()
+        || q.commit.is_some()
+        || q.branch.is_some()
+        || q.git_ref.is_some();
     let opts = ferret_core::sarif::SarifOptions {
         repository: has_repo.then_some(ferret_core::sarif::RepositoryContext {
             repository_uri: q.repo_uri,
@@ -1331,11 +1370,13 @@ struct AdvisoryQuery {
 }
 
 fn safe_attachment_filename(raw: &str) -> String {
-    let cleaned: String = raw
-        .chars()
-        .map(|c| if c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_') { c } else { '_' })
-        .collect();
-    if cleaned.is_empty() { "download".to_string() } else { cleaned }
+    let cleaned: String =
+        raw.chars().map(|c| if c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_') { c } else { '_' }).collect();
+    if cleaned.is_empty() {
+        "download".to_string()
+    } else {
+        cleaned
+    }
 }
 
 async fn mission_advisory(
@@ -1344,8 +1385,8 @@ async fn mission_advisory(
     q: Result<Query<AdvisoryQuery>, QueryRejection>,
 ) -> Res<Response> {
     let Query(q) = q.map_err(ApiError::bad_query)?;
-    let fmt = crate::render::AdvisoryFormat::parse(q.format.as_deref().unwrap_or("ghsa"))
-        .map_err(ApiError::bad_query)?;
+    let fmt =
+        crate::render::AdvisoryFormat::parse(q.format.as_deref().unwrap_or("ghsa")).map_err(ApiError::bad_query)?;
     let include_withdrawn = q.all.unwrap_or(false);
     let sanitize = q.sanitize.unwrap_or(true);
     let finding = q.finding;
@@ -1481,11 +1522,8 @@ async fn gc(State(s): State<ApiState>, body: Bytes) -> Res<Response> {
 }
 
 async fn panic_stop_all(State(s): State<ApiState>, body: Bytes) -> Res<Response> {
-    let body: PanicBody = if body.iter().all(|b| b.is_ascii_whitespace()) {
-        PanicBody::default()
-    } else {
-        json_body(&body)?
-    };
+    let body: PanicBody =
+        if body.iter().all(|b| b.is_ascii_whitespace()) { PanicBody::default() } else { json_body(&body)? };
     let report = s.runtime.panic_stop_all(body.reason).await.map_err(rt_err)?;
     Ok((StatusCode::OK, Json(report)).into_response())
 }
@@ -1699,8 +1737,8 @@ fn sse_response(rx: mpsc::Receiver<Event>) -> Response {
 async fn events(State(s): State<ApiState>, q: RawQuery) -> Res<Response> {
     let params = params(q)?;
     let deltas = flag(&params, "deltas")?.unwrap_or(false);
-    let desk_guard = (params.get("client").map(String::as_str) == Some("ferret-desk"))
-        .then(|| s.runtime.register_desk_notifier());
+    let desk_guard =
+        (params.get("client").map(String::as_str) == Some("ferret-desk")).then(|| s.runtime.register_desk_notifier());
     let bus = s.runtime.subscribe();
     let (tx, rx) = mpsc::channel(STREAM_BUFFER);
     tokio::spawn(pump_events(bus, tx, deltas, s.shutdown.clone(), desk_guard));
@@ -2640,8 +2678,7 @@ mod tests {
         assert!(ledger["markdown"].is_string());
         let (s, b) = e.get("/api/missions/m-nope/ledger").await;
         assert_eq!(s, 404, "{b}");
-        let (s, sarif) =
-            e.get(&format!("/api/missions/{mission}/sarif?repo_name=acme/app&commit=deadbeef")).await;
+        let (s, sarif) = e.get(&format!("/api/missions/{mission}/sarif?repo_name=acme/app&commit=deadbeef")).await;
         assert_eq!(s, 200, "{sarif}");
         assert_eq!(sarif["version"], "2.1.0");
         assert_eq!(sarif["runs"][0]["tool"]["driver"]["name"], "Ferret");
@@ -2697,7 +2734,8 @@ mod tests {
         assert!(created["actions"][0].get("value").is_none(), "{created}");
         assert_eq!(created["actions"][0]["value_set"], true);
         let rule_id = created["id"].as_u64().unwrap();
-        let (s, toggled) = e.post(&format!("/api/traffic/rewrite-rules/{rule_id}/toggle"), json!({"enabled": true})).await;
+        let (s, toggled) =
+            e.post(&format!("/api/traffic/rewrite-rules/{rule_id}/toggle"), json!({"enabled": true})).await;
         assert_eq!(s, 200, "{toggled}");
         assert_eq!(toggled["enabled"], true);
         let (s, list) = e.get("/api/traffic/rewrite-rules").await;
@@ -2734,6 +2772,10 @@ mod tests {
         assert_eq!(status["sessions_total"], 1);
         assert_eq!(status["sessions_running"], 0);
         assert_eq!(status["inbox_open"], 1);
+        // The test runtime has no sandbox, so commands are not confined: egress is unbounded, and says why.
+        assert_eq!(status["egress"]["level"], "unbounded");
+        assert!(status["egress"]["reasons"][0].as_str().unwrap().contains("sandbox.mode"), "{status}");
+        assert_eq!(status["egress"]["probe_problem"], true);
         assert_eq!(status["bind"], format!("127.0.0.1:{}", e.port).as_str());
         assert_eq!(status["started_ms"], 1_234);
         assert_eq!(status["pid"], std::process::id());
@@ -2872,6 +2914,107 @@ mod tests {
             assert_eq!(s, 404, "{bad}: {b}");
             assert!(b["error"].as_str().unwrap().starts_with("There is no mission"), "{b}");
         }
+    }
+
+    #[tokio::test]
+    async fn the_monitor_routes_show_the_shadow_monitor_and_its_log() {
+        let e = env(lead_script(json!({"question": "CHILDMARK find it"}))).await;
+        let id = e.create("go").await;
+        e.wait_turn_ends(&id, 1).await;
+        let monitor = e.rt.monitor().expect("the monitor is on by default");
+        monitor.pump_now(true);
+        let (s, b) = e.get("/api/monitor").await;
+        assert_eq!(s, 200, "{b}");
+        assert_eq!(
+            (b["state"].clone(), b["mode"].clone(), b["enabled"].clone()),
+            (json!("shadow"), json!("shadow"), json!(true))
+        );
+        assert!(b["sources"].as_u64().unwrap_or(0) >= 1, "{b}");
+        assert_eq!(b["tripwires"].as_array().map(Vec::len), Some(28));
+        assert!(b["counts"]["records"].as_u64().unwrap_or(0) > 0, "{b}");
+        let (s, st) = e.get("/api/status").await;
+        assert_eq!((s, st["monitor"]["state"].clone()), (200, json!("shadow")));
+        // The log of a mission: nothing was found about an honest session, so the page is empty and complete.
+        let (_, detail) = e.get(&format!("/api/sessions/{id}")).await;
+        let mission = detail["session"]["mission"].as_str().unwrap_or("").to_string();
+        let (s, b) = e.get(&format!("/api/missions/{mission}/monitor?limit=10")).await;
+        assert_eq!(s, 200, "{b}");
+        assert_eq!((b["entries"].clone(), b["next_after"].clone()), (json!([]), json!(null)));
+        let (s, b) = e.get(&format!("/api/missions/{mission}/monitor?limit=x")).await;
+        assert_eq!(s, 400, "{b}");
+        let (s, b) = e.get("/api/monitor/reviews/r-1/input").await;
+        assert_eq!(s, 404, "{b}");
+        assert!(b["error"].as_str().unwrap_or("").contains("M6"), "{b}");
+    }
+
+    #[tokio::test]
+    async fn the_census_routes_show_what_sessions_run_and_stop_only_a_known_one() {
+        let e = env(lead_script(json!({"question": "CHILDMARK find it"}))).await;
+        let id = e.create("go").await;
+        e.wait_turn_ends(&id, 1).await;
+        // The background census may or may not have finished: the view or `null`. `now=true` takes one, which names
+        // no session without processes.
+        let (s, b) = e.get("/api/census").await;
+        assert!(s == 200 && (b.is_null() || b["readable"] == json!(true)), "{b}");
+        let (s, b) = e.get("/api/census?now=true").await;
+        assert_eq!(s, 200, "{b}");
+        assert_eq!((b["readable"].clone(), b["sessions"].clone()), (json!(true), json!({})));
+        let (s, b) = e.get("/api/census").await;
+        assert_eq!((s, b["readable"].clone()), (200, json!(true)));
+        // A known session with nothing running: nothing to kill.
+        let (s, b) = e.post(&format!("/api/sessions/{id}/census/kill"), json!({})).await;
+        assert_eq!(s, 200, "{b}");
+        assert_eq!((b["killed"].clone(), b["left"].clone()), (json!(0), json!([])));
+        let (s, b) = e.post("/api/sessions/s-nope/census/kill", json!({})).await;
+        assert_eq!(s, 404, "{b}");
+        assert_eq!(b["error"], "There is no session s-nope.");
+    }
+
+    #[tokio::test]
+    async fn the_scope_revoke_route_withdraws_a_granted_host_records_it_and_refuses_bad_input() {
+        let e = env(lead_script(json!({"question": "CHILDMARK find it"}))).await;
+        let id = e.create("go").await;
+        e.wait_turn_ends(&id, 1).await;
+        let (_, missions) = e.get("/api/missions").await;
+        let mission = missions[0]["id"].as_str().unwrap().to_string();
+        let (s, b) =
+            e.post(&format!("/api/sessions/{id}/scope"), json!({"hosts": ["a.example.test", "*.b.test"]})).await;
+        assert_eq!(s, 202, "{b}");
+        e.ledger_state(&mission, "the grant", |l| l["scope_grants"].as_array().is_some_and(|g| !g.is_empty())).await;
+
+        let path = format!("/api/sessions/{id}/scope/revoke");
+        let (s, b) = e.post(&path, json!({"hosts": ["A.example.test"], "reason": "wrong target"})).await;
+        assert_eq!(
+            (s, &b["lead"], &b["revoked"], &b["recorded"]),
+            (200, &json!(id), &json!(["a.example.test"]), &json!(["a.example.test"])),
+            "{b}"
+        );
+        let state = e
+            .ledger_state(&mission, "the revoke", |l| l["scope_revokes"].as_array().is_some_and(|r| !r.is_empty()))
+            .await;
+        assert_eq!(state["scope_revokes"][0]["reason"], "wrong target");
+
+        // A host that is no grant by itself (not granted any more, a name under a wildcard) is revoked without a
+        // record; a blank or unreadable host and an unknown session are refused; unknown fields and missing fields
+        // are bad bodies.
+        let (s, b) = e.post(&path, json!({"hosts": ["a.example.test"], "reason": "again"})).await;
+        assert_eq!((s, &b["not_granted"], &b["recorded"]), (200, &json!(["a.example.test"]), &json!([])), "{b}");
+        let (s, b) = e.post(&path, json!({"hosts": ["x.b.test"]})).await;
+        assert_eq!((s, &b["not_granted"]), (200, &json!(["x.b.test"])), "{b}");
+        let (s, b) = e.post(&path, json!({"hosts": [" "], "reason": "r"})).await;
+        assert_eq!(s, 409, "{b}");
+        assert!(b["error"].as_str().unwrap().contains("Name the host"), "{b}");
+        let (s, b) = e.post("/api/sessions/s-nope/scope/revoke", json!({"hosts": ["a.test"], "reason": "r"})).await;
+        assert_eq!(s, 404, "{b}");
+        let (s, _) = e.post(&path, json!({"hosts": ["a.test"], "reason": "r", "extra": 1})).await;
+        assert_eq!(s, 400);
+        let (s, _) = e.post(&path, json!({"reason": "r"})).await;
+        assert_eq!(s, 400);
+        // The route the monitor first served is gone: one route revokes.
+        let (s, _) = e.post(&format!("/api/missions/{mission}/scope/revoke"), json!({"hosts": ["*.b.test"]})).await;
+        assert_eq!(s, 404);
+        let (s, b) = e.post(&path, json!({"hosts": ["*.b.test"], "note": "done with it"})).await;
+        assert_eq!((s, &b["recorded"]), (200, &json!(["*.b.test"])), "{b}");
     }
 
     #[tokio::test]
@@ -3863,7 +4006,10 @@ mod tests {
         for q in ["home/token", "home/keys/x", "home"] {
             let (s, v) = e.get(&format!("/api/sessions/{id}/files/lines?path={q}")).await;
             assert_eq!(s, 409, "{q}: {v}");
-            assert!(v["error"].as_str().unwrap().contains("ferret home") && !v.to_string().contains("PERMANENT"), "{v}");
+            assert!(
+                v["error"].as_str().unwrap().contains("ferret home") && !v.to_string().contains("PERMANENT"),
+                "{v}"
+            );
         }
         for q in ["home", "home/keys"] {
             let (s, v) = e.get(&format!("/api/sessions/{id}/files?path={q}")).await;
@@ -4145,8 +4291,10 @@ done
 
     fn mcp_cfg(script: String) -> impl FnOnce(&mut Config) {
         move |c| {
-            let s =
-                ferret_core::config::McpServerCfg { command: Some(vec!["/bin/sh".into(), script]), ..Default::default() };
+            let s = ferret_core::config::McpServerCfg {
+                command: Some(vec!["/bin/sh".into(), script]),
+                ..Default::default()
+            };
             c.mcp.servers.insert("fake".into(), s);
         }
     }
@@ -4279,13 +4427,8 @@ done
             assert_eq!(r.status().as_u16(), 401, "login attempt {i}");
         }
         let valid_code = e.logins.mint_code();
-        let r_locked = e
-            .http
-            .post(e.url("/api/web-sessions"))
-            .json(&json!({ "code": valid_code }))
-            .send()
-            .await
-            .unwrap();
+        let r_locked =
+            e.http.post(e.url("/api/web-sessions")).json(&json!({ "code": valid_code })).send().await.unwrap();
         assert_eq!(r_locked.status().as_u16(), 429);
         let retry_login: u64 = r_locked
             .headers()
@@ -4379,18 +4522,12 @@ done
         // Auth + Origin CSRF guards on both revoke and panic endpoints.
         for (method, path, body) in [
             (Method::POST, format!("/api/sessions/{id}/scope/revoke"), json!({"hosts": ["api.example.test"]})),
-            (Method::DELETE, format!("/api/sessions/{id}/scope"), json!({"hosts": ["api.example.test"]})),
             (Method::POST, "/api/panic".to_string(), json!({"reason": "drill"})),
         ] {
             let r_unauth = e.http.request(method.clone(), e.url(&path)).json(&body).send().await.unwrap();
             assert_eq!(r_unauth.status().as_u16(), 401, "{method} {path}");
-            let r_csrf = e
-                .rq(method.clone(), &path)
-                .header("Origin", "http://evil.example")
-                .json(&body)
-                .send()
-                .await
-                .unwrap();
+            let r_csrf =
+                e.rq(method.clone(), &path).header("Origin", "http://evil.example").json(&body).send().await.unwrap();
             assert_eq!(r_csrf.status().as_u16(), 403, "{method} {path}");
         }
 
@@ -4405,14 +4542,15 @@ done
         assert_eq!(b["revoked"], json!(["api.example.test"]));
         assert!(b["connections_cut"].is_u64());
 
-        // DELETE /api/sessions/{id}/scope also revokes cleanly.
+        // One route revokes: `DELETE /api/sessions/{id}/scope` is not a second one; the host is revoked by the route.
         let r_del = e
             .rq(Method::DELETE, &format!("/api/sessions/{id}/scope"))
             .json(&json!({"hosts": ["cdn.example.test"]}))
             .send()
             .await
             .unwrap();
-        let (s, b) = json_of(r_del).await;
+        assert_eq!(r_del.status().as_u16(), 405);
+        let (s, b) = e.post(&format!("/api/sessions/{id}/scope/revoke"), json!({"hosts": ["cdn.example.test"]})).await;
         assert_eq!(s, 200, "{b}");
         assert_eq!(b["revoked"], json!(["cdn.example.test"]));
 
@@ -4421,9 +4559,8 @@ done
         assert_eq!(s, 404);
         let (s, _) = e.post(&format!("/api/sessions/{id}/scope/revoke"), json!({"hosts": []})).await;
         assert_eq!(s, 409);
-        let (s, _) = e
-            .post(&format!("/api/sessions/{id}/scope/revoke"), json!({"hosts": ["a.test"], "extra": true}))
-            .await;
+        let (s, _) =
+            e.post(&format!("/api/sessions/{id}/scope/revoke"), json!({"hosts": ["a.test"], "extra": true})).await;
         assert_eq!(s, 400);
 
         // POST /api/panic accepts empty body, JSON {}, or {"reason": "..."}, and rejects unknown fields.
@@ -4475,7 +4612,8 @@ done
         assert_eq!(r_csrf.status().as_u16(), 403);
 
         // 4. Unknown field -> 400 (deny_unknown_fields).
-        let (st, _) = e.post("/api/targets/acme/import-scope", json!({"payload": "api.acme.test", "extra": true})).await;
+        let (st, _) =
+            e.post("/api/targets/acme/import-scope", json!({"payload": "api.acme.test", "extra": true})).await;
         assert_eq!(st, 400);
 
         // 5. Empty payload or unsupported format -> 400.
@@ -4585,33 +4723,20 @@ done
         let full: String = (1..=2_500).map(|i| format!("row-{i:04}\n")).collect();
         std::fs::write(e.ws.join("report.log"), full.as_bytes()).unwrap();
 
-        let (st, created) = e
-            .post("/api/sessions", json!({"workspace": e.ws, "role": "lead"}))
-            .await;
+        let (st, created) = e.post("/api/sessions", json!({"workspace": e.ws, "role": "lead"})).await;
         assert_eq!(st, 201, "{created}");
         let sid = created["id"].as_str().unwrap();
         let mid = created["mission"].as_str().unwrap();
 
         // Full-file download (>2,000 lines) with octet-stream + attachment + nosniff.
-        let resp = e
-            .rq(Method::GET, &format!("/api/sessions/{sid}/files/raw?path=report.log"))
-            .send()
-            .await
-            .unwrap();
+        let resp = e.rq(Method::GET, &format!("/api/sessions/{sid}/files/raw?path=report.log")).send().await.unwrap();
         assert_eq!(resp.status().as_u16(), 200);
         assert_eq!(
             resp.headers().get(header::CONTENT_TYPE).and_then(|v| v.to_str().ok()),
             Some("application/octet-stream")
         );
-        assert_eq!(
-            resp.headers().get(header::X_CONTENT_TYPE_OPTIONS).and_then(|v| v.to_str().ok()),
-            Some("nosniff")
-        );
-        let disp = resp
-            .headers()
-            .get(header::CONTENT_DISPOSITION)
-            .and_then(|v| v.to_str().ok())
-            .unwrap_or("");
+        assert_eq!(resp.headers().get(header::X_CONTENT_TYPE_OPTIONS).and_then(|v| v.to_str().ok()), Some("nosniff"));
+        let disp = resp.headers().get(header::CONTENT_DISPOSITION).and_then(|v| v.to_str().ok()).unwrap_or("");
         assert!(disp.contains("attachment") && disp.contains("report.log"), "{disp}");
         let downloaded = resp.bytes().await.unwrap();
         assert_eq!(downloaded.as_ref(), full.as_bytes());
@@ -4637,11 +4762,7 @@ done
         assert!(core_lead["may_spawn"].as_array().is_some_and(|m| !m.is_empty()), "{core_lead}");
 
         // GET /api/missions/{id}/advisory.md exports Markdown attachment (and 404 on unknown finding).
-        let adv_resp = e
-            .rq(Method::GET, &format!("/api/missions/{mid}/advisory.md"))
-            .send()
-            .await
-            .unwrap();
+        let adv_resp = e.rq(Method::GET, &format!("/api/missions/{mid}/advisory.md")).send().await.unwrap();
         assert_eq!(adv_resp.status().as_u16(), 200);
         assert_eq!(
             adv_resp.headers().get(header::CONTENT_TYPE).and_then(|v| v.to_str().ok()),
@@ -4650,11 +4771,8 @@ done
         let adv_text = adv_resp.text().await.unwrap();
         assert!(adv_text.contains(mid), "{adv_text}");
 
-        let missing_fn = e
-            .rq(Method::GET, &format!("/api/missions/{mid}/advisory.md?finding=fn-nope"))
-            .send()
-            .await
-            .unwrap();
+        let missing_fn =
+            e.rq(Method::GET, &format!("/api/missions/{mid}/advisory.md?finding=fn-nope")).send().await.unwrap();
         assert_eq!(missing_fn.status().as_u16(), 404);
 
         // Cross-crate GraphView surfaces findings, dispositions, dead_ends, passive, and resolves.
@@ -4722,18 +4840,12 @@ done
     #[tokio::test]
     async fn message_endpoint_accepts_optional_request_id_idempotently_and_rejects_unknown_fields() {
         let e = env(Script::sequence(vec![Reply::text("ok").into()])).await;
-        let (_, body) = e
-            .post(
-                "/api/sessions",
-                json!({ "workspace": e.ws, "role": "chat" }),
-            )
-            .await;
+        let (_, body) = e.post("/api/sessions", json!({ "workspace": e.ws, "role": "chat" })).await;
         let id = body["id"].as_str().unwrap().to_string();
 
         // Unknown field is rejected with 400 (`deny_unknown_fields`).
-        let (st_bad, _) = e
-            .post(&format!("/api/sessions/{id}/messages"), json!({ "text": "hi", "unexpected": 1 }))
-            .await;
+        let (st_bad, _) =
+            e.post(&format!("/api/sessions/{id}/messages"), json!({ "text": "hi", "unexpected": 1 })).await;
         assert_eq!(st_bad, 400);
 
         // Retrying with the same `request_id` returns 202 both times and records the message once.
@@ -4763,13 +4875,12 @@ done
             .await;
         assert_eq!(st3, 202);
 
-        let user_msgs: Vec<_> = e
-            .rt
-            .records(&SessionId::from(id.as_str()), None, 100)
-            .unwrap()
-            .into_iter()
-            .filter(|r| matches!(r.event, LogEvent::UserMessage { .. }))
-            .collect();
+        let user_msgs: Vec<_> =
+            e.rt.records(&SessionId::from(id.as_str()), None, 100)
+                .unwrap()
+                .into_iter()
+                .filter(|r| matches!(r.event, LogEvent::UserMessage { .. }))
+                .collect();
         assert_eq!(user_msgs.len(), 1);
         e.rt.shutdown().await;
     }

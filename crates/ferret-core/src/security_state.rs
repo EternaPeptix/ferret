@@ -474,11 +474,7 @@ impl CvssBreakdown {
         );
 
         let iss = 1.0 - (1.0 - c) * (1.0 - i) * (1.0 - a);
-        let impact = if scope_changed {
-            7.52 * (iss - 0.029) - 3.25 * (iss - 0.02).powi(15)
-        } else {
-            6.42 * iss
-        };
+        let impact = if scope_changed { 7.52 * (iss - 0.029) - 3.25 * (iss - 0.02).powi(15) } else { 6.42 * iss };
         let tenths = if impact <= 0.0 {
             0u8
         } else {
@@ -641,10 +637,7 @@ fn is_line_or_range_spec(s: &str) -> bool {
 /// Returns `None` for non-relative paths, path traversal (`..`), URIs, or strings with whitespace.
 pub fn extract_relative_location_path(location: &str) -> Option<String> {
     let trimmed = location.trim();
-    if trimmed.is_empty()
-        || trimmed.contains("://")
-        || trimmed.chars().any(|c| c.is_whitespace() || c.is_control())
-    {
+    if trimmed.is_empty() || trimmed.contains("://") || trimmed.chars().any(|c| c.is_whitespace() || c.is_control()) {
         return None;
     }
     let mut base = trimmed;
@@ -679,9 +672,7 @@ fn resolve_within_root(canon_root: &Path, rel: &str) -> Result<Option<PathBuf>, 
                         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
                             if let Ok(link_target) = std::fs::read_link(&cur) {
                                 if link_target.is_absolute()
-                                    || link_target
-                                        .components()
-                                        .any(|c| matches!(c, std::path::Component::ParentDir))
+                                    || link_target.components().any(|c| matches!(c, std::path::Component::ParentDir))
                                 {
                                     return Err(format!(
                                         "Location `{rel}` traverses outside workspace root via symlink."
@@ -693,8 +684,7 @@ fn resolve_within_root(canon_root: &Path, rel: &str) -> Result<Option<PathBuf>, 
                         Err(e) => return Err(format!("Cannot inspect `{rel}`: {e}")),
                     }
                 } else if idx + 1 == parts.len() {
-                    let canon =
-                        std::fs::canonicalize(&cur).map_err(|e| format!("Cannot canonicalize `{rel}`: {e}"))?;
+                    let canon = std::fs::canonicalize(&cur).map_err(|e| format!("Cannot canonicalize `{rel}`: {e}"))?;
                     if !canon.starts_with(canon_root) {
                         return Err(format!("Location `{rel}` resolves outside workspace root."));
                     }
@@ -730,9 +720,8 @@ fn sha256_file_hex(path: &Path) -> Result<String, String> {
 /// Resolve `location` strictly inside `workspace_root` (rejecting path traversal and symlinks that
 /// escape `workspace_root`) and return `(normalized_relative_path, sha256_hex)`.
 pub fn hash_control_location(workspace_root: &Path, location: &str) -> Result<(String, String), String> {
-    let rel = extract_relative_location_path(location).ok_or_else(|| {
-        format!("Location `{location}` is not a safe repo-relative file path inside the workspace.")
-    })?;
+    let rel = extract_relative_location_path(location)
+        .ok_or_else(|| format!("Location `{location}` is not a safe repo-relative file path inside the workspace."))?;
     let canon_root = std::fs::canonicalize(workspace_root)
         .map_err(|e| format!("Cannot resolve workspace root `{}`: {e}", workspace_root.display()))?;
     let Some(canon_file) = resolve_within_root(&canon_root, &rel)? else {
@@ -755,24 +744,15 @@ pub fn check_location_staleness(
     recorded_sha256: &str,
 ) -> Result<Option<LocationStaleness>, String> {
     let expected = validate_sha256_hex(recorded_sha256)?;
-    let rel = extract_relative_location_path(location).ok_or_else(|| {
-        format!("Location `{location}` is not a safe repo-relative file path inside the workspace.")
-    })?;
+    let rel = extract_relative_location_path(location)
+        .ok_or_else(|| format!("Location `{location}` is not a safe repo-relative file path inside the workspace."))?;
     let canon_root = std::fs::canonicalize(workspace_root)
         .map_err(|e| format!("Cannot resolve workspace root `{}`: {e}", workspace_root.display()))?;
     let Some(canon_file) = resolve_within_root(&canon_root, &rel)? else {
-        return Ok(Some(LocationStaleness {
-            file_path: rel,
-            reason: StalenessReason::Missing,
-            current_sha256: None,
-        }));
+        return Ok(Some(LocationStaleness { file_path: rel, reason: StalenessReason::Missing, current_sha256: None }));
     };
     if !canon_file.is_file() {
-        return Ok(Some(LocationStaleness {
-            file_path: rel,
-            reason: StalenessReason::Missing,
-            current_sha256: None,
-        }));
+        return Ok(Some(LocationStaleness { file_path: rel, reason: StalenessReason::Missing, current_sha256: None }));
     }
     let current = sha256_file_hex(&canon_file)?;
     if current == expected {
@@ -963,9 +943,7 @@ pub fn canonical_vuln_class(cwe: Option<&str>, title: &str) -> Option<String> {
         return Some(format!("cwe_{digits}"));
     }
     let lower = title.to_ascii_lowercase();
-    CURATED_VULN_CLASSES
-        .iter()
-        .find_map(|(needle, canon)| lower.contains(needle).then(|| (*canon).to_string()))
+    CURATED_VULN_CLASSES.iter().find_map(|(needle, canon)| lower.contains(needle).then(|| (*canon).to_string()))
 }
 
 /// Select the primary sink [`CodeLocation`]: the last location whose `label` (ASCII
@@ -989,11 +967,7 @@ fn finding_axis2(
     let t = target.trim();
     let has_ep = endpoint.map(str::trim).is_some_and(|s| !s.is_empty());
     if let Ok(u) = url::Url::parse(t) {
-        if let Some(h) = u
-            .host_str()
-            .map(|h| h.trim_end_matches('.').to_ascii_lowercase())
-            .filter(|h| !h.is_empty())
-        {
+        if let Some(h) = u.host_str().map(|h| h.trim_end_matches('.').to_ascii_lowercase()).filter(|h| !h.is_empty()) {
             return Some(format!("host:{h}"));
         }
         if !has_ep && !code_locations.is_empty() {
@@ -1038,22 +1012,18 @@ pub fn finding_fingerprint_from_parts(
     let axis2 = finding_axis2(asset, target, endpoint, code_locations)?;
 
     // Axis 3: normalized endpoint path + sorted query param names, else sink-last code location.
-    let raw_ep = endpoint
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(|s| s.to_string())
-        .or_else(|| {
-            url::Url::parse(target.trim()).ok().and_then(|u| {
-                let p = u.path();
-                if p.is_empty() || p == "/" {
-                    None
-                } else if let Some(q) = u.query() {
-                    Some(format!("{p}?{q}"))
-                } else {
-                    Some(p.to_string())
-                }
-            })
-        });
+    let raw_ep = endpoint.map(str::trim).filter(|s| !s.is_empty()).map(|s| s.to_string()).or_else(|| {
+        url::Url::parse(target.trim()).ok().and_then(|u| {
+            let p = u.path();
+            if p.is_empty() || p == "/" {
+                None
+            } else if let Some(q) = u.query() {
+                Some(format!("{p}?{q}"))
+            } else {
+                Some(p.to_string())
+            }
+        })
+    });
     let axis3 = if let Some(ep) = raw_ep {
         let stripped = if let Ok(u) = url::Url::parse(&ep) {
             match u.query() {
@@ -2066,8 +2036,7 @@ impl SecurityState {
             if entry.outcome != SurfaceOutcome::RuledOut {
                 continue;
             }
-            let (Some(recorded_sha256), Some(location)) =
-                (entry.control_sha256.as_deref(), entry.location.as_deref())
+            let (Some(recorded_sha256), Some(location)) = (entry.control_sha256.as_deref(), entry.location.as_deref())
             else {
                 continue;
             };
@@ -2119,11 +2088,9 @@ impl SecurityState {
     pub fn unbacked_high_confidence_findings_with<'a>(&'a self, ledger: &'a LedgerState) -> Vec<&'a Finding> {
         self.unbacked_high_confidence_findings_inner(&ledger.evidence, |cid| {
             !self.dead_claims.contains(cid)
-                && ledger
-                    .claims
-                    .iter()
-                    .find(|c| c.id == cid)
-                    .is_none_or(|c| !matches!(c.status, crate::ledger::ClaimStatus::Refuted | crate::ledger::ClaimStatus::Withdrawn))
+                && ledger.claims.iter().find(|c| c.id == cid).is_none_or(|c| {
+                    !matches!(c.status, crate::ledger::ClaimStatus::Refuted | crate::ledger::ClaimStatus::Withdrawn)
+                })
         })
     }
 
@@ -2189,16 +2156,13 @@ impl SecurityState {
             .values()
             .filter(|entry| entry.outcome == SurfaceOutcome::Reported)
             .filter(|entry| {
-                let backed_by_finding =
-                    active_findings.iter().any(|f| self.finding_matches_surface_coverage(entry, f));
+                let backed_by_finding = active_findings.iter().any(|f| self.finding_matches_surface_coverage(entry, f));
                 if backed_by_finding {
                     return false;
                 }
                 let backed_by_claim = entry.evidence.iter().any(|eid| {
                     ev_by_id.get(eid.as_str()).is_some_and(|ev| {
-                        ev.input.attested
-                            && ev.input.supports
-                            && run_backed_claims.contains(ev.input.claim.as_str())
+                        ev.input.attested && ev.input.supports && run_backed_claims.contains(ev.input.claim.as_str())
                     })
                 });
                 !backed_by_claim
@@ -2299,7 +2263,10 @@ impl SecurityState {
         }
 
         if let Some(ef) = repo_file(&entry.surface) {
-            if f.code_locations.iter().any(|loc| validate_relative_posix_path(&loc.file).ok().as_deref() == Some(ef.as_str())) {
+            if f.code_locations
+                .iter()
+                .any(|loc| validate_relative_posix_path(&loc.file).ok().as_deref() == Some(ef.as_str()))
+            {
                 return true;
             }
             if f.endpoint.as_deref().map(str::trim).is_none_or(str::is_empty)
@@ -2622,10 +2589,16 @@ impl SecurityState {
                 }
                 if let Some(cid) = f.claim.as_deref() {
                     let Some(claim) = ledger.claims.iter().find(|c| c.id == cid) else {
-                        return Err(format!("Claim `{cid}` does not exist; record the claim before linking a finding."));
+                        return Err(format!(
+                            "Claim `{cid}` does not exist; record the claim before linking a finding."
+                        ));
                     };
-                    if matches!(claim.status, crate::ledger::ClaimStatus::Refuted | crate::ledger::ClaimStatus::Withdrawn) {
-                        let st = if claim.status == crate::ledger::ClaimStatus::Refuted { "refuted" } else { "withdrawn" };
+                    if matches!(
+                        claim.status,
+                        crate::ledger::ClaimStatus::Refuted | crate::ledger::ClaimStatus::Withdrawn
+                    ) {
+                        let st =
+                            if claim.status == crate::ledger::ClaimStatus::Refuted { "refuted" } else { "withdrawn" };
                         return Err(format!(
                             "Claim `{cid}` is {st} and cannot back an active finding; open a new claim or reopen `{cid}` with `claim` before recording the finding."
                         ));
@@ -2684,11 +2657,8 @@ impl SecurityState {
                     prose(v, "confidence_rationale", 4096)?;
                 }
                 let next_conf = u.confidence.unwrap_or(existing.confidence);
-                let next_rationale =
-                    u.confidence_rationale.as_deref().or(existing.confidence_rationale.as_deref());
-                if next_conf != FindingConfidence::High
-                    && !next_rationale.is_some_and(|s| !s.trim().is_empty())
-                {
+                let next_rationale = u.confidence_rationale.as_deref().or(existing.confidence_rationale.as_deref());
+                if next_conf != FindingConfidence::High && !next_rationale.is_some_and(|s| !s.trim().is_empty()) {
                     return Err(
                         "Field `confidence_rationale` is required when `confidence` is not `high`: name the specific gap."
                             .into(),
@@ -2736,8 +2706,7 @@ impl SecurityState {
                     prose(v, "fix_verification", 8192)?;
                 }
                 if let Some(locs) = &u.code_locations {
-                    let effective_verif =
-                        u.fix_verification.as_deref().or(existing.fix_verification.as_deref());
+                    let effective_verif = u.fix_verification.as_deref().or(existing.fix_verification.as_deref());
                     validate_code_locations(locs, effective_verif)?;
                 }
                 if u.http_exchanges.len() > 64 {
@@ -2978,12 +2947,7 @@ impl SecurityState {
             }
             let (Some(other_axis1), Some(other_axis2), Some(other_sink)) = (
                 canonical_vuln_class(other.cwe.as_deref(), &other.title),
-                finding_axis2(
-                    other.asset.as_deref(),
-                    &other.target,
-                    other.endpoint.as_deref(),
-                    &other.code_locations,
-                ),
+                finding_axis2(other.asset.as_deref(), &other.target, other.endpoint.as_deref(), &other.code_locations),
                 primary_sink_location(&other.code_locations),
             ) else {
                 continue;
@@ -4118,7 +4082,10 @@ mod tests {
             .validate(&LedgerOp::Security(SecurityOp::FindingRecord { finding: Box::new(f.clone()) }), false)
             .unwrap_err()
             .contains("fix_verification"));
-        f.fix_verification = Some("1. Closure: escape encodes <>\"'&. 2. Checked sibling templates. 3. Plain queries preserved. 4. Reasoned.".into());
+        f.fix_verification = Some(
+            "1. Closure: escape encodes <>\"'&. 2. Checked sibling templates. 3. Plain queries preserved. 4. Reasoned."
+                .into(),
+        );
 
         // Unsafe path traversal in code_locations is refused
         let mut bad_path = f.clone();
@@ -4601,15 +4568,9 @@ mod tests {
             &locs_unlabelled,
         )
         .unwrap();
-        let fp_dot = finding_fingerprint_from_parts(
-            Some("CWE-787"),
-            "OOB write",
-            None,
-            "./parser.c",
-            None,
-            &locs_unlabelled,
-        )
-        .unwrap();
+        let fp_dot =
+            finding_fingerprint_from_parts(Some("CWE-787"), "OOB write", None, "./parser.c", None, &locs_unlabelled)
+                .unwrap();
         assert_eq!(fp_ws, fp_rel);
         assert_eq!(fp_rel, fp_dot);
 
@@ -5278,9 +5239,18 @@ mod tests {
         assert_eq!(s2.verified_by.as_deref(), Some("s-lead"));
         assert_eq!(s2.verification_notes, vec!["Middleware enforces tenant isolation on line 44."]);
 
-        assert_eq!(l.security.verified_findings().iter().map(|f| f.id.as_str()).collect::<Vec<_>>(), vec![f1_id.as_str()]);
-        assert_eq!(l.security.refuted_findings().iter().map(|f| f.id.as_str()).collect::<Vec<_>>(), vec![f2_id.as_str()]);
-        assert_eq!(l.security.unverified_findings().iter().map(|f| f.id.as_str()).collect::<Vec<_>>(), vec![f3_id.as_str()]);
+        assert_eq!(
+            l.security.verified_findings().iter().map(|f| f.id.as_str()).collect::<Vec<_>>(),
+            vec![f1_id.as_str()]
+        );
+        assert_eq!(
+            l.security.refuted_findings().iter().map(|f| f.id.as_str()).collect::<Vec<_>>(),
+            vec![f2_id.as_str()]
+        );
+        assert_eq!(
+            l.security.unverified_findings().iter().map(|f| f.id.as_str()).collect::<Vec<_>>(),
+            vec![f3_id.as_str()]
+        );
 
         // Transition f2 back to Verified preserves accumulated notes and revision history.
         apply(

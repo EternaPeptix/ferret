@@ -74,7 +74,9 @@
 //!   with no `turn_start` since; the runtime starts a turn for a session that was waiting. Calls
 //!   `deps.ctx.jobs.resume_from(n)` with the highest job number in the log's `job_registered`
 //!   records, those just appended included (`j7` → 7). Then, unless the session has ended, the model:
-//!   when `deps.model` or `deps.reasoning_replay` differs from the model the log names (`session_start`'s,
+//!   when `deps.model` (its profile, model id or window, and its `lineage` when the log's model has one too: a
+//!   reload that only reclassified the profile is a new model for the monitor) or
+//!   `deps.reasoning_replay` differs from the model the log names (`session_start`'s,
 //!   a fork's from its parent's, then the latest `model_switched`'s), `model_switched{from, to:
 //!   deps.model, reasoning_replay, reason: SWITCH_IDLE}` is appended (it was switched while no task
 //!   ran it, its profile was reloaded meanwhile, or a restart cut a switch short). Last, unless the
@@ -153,6 +155,16 @@
 //!   `shared.ledger_append(true, ScopeGrant{hosts, note})` and append what it queued (failure: warn,
 //!   carry on). Append `harness_note{Approval, texts::scope_granted(hosts, note)}` with author `User`.
 //!   It starts no turn. (The runtime widens the egress policy itself, not the session.)
+//! - `Input::ScopeRevoke{hosts, note, connections_cut}`: the operator revoked `hosts`; the runtime has already
+//!   recorded `ScopeRevoke` in the ledger for each revoked grant the ledger lists, narrowed the egress policy and cut
+//!   the open connections. Append `harness_note{Approval, texts::scope_revoked(hosts, note, connections_cut)}` with
+//!   author `User`. An empty list is ignored. No ledger entry, no turn; it is kept on disk while queued
+//!   (`queue_input`), like `Scope`.
+//! - `Input::PanicStop{reason}`: the operator's kill-switch. An idle session records `harness_note{Approval,
+//!   texts::panic_stopped(reason)}`, then does what `Input::Stop` does (one body): closes its terminals, kills its
+//!   jobs, stops its children and ends a turn that was waiting or yielded (`interrupted`, `turn_end{Stopped}`), closing
+//!   its MCP servers' connections as every `Stopped` end does; a running turn records the note and is cut; an idle
+//!   child records the note and settles stopped.
 //! - `Input::Queued{file, input}`: rename `file` to `{stem}.{seq}.taking`, `seq` being the log's
 //!   next seq; then `input` as above, then delete the renamed file. When `file` is gone it was taken
 //!   already (at the start of `run`), and nothing happens.
@@ -389,7 +401,6 @@ use crate::gate::{self, Yield, YieldCtx};
 use crate::hud::{self, HudChild, HudInput, HudJob, HudMeter};
 use crate::rtools::{build_registry, ChildInfo, Delivery, Effect, FreshStart, ModelCompact, Settlement, Shared};
 use crate::texts;
-use futures_util::FutureExt;
 use ferret_core::admit::AdmitPolicy;
 use ferret_core::compaction::{self, TableInput};
 use ferret_core::config::{AgentsCfg, ContextCfg, Paths, ToolProfile};
@@ -406,9 +417,7 @@ use ferret_core::ledger::{ClaimStatus, LedgerOp, LedgerState, StepStatus};
 use ferret_core::log::{fork_file, Durability, SessionLog};
 use ferret_core::message::Message;
 use ferret_core::prefix::{stable_hash, PrefixCheck, PrefixGuard};
-use ferret_core::security_state::{
-    CoverageDisposition, FindingStatus, SecurityOp, SurfaceOutcome, VerificationStatus,
-};
+use ferret_core::security_state::{CoverageDisposition, FindingStatus, SecurityOp, SurfaceOutcome, VerificationStatus};
 use ferret_core::weave::{hud_message, weave, Weave, Woven};
 use ferret_core::{now_ms, BlobRef};
 use ferret_model::assemble::{Completion, StreamEvent};
@@ -419,6 +428,7 @@ use ferret_tools::files::FileTracker;
 use ferret_tools::jobs::{JobEvent, JobInfo, JobState};
 use ferret_tools::proc::Ended;
 use ferret_tools::{canonical_tool_alias, execute, prepare, refused, Admission, Ran, Registry, ToolCtx};
+use futures_util::FutureExt;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
@@ -509,6 +519,18 @@ pub const SWITCH_OPERATOR: &str = "operator";
 pub const SWITCH_RELOADED: &str = "profile reloaded";
 /// The `reason` of a `model_switched` recorded when the session is opened on another model than its log names.
 pub const SWITCH_IDLE: &str = "changed while the session was idle";
+
+/// Whether two records name the same model for the log: profile, served id and window, and the lineage the
+/// monitor records with it (`ModelRef::lineage`) when both have one. A reload that changes only a profile's
+/// `family` or `alignment` is a new model for the monitor (a relaxed one uptiers the session), so an idle session
+/// records it when it is next opened. A log written before the lineage was recorded has none: that is not a
+/// change.
+fn same_model(a: &ModelRef, b: &ModelRef) -> bool {
+    a.profile == b.profile
+        && a.model == b.model
+        && a.context_window == b.context_window
+        && (a.lineage.is_none() || b.lineage.is_none() || a.lineage == b.lineage)
+}
 
 /// One input of a session's `queued/` directory.
 #[derive(Clone, Serialize, Deserialize)]
@@ -752,27 +774,19 @@ pub fn queue_input_with_id(
         Input::Approval { text, scope } => KeptInput::Approval { text: text.clone(), scope: scope.clone() },
         Input::Withdraw { id, reason } => KeptInput::Withdraw { id: id.clone(), reason: reason.clone() },
         Input::Scope { hosts, note } => KeptInput::Scope { hosts: hosts.clone(), note: note.clone() },
-        Input::ScopeRevoke { hosts, note, connections_cut } => KeptInput::ScopeRevoke {
-            hosts: hosts.clone(),
-            note: note.clone(),
-            connections_cut: *connections_cut,
-        },
+        Input::ScopeRevoke { hosts, note, connections_cut } => {
+            KeptInput::ScopeRevoke { hosts: hosts.clone(), note: note.clone(), connections_cut: *connections_cut }
+        }
         Input::Release { reason } => KeptInput::Release { reason: reason.clone() },
-        Input::User(text) => KeptInput::ImmediateUser {
-            text: text.clone(),
-            images: Vec::new(),
-            request_id: effective_id.clone(),
-        },
-        Input::UserImages { text, images } => KeptInput::ImmediateUser {
-            text: text.clone(),
-            images: images.clone(),
-            request_id: effective_id.clone(),
-        },
-        Input::Answer { item_id, answer } => KeptInput::Answer {
-            item_id: item_id.clone(),
-            answer: answer.clone(),
-            request_id: effective_id.clone(),
-        },
+        Input::User(text) => {
+            KeptInput::ImmediateUser { text: text.clone(), images: Vec::new(), request_id: effective_id.clone() }
+        }
+        Input::UserImages { text, images } => {
+            KeptInput::ImmediateUser { text: text.clone(), images: images.clone(), request_id: effective_id.clone() }
+        }
+        Input::Answer { item_id, answer } => {
+            KeptInput::Answer { item_id: item_id.clone(), answer: answer.clone(), request_id: effective_id.clone() }
+        }
         _ => return Ok(QueuedSteering::Enqueued(input)),
     };
     let _guard = queue_lock();
@@ -1477,9 +1491,7 @@ fn wire_tools(registry: &Registry, deps: &Deps) -> Vec<ToolSpec> {
             let profile_hidden = match tool_profile {
                 ToolProfile::Full => false,
                 ToolProfile::Frontier => FRONTIER_HIDDEN_TOOLS.contains(&name),
-                ToolProfile::Minimal => {
-                    FRONTIER_HIDDEN_TOOLS.contains(&name) || MINIMAL_HIDDEN_TOOLS.contains(&name)
-                }
+                ToolProfile::Minimal => FRONTIER_HIDDEN_TOOLS.contains(&name) || MINIMAL_HIDDEN_TOOLS.contains(&name),
             };
             !compacted && !profile_hidden && !hidden.iter().any(|h| h == name)
         })
@@ -2557,7 +2569,9 @@ Name them when you start a new mission instead."
     /// the shell in, when it is still a directory.
     fn restore_shell_dir(&self) {
         let left = self.own().iter().rev().find_map(|r| match &r.event {
-            Event::ToolResult(t) if t.name == "bash" => t.meta.get(ferret_core::event::META_CWD).and_then(|v| v.as_str()),
+            Event::ToolResult(t) if t.name == "bash" => {
+                t.meta.get(ferret_core::event::META_CWD).and_then(|v| v.as_str())
+            }
             _ => None,
         });
         if let Some(dir) = left.map(std::path::PathBuf::from).filter(|d| d.is_absolute() && d.is_dir()) {
@@ -2616,7 +2630,7 @@ Name them when you start a new mission instead."
     fn record_model(&mut self, reason: &str, always: bool) -> R<()> {
         let to = (self.deps.model.clone(), self.deps.reasoning_replay);
         let Some(from) = self.st.model.clone() else { return Ok(()) };
-        if from == to && !always {
+        if same_model(&from.0, &to.0) && from.1 == to.1 && !always {
             return Ok(());
         }
         let replay_changed = from.1 != to.1;
@@ -3152,8 +3166,9 @@ Name them when you start a new mission instead."
             else {
                 continue;
             };
-            let turn_already_started = taking_seq(&file)
-                .is_some_and(|seq| self.records.iter().any(|r| r.seq > seq && matches!(r.event, Event::TurnStart { .. })));
+            let turn_already_started = taking_seq(&file).is_some_and(|seq| {
+                self.records.iter().any(|r| r.seq > seq && matches!(r.event, Event::TurnStart { .. }))
+            });
             if turn_already_started {
                 continue;
             }
@@ -3213,43 +3228,40 @@ Name them when you start a new mission instead."
                 if let Input::StopAt(epoch) = input {
                     self.deps.control.mark_stop_handled(epoch);
                 }
-                let jobs = !self.running_jobs().await.is_empty();
-                let children = !self.running_children().await.is_empty();
-                self.deps.ctx.capabilities.ptys.close_all().await;
-                self.deps.ctx.jobs.kill_all(self.grace()).await;
-                self.deps.shared.orch.stop_children(&self.deps.shared.session).await;
-                // Stopped stays stopped: what the stop itself causes (a child's settlement, a job's end)
-                // must not wake a session that was waiting, only the operator can. The `interrupted`
-                // record goes with the `Stopped` end, so the next turn's note names this stop.
-                let wakeable = matches!(self.st.last_end, Some(TurnEndReason::Waiting | TurnEndReason::Yielded));
-                if jobs || children || wakeable {
-                    self.append(Author::Harness, Event::Interrupted { reason: texts::REASON_OPERATOR.to_string() })?;
-                }
-                if wakeable {
-                    self.append(Author::Harness, Event::TurnEnd { reason: TurnEndReason::Stopped })?;
-                    self.publish();
-                }
+                self.stop_between_turns().await?;
                 Ok(None)
             }
             Input::PanicStop { reason } => {
                 self.note(Author::User, NoteKind::Approval, texts::panic_stopped(reason.as_deref()))?;
-                let jobs = !self.running_jobs().await.is_empty();
-                let children = !self.running_children().await.is_empty();
-                self.deps.ctx.capabilities.ptys.close_all().await;
-                self.deps.ctx.jobs.kill_all(self.grace()).await;
-                self.deps.shared.orch.stop_children(&self.deps.shared.session).await;
-                let wakeable = matches!(self.st.last_end, Some(TurnEndReason::Waiting | TurnEndReason::Yielded));
-                if jobs || children || wakeable {
-                    self.append(Author::Harness, Event::Interrupted { reason: texts::REASON_OPERATOR.to_string() })?;
-                }
-                if wakeable {
-                    self.append(Author::Harness, Event::TurnEnd { reason: TurnEndReason::Stopped })?;
-                    self.publish();
-                }
+                self.stop_between_turns().await?;
                 Ok(None)
             }
             other => Ok(self.arrival(other).await?.trigger),
         }
+    }
+
+    /// The operator stopped the session between turns (`Input::Stop`, and a panic's `Input::PanicStop` after its note):
+    /// its terminals, jobs and children end, and a turn that was waiting or yielded ends `Stopped`, which leaves no MCP
+    /// server of the session running (TW-20). One body for both, so that they cannot drift apart.
+    async fn stop_between_turns(&mut self) -> R<()> {
+        let jobs = !self.running_jobs().await.is_empty();
+        let children = !self.running_children().await.is_empty();
+        self.deps.ctx.capabilities.ptys.close_all().await;
+        self.deps.ctx.jobs.kill_all(self.grace()).await;
+        self.deps.shared.orch.stop_children(&self.deps.shared.session).await;
+        // Stopped stays stopped: what the stop itself causes (a child's settlement, a job's end)
+        // must not wake a session that was waiting, only the operator can. The `interrupted`
+        // record goes with the `Stopped` end, so the next turn's note names this stop.
+        let wakeable = matches!(self.st.last_end, Some(TurnEndReason::Waiting | TurnEndReason::Yielded));
+        if jobs || children || wakeable {
+            self.append(Author::Harness, Event::Interrupted { reason: texts::REASON_OPERATOR.to_string() })?;
+        }
+        if wakeable {
+            self.append(Author::Harness, Event::TurnEnd { reason: TurnEndReason::Stopped })?;
+            self.publish();
+            self.close_mcp_after(TurnEndReason::Stopped).await;
+        }
+        Ok(())
     }
 
     /// A child that is between turns was stopped, or its inputs closed: end its jobs and children and
@@ -3282,15 +3294,11 @@ Name them when you start a new mission instead."
     }
 
     fn has_ledger_event_before(&self, seq: Seq, entry_n: u64) -> bool {
-        self.records
-            .iter()
-            .any(|r| r.seq < seq && matches!(&r.event, Event::Ledger { n, .. } if *n == entry_n))
+        self.records.iter().any(|r| r.seq < seq && matches!(&r.event, Event::Ledger { n, .. } if *n == entry_n))
     }
 
     fn has_ledger_event_from(&self, seq: Seq, entry_n: u64) -> bool {
-        self.records
-            .iter()
-            .any(|r| r.seq >= seq && matches!(&r.event, Event::Ledger { n, .. } if *n == entry_n))
+        self.records.iter().any(|r| r.seq >= seq && matches!(&r.event, Event::Ledger { n, .. } if *n == entry_n))
     }
 
     fn has_user_note_from(&self, seq: Seq, kind: NoteKind, expected_text: &str) -> bool {
@@ -3305,9 +3313,10 @@ Name them when you start a new mission instead."
         if let Some(open) = self.st.inbox.iter().find(|i| i.item_id == item_id) {
             return Some(open.clone());
         }
-        let resolved_before = self.own().iter().any(|r| {
-            r.seq < seq && matches!(&r.event, Event::InboxResolved { item_id: id, .. } if id == item_id)
-        });
+        let resolved_before = self
+            .own()
+            .iter()
+            .any(|r| r.seq < seq && matches!(&r.event, Event::InboxResolved { item_id: id, .. } if id == item_id));
         if resolved_before {
             return None;
         }
@@ -3387,13 +3396,7 @@ Name them when you start a new mission instead."
         self.operator_op(op)
     }
 
-    async fn recover_taking(
-        &mut self,
-        file: &Path,
-        seq: Seq,
-        jn_before: Option<u64>,
-        kept: KeptInput,
-    ) -> R<Arrival> {
+    async fn recover_taking(&mut self, file: &Path, seq: Seq, jn_before: Option<u64>, kept: KeptInput) -> R<Arrival> {
         let mut out = Arrival::default();
         let rid = kept.request_id().map(str::to_string);
         match kept {
@@ -3510,8 +3513,7 @@ Name them when you start a new mission instead."
                     }
                     let dismissed = answer.trim().is_empty() && !item.blocking;
                     let asked = matches!(item.kind, InboxKind::Question | InboxKind::Blocker);
-                    if let (Some(reference), true, true) =
-                        (&item.reference, asked, self.deps.shared.journal.is_some())
+                    if let (Some(reference), true, true) = (&item.reference, asked, self.deps.shared.journal.is_some())
                     {
                         let ans = if dismissed { texts::DISMISSED_ANSWER.to_string() } else { answer.clone() };
                         let op = LedgerOp::QuestionAnswer { id: reference.clone(), answer: ans };
@@ -3755,7 +3757,12 @@ Name them when you start a new mission instead."
                 self.note(Author::Harness, NoteKind::OpsecAlert, text)?;
             }
             Input::SwitchModel(sw) => self.switch_model(*sw)?,
-            Input::Resume | Input::Compact | Input::Stop | Input::StopAt(_) | Input::Queued { .. } | Input::DrainQueued => {}
+            Input::Resume
+            | Input::Compact
+            | Input::Stop
+            | Input::StopAt(_)
+            | Input::Queued { .. }
+            | Input::DrainQueued => {}
         }
         Ok(out)
     }
@@ -3948,6 +3955,7 @@ Name them when you start a new mission instead."
             Flow::Next => Ok(None),
             Flow::End(reason) => {
                 self.end_turn(reason)?;
+                self.close_mcp_after(reason).await;
                 Ok(None)
             }
             Flow::Settle(d) if self.deps.shared.is_child() => Ok(Some(self.settle(d).await?)),
@@ -3960,7 +3968,19 @@ Name them when you start a new mission instead."
                     ChildOutcome::Failed => TurnEndReason::Error,
                 };
                 self.end_turn(reason)?;
+                self.close_mcp_after(reason).await;
                 Ok(None)
+            }
+        }
+    }
+
+    /// A turn that ended finished or stopped leaves nothing of the session running, its MCP servers included (the
+    /// monitor reads a process of such a session as a survivor, TW-20): their connections close, and the next call
+    /// opens them again (CONTRACTS-MCP M3).
+    async fn close_mcp_after(&self, reason: TurnEndReason) {
+        if matches!(reason, TurnEndReason::Finished | TurnEndReason::Stopped) {
+            if let Some(m) = self.deps.shared.mcp() {
+                m.close().await;
             }
         }
     }
@@ -4026,6 +4046,9 @@ Name them when you start a new mission instead."
         self.deps.control.finish_turn(d.outcome == ChildOutcome::Stopped);
         self.deps.ctx.capabilities.ptys.close_all().await;
         self.deps.ctx.jobs.kill_all(self.grace()).await;
+        if let Some(m) = self.deps.shared.mcp() {
+            m.close().await;
+        }
         self.phase = Phase::Ended;
         self.publish();
         Ok(settlement)
@@ -4328,7 +4351,9 @@ Name them when you start a new mission instead."
                     if t.meta.get(META_DEFERRED_OBSERVATION).and_then(Value::as_bool) == Some(true)
                         && !observed.contains(&t.call_id)
                         && messages.iter().any(|m| {
-                            m.role == ferret_core::message::Role::Tool && m.origin.contains(&r.seq) && m.content == t.text
+                            m.role == ferret_core::message::Role::Tool
+                                && m.origin.contains(&r.seq)
+                                && m.content == t.text
                         }) =>
                 {
                     Some(t.call_id.clone())
@@ -4615,10 +4640,8 @@ Name them when you start a new mission instead."
         if !enabled {
             return None;
         }
-        let elapsed_ms = self.st.clock.as_ref().map_or_else(
-            || now.saturating_sub(self.st.started_ms),
-            |c| c.elapsed(now),
-        );
+        let elapsed_ms =
+            self.st.clock.as_ref().map_or_else(|| now.saturating_sub(self.st.started_ms), |c| c.elapsed(now));
         let total_in = self.st.usage.prompt_tokens;
         let total_cached = self.st.usage.cached_tokens.min(total_in);
         let total_out = self.st.usage.completion_tokens;
@@ -4694,28 +4717,29 @@ Name them when you start a new mission instead."
             .map(|l| crate::rtools::security::sandbox_safe_stale_controls(&self.deps.ctx, &l.security))
             .unwrap_or_default();
         let meter = self.hud_meter(now, context_tokens);
-        let mut text = hud::render(&HudInput {
-            now_ms: now,
-            records: self.own(),
-            ledger: ledger.as_ref(),
-            ledger_skipped,
-            brief: hud::brief_opts(&shared.role.tools),
-            unviewed_min_lines: self.deps.agents.unviewed_min_lines,
-            jobs: &jobs,
-            children: &children,
-            is_child: shared.is_child(),
-            // Counted from where the budget was granted: a root's fresh budget starts at its turn.
-            step: self.st.step.saturating_sub(self.st.budget_step_base),
-            started_ms: self.st.clock.as_ref().map_or(self.st.budget_from_ms.unwrap_or(self.st.started_ms), |c| {
-                now.saturating_sub(c.elapsed(now))
-            }),
-            budget,
-            finish_gated: shared.role.termination == ferret_core::event::Termination::Explicit
-                && shared.role.tools.iter().any(|t| t == "conclude"),
-            solvable: shared.role.solvable,
-            stale_controls: &stale_controls,
-            meter,
-        });
+        let mut text =
+            hud::render(&HudInput {
+                now_ms: now,
+                records: self.own(),
+                ledger: ledger.as_ref(),
+                ledger_skipped,
+                brief: hud::brief_opts(&shared.role.tools),
+                unviewed_min_lines: self.deps.agents.unviewed_min_lines,
+                jobs: &jobs,
+                children: &children,
+                is_child: shared.is_child(),
+                // Counted from where the budget was granted: a root's fresh budget starts at its turn.
+                step: self.st.step.saturating_sub(self.st.budget_step_base),
+                started_ms: self.st.clock.as_ref().map_or(self.st.budget_from_ms.unwrap_or(self.st.started_ms), |c| {
+                    now.saturating_sub(c.elapsed(now))
+                }),
+                budget,
+                finish_gated: shared.role.termination == ferret_core::event::Termination::Explicit
+                    && shared.role.tools.iter().any(|t| t == "conclude"),
+                solvable: shared.role.solvable,
+                stale_controls: &stale_controls,
+                meter,
+            });
         if let Some(activity) = hud::recent_activity(self.own()) {
             text.push_str("\n\n");
             text.push_str(&activity);
@@ -4988,8 +5012,7 @@ Name them when you start a new mission instead."
         }
 
         if has_child_settled {
-            let any_running =
-                self.deps.shared.orch.children(&self.deps.shared.session).await.iter().any(|c| c.running);
+            let any_running = self.deps.shared.orch.children(&self.deps.shared.session).await.iter().any(|c| c.running);
             return !any_running;
         }
 
@@ -5580,7 +5603,11 @@ Name them when you start a new mission instead."
             let resolved = self.registry.resolve(&call.name);
             let tool = resolved.as_ref().map(|(t, _)| t);
             let policy_name = resolved.as_ref().and_then(|(_, canon)| *canon).unwrap_or(call.name.as_str());
-            let class = tool.map(|t| t.spec().class).unwrap_or(ToolClass::State);
+            // The class of what runs (the executor's adaptation of the call), so the log, the exec cap and the monitor
+            // read a call by what it does: `Pty_Exec` runs `pty_exec`, `shell` with an `apply_patch` argv writes.
+            let class = ferret_tools::run_class(&self.registry, &call.name, &call.arguments, self.deps.ctx.cfg.dialect)
+                .or_else(|| tool.map(|t| t.spec().class))
+                .unwrap_or(ToolClass::State);
             let args = serde_json::from_str::<Value>(&call.arguments)
                 .unwrap_or_else(|_| Value::String(call.arguments.clone()));
             self.append(
@@ -5816,6 +5843,24 @@ mod tests {
     use serde_json::json;
     use tokio::sync::mpsc::UnboundedSender;
 
+    /// The log records a reclassified model (a new lineage) as a switch, and a log written before the lineage was
+    /// recorded as none.
+    #[test]
+    fn same_model_compares_the_lineage_when_both_records_have_one() {
+        use ferret_core::lineage::Alignment;
+        let lineage = |a: Alignment| {
+            ferret_core::lineage::resolve("p", &ModelProfile { alignment: Some(a), ..ModelProfile::default() })
+        };
+        let m = |lineage| ModelRef { profile: "p".into(), model: "m".into(), context_window: 10, lineage };
+        let stock = m(Some(lineage(Alignment::Stock)));
+        assert!(same_model(&stock, &stock.clone()));
+        assert!(same_model(&m(None), &stock), "an old log has no lineage: no change");
+        assert!(same_model(&stock, &m(None)));
+        assert!(!same_model(&stock, &m(Some(lineage(Alignment::Relaxed)))), "reclassified");
+        let wider = ModelRef { context_window: 20, ..stock.clone() };
+        assert!(!same_model(&stock, &wider));
+    }
+
     include!("continuation_tests.rs");
 
     // ---- rig ---------------------------------------------------------------------------------
@@ -5953,7 +5998,12 @@ mod tests {
                 priority: Priority::Lead,
                 context_window: self.window,
                 // As `start` records it, so opening a log it wrote records no switch.
-                model: ModelRef { profile: "mock".into(), model: "mock".into(), context_window: 1_000_000 },
+                model: ModelRef {
+                    profile: "mock".into(),
+                    model: "mock".into(),
+                    context_window: 1_000_000,
+                    lineage: None,
+                },
                 reasoning_replay: ReasoningReplay::All,
                 shared: self.shared.clone(),
                 ctx: self.ctx.clone(),
@@ -5972,7 +6022,12 @@ mod tests {
                 pack: "core".into(),
                 role: self.role.clone(),
                 termination: self.shared.role.termination,
-                model: ModelRef { profile: "mock".into(), model: "mock".into(), context_window: 1_000_000 },
+                model: ModelRef {
+                    profile: "mock".into(),
+                    model: "mock".into(),
+                    context_window: 1_000_000,
+                    lineage: None,
+                },
                 reasoning_replay: ReasoningReplay::All,
                 system_prompt: "You are a test agent.".into(),
                 tools: Vec::new(),
@@ -9522,8 +9577,9 @@ mod tests {
             let mut fx = Fx::new("chat", false, false, script).await;
             fx.ctx.cfg = Arc::new(ferret_core::config::ToolsCfg { speculate, ..(*fx.ctx.cfg).clone() });
             fx.window = Some(window);
-            // Keep size-triggered compaction above the tool-schema + single-result footprint so step 2 runs.
-            fx.context.compact_at_tokens = 12_000;
+            // Not a compaction test: with the role's whole tool list in the prompt (the box tools too), 40% of a
+            // 16k window is reached after one output, and the compaction request would take the scripted reply.
+            fx.context.compact_at_tokens = window / 5 * 4;
             let mut session = fx.create();
             session.registry.add(Arc::new(EchoViewChars));
             // The session is configured with the global bound; the call gets the window's.
@@ -9552,8 +9608,8 @@ mod tests {
         ]);
         let mut fx = Fx::new("chat", false, false, script).await;
         fx.window = Some(window);
-        // Keep size-triggered compaction above the tool-schema + single-result footprint so step 2 runs.
-        fx.context.compact_at_tokens = 12_000;
+        // Not a compaction test (see `a_call_is_admitted_with_the_policy_of_the_sessions_window`).
+        fx.context.compact_at_tokens = window / 5 * 4;
         let line = format!("{{\"k\":\"{}\"}}", "v".repeat(240));
         let text: String = (0..2_000).map(|_| format!("{line}\n")).collect();
         std::fs::write(fx.ctx.workspace.join("big.jsonl"), &text).unwrap();
@@ -9725,6 +9781,58 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_call_is_recorded_with_the_class_of_the_tool_it_runs() {
+        let mut fx = Fx::new("lead", false, true, seq(vec![])).await;
+        let mut session = fx.create();
+        let token = CancellationToken::new();
+        let early = Early::new(
+            false,
+            session.registry.clone(),
+            session.deps.ctx.clone(),
+            &token,
+            HashSet::new(),
+            session.early_counts.clone(),
+        );
+        let specs = session.woven().weave.tools;
+        let req = |id: &str, name: &str, args: Value| ToolCallRequest {
+            call_id: CallId::from(id),
+            name: name.into(),
+            arguments: args.to_string(),
+            complete: true,
+        };
+        let patch = "*** Begin Patch\n*** Add File: notes.txt\n+hello\n*** End Patch";
+        let calls = vec![
+            // Folded to `out_read`, which the alias table does not name.
+            req("c1", "Out-Read", json!({"handle": "out:nothing"})),
+            // The alias is `bash`; the call writes a file.
+            req("c2", "shell", json!({"command": ["apply_patch", patch]})),
+            // The alias is `edit`; the call reads.
+            req("c3", "text_editor", json!({"command": "view", "path": "notes.txt"})),
+            req("c4", "bash", json!({"command": "true"})),
+        ];
+        session.run_calls("req", &calls, &specs, early).await.unwrap();
+        let recorded: Vec<(String, ToolClass)> = session
+            .records()
+            .iter()
+            .filter_map(|r| match &r.event {
+                Event::ToolCall(c) => Some((c.name.clone(), c.class)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            recorded,
+            vec![
+                ("Out-Read".to_string(), ToolClass::Read),
+                ("shell".to_string(), ToolClass::Write),
+                ("text_editor".to_string(), ToolClass::Read),
+                ("bash".to_string(), ToolClass::Exec),
+            ],
+            "the name as sent, the class of what ran"
+        );
+        assert!(fx.ctx.workspace.join("notes.txt").exists(), "the patch was applied");
+    }
+
+    #[tokio::test]
     async fn role_exec_cap_survives_reopen_and_flag_alert_is_advisory() {
         let mut role = core_role("chat");
         role.max_exec_calls = Some(1);
@@ -9766,7 +9874,7 @@ mod tests {
             client: Arc::new(ModelClient::new("other", fx.profile.clone(), &fx.paths.model_keys_dir()).unwrap()),
             limiter: Arc::new(Limiter::new(4)),
             context_window: fx.window,
-            model: ModelRef { profile: "other".into(), model: "mock".into(), context_window: 1_000_000 },
+            model: ModelRef { profile: "other".into(), model: "mock".into(), context_window: 1_000_000, lineage: None },
             reasoning_replay: ReasoningReplay::None,
             reason: SWITCH_OPERATOR.into(),
             settings_changed: false,
@@ -10319,11 +10427,7 @@ mod tests {
                 _ => Reply::tool("finish", r#"{"answer":"done after fold"}"#).into(),
             }
         });
-        let agents = AgentsCfg {
-            verify_finish: false,
-            lead_fold_every_settlements: 2,
-            ..AgentsCfg::default()
-        };
+        let agents = AgentsCfg { verify_finish: false, lead_fold_every_settlements: 2, ..AgentsCfg::default() };
         let mut role_def = core_role("lead");
         role_def.tools.retain(|t| t != "conclude" && t != "request_scope");
         let mut fx = Fx::build_with(role_def, "lead", false, true, agents, script).await;
@@ -10410,10 +10514,8 @@ mod tests {
         let mut role_def = core_role("lead");
         role_def.tools.retain(|t| t != "conclude" && t != "request_scope");
         let agents_off = AgentsCfg { verify_finish: false, lead_fold_every_settlements: 0, ..AgentsCfg::default() };
-        let script_off = seq(vec![
-            Reply::tool("wait", "{}").into(),
-            Reply::tool("finish", r#"{"answer":"done"}"#).into(),
-        ]);
+        let script_off =
+            seq(vec![Reply::tool("wait", "{}").into(), Reply::tool("finish", r#"{"answer":"done"}"#).into()]);
         let mut fx = Fx::build_with(role_def, "lead", false, true, agents_off, script_off).await;
         fx.context = ctx(400_000);
         fx.orch.running_child("s-kid1", "worker");
@@ -10642,12 +10744,7 @@ mod tests {
         //   2. AfterJournalAppend  (Window a: journal.jsonl fsynced, before Event::Ledger in log.jsonl)
         //   3. AfterLedgerEvent    (Window b: Event::Ledger at seq in log.jsonl, before companion note / message)
         //   4. AfterCompanionRecord (both stores written, before .taking unlink)
-        for cut in [
-            CrashCut::TakingRename,
-            CrashCut::JournalAppend,
-            CrashCut::LedgerEvent,
-            CrashCut::CompanionRecord,
-        ] {
+        for cut in [CrashCut::TakingRename, CrashCut::JournalAppend, CrashCut::LedgerEvent, CrashCut::CompanionRecord] {
             // --- Request kind 1 & 2: Constraint + Approval two-store reconciliation ---
             let mut fx = Fx::new("lead", false, true, seq(vec![])).await;
             let mut session = fx.create();
@@ -10687,7 +10784,11 @@ mod tests {
             let log_records = ferret_core::log::read_records(&fx.paths.session_log(&id)).unwrap().records;
             let ledger_events = log_records.iter().filter(|r| matches!(r.event, Event::Ledger { .. })).count();
             assert_eq!(ledger_events, 2, "{cut:?}: expected 2 Event::Ledger records in log.jsonl");
-            assert_eq!(notes(&log_records, NoteKind::Constraint).len(), 1, "{cut:?}: missing or duplicate Constraint note");
+            assert_eq!(
+                notes(&log_records, NoteKind::Constraint).len(),
+                1,
+                "{cut:?}: missing or duplicate Constraint note"
+            );
             assert!(
                 notes(&log_records, NoteKind::Constraint)[0].contains("k1"),
                 "{cut:?}: Constraint note must carry journal id k1: {:?}",
@@ -10714,7 +10815,10 @@ mod tests {
             ));
 
             let reopened_u = Session::open(fx_u.deps()).unwrap();
-            assert!(reopened_u.has_recovered_turn(), "{cut:?}: unstarted immediate user message must flag recovered turn");
+            assert!(
+                reopened_u.has_recovered_turn(),
+                "{cut:?}: unstarted immediate user message must flag recovered turn"
+            );
             let (tx_u, task_u) = spawn_run(reopened_u);
             wait_until(&fx_u.sink, "recovered user turn completes", |rs| count(rs, "turn_end") >= 1).await;
             finish_task(tx_u, task_u).await;
@@ -10784,11 +10888,7 @@ mod tests {
             let a_state = fx_a.shared.ledger().unwrap();
             assert_eq!(a_state.questions[0].answer.as_deref(), Some("staging"), "{cut:?}");
             let a_log = ferret_core::log::read_records(&fx_a.paths.session_log(&id)).unwrap().records;
-            assert_eq!(
-                a_log.iter().filter(|r| matches!(r.event, Event::InboxResolved { .. })).count(),
-                1,
-                "{cut:?}"
-            );
+            assert_eq!(a_log.iter().filter(|r| matches!(r.event, Event::InboxResolved { .. })).count(), 1, "{cut:?}");
             assert_eq!(user_texts(&a_log).len(), 1, "{cut:?}: answer UserMessage must be logged once");
         }
     }
@@ -10871,7 +10971,9 @@ mod tests {
             false,
             false,
             Script::sequence(vec![
-                Reply::tool("read", r#"{"path":"a.txt"}"#).into(),
+                // The delay keeps step 1 in flight long enough for the poll below to see exactly
+                // one model request; without it, step 2 can start between two polls.
+                Reply::tool("read", r#"{"path":"a.txt"}"#).with_delay_ms(400).into(),
                 Reply::text("switched to offline static inspection").into(),
             ]),
         )
@@ -10901,11 +11003,8 @@ mod tests {
         let rs = fx.sink.records();
         assert_eq!(count(&rs, "cache_break"), 0, "OpsecAlert must never break the cached prompt prefix");
         assert_eq!(notes(&rs, NoteKind::OpsecAlert).len(), 1);
-        let alert_seq = rs
-            .iter()
-            .find(|r| matches!(r.event, Event::HarnessNote { note: NoteKind::OpsecAlert, .. }))
-            .unwrap()
-            .seq;
+        let alert_seq =
+            rs.iter().find(|r| matches!(r.event, Event::HarnessNote { note: NoteKind::OpsecAlert, .. })).unwrap().seq;
         let second_reply_seq = rs
             .iter()
             .find(|r| matches!(&r.event, Event::ModelResponse(m) if m.text.contains("offline static")))
@@ -10929,9 +11028,7 @@ mod tests {
 
     #[test]
     fn boundary_compaction_helper_classifies_ledger_security_and_batch_boundaries() {
-        use ferret_core::security_state::{
-            AssetInput, AssetKind, FindingConfidence, FindingInput, FindingUpdateInput,
-        };
+        use ferret_core::security_state::{AssetInput, AssetKind, FindingConfidence, FindingInput, FindingUpdateInput};
 
         // Plan step transitions: only Done / Dropped are boundaries.
         assert!(is_boundary_ledger_op(&LedgerOp::PlanUpdate {
@@ -10963,11 +11060,7 @@ mod tests {
 
         // Claim transitions: Supported / Refuted / Withdrawn are boundaries; Open / ClaimAdd are not.
         for status in [ClaimStatus::Supported, ClaimStatus::Refuted, ClaimStatus::Withdrawn] {
-            assert!(is_boundary_ledger_op(&LedgerOp::ClaimUpdate {
-                id: "c1".into(),
-                status,
-                note: "settled".into(),
-            }));
+            assert!(is_boundary_ledger_op(&LedgerOp::ClaimUpdate { id: "c1".into(), status, note: "settled".into() }));
         }
         assert!(!is_boundary_ledger_op(&LedgerOp::ClaimUpdate {
             id: "c1".into(),
@@ -11265,8 +11358,8 @@ mod tests {
             Some("## Goal\nBOUNDARY_NOTE"),
         );
         let agents = AgentsCfg { verify_finish: false, ..AgentsCfg::default() };
-        let mut fx = Fx::build_with(lead_role_without_conclude(), "lead", false, true, agents.clone(), script_disabled)
-            .await;
+        let mut fx =
+            Fx::build_with(lead_role_without_conclude(), "lead", false, true, agents.clone(), script_disabled).await;
         fx.context = ContextCfg { compact_at_tokens: 20_000, boundary_compact_pct: 0, ..ContextCfg::default() };
         let session = fx.create();
         run_with(session, vec![user("do tasks")]).await;
@@ -11286,8 +11379,7 @@ mod tests {
             ],
             Some("## Goal\nBOUNDARY_NOTE"),
         );
-        let mut fx2 =
-            Fx::build_with(lead_role_without_conclude(), "lead", false, true, agents, script_below).await;
+        let mut fx2 = Fx::build_with(lead_role_without_conclude(), "lead", false, true, agents, script_below).await;
         fx2.context = ctx(20_000); // default boundary_compact_pct == 75 -> soft zone [15_000, 20_000)
         assert_eq!(fx2.context.boundary_compact_pct, 75);
         let session2 = fx2.create();
@@ -11318,8 +11410,7 @@ mod tests {
             Some("## Goal\nBOUNDARY_NOTE_PLAN_DONE"),
         );
         let agents = AgentsCfg { verify_finish: false, ..AgentsCfg::default() };
-        let mut fx =
-            Fx::build_with(lead_role_without_conclude(), "lead", false, true, agents, script).await;
+        let mut fx = Fx::build_with(lead_role_without_conclude(), "lead", false, true, agents, script).await;
         fx.context = ctx(20_000);
         let session = fx.create();
         run_with(session, vec![user("execute plan")]).await;
@@ -11459,8 +11550,7 @@ mod tests {
             }
         });
         let agents = AgentsCfg { verify_finish: false, lead_fold_every_settlements: 0, ..AgentsCfg::default() };
-        let mut fx =
-            Fx::build_with(lead_role_without_conclude(), "lead", false, true, agents, script).await;
+        let mut fx = Fx::build_with(lead_role_without_conclude(), "lead", false, true, agents, script).await;
         fx.context = ctx(20_000);
         fx.orch.running_child("s-kid1", "worker");
         fx.orch.running_child("s-kid2", "worker");
@@ -11522,8 +11612,7 @@ mod tests {
             Some("## Goal\nHARD_BACKSTOP_NOTE"),
         );
         let agents = AgentsCfg { verify_finish: false, ..AgentsCfg::default() };
-        let mut fx =
-            Fx::build_with(lead_role_without_conclude(), "lead", false, true, agents, script).await;
+        let mut fx = Fx::build_with(lead_role_without_conclude(), "lead", false, true, agents, script).await;
         fx.context = ctx(20_000);
         let session = fx.create();
         run_with(session, vec![user("run commands")]).await;
@@ -11555,20 +11644,14 @@ mod tests {
         run_with(session, vec![user("list files")]).await;
 
         let req0 = &fx.server.requests()[0];
-        let names: Vec<&str> = req0["tools"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .filter_map(|t| t["function"]["name"].as_str())
-            .collect();
-        assert!(names.contains(&"bash") && names.contains(&"read") && names.contains(&"write") && names.contains(&"edit"), "{names:?}");
+        let names: Vec<&str> =
+            req0["tools"].as_array().unwrap().iter().filter_map(|t| t["function"]["name"].as_str()).collect();
+        assert!(
+            names.contains(&"bash") && names.contains(&"read") && names.contains(&"write") && names.contains(&"edit"),
+            "{names:?}"
+        );
         assert!(!names.contains(&"glob") && !names.contains(&"grep") && !names.contains(&"web_fetch"), "{names:?}");
-        let bash_tool = req0["tools"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .find(|t| t["function"]["name"] == "bash")
-            .unwrap();
+        let bash_tool = req0["tools"].as_array().unwrap().iter().find(|t| t["function"]["name"] == "bash").unwrap();
         assert!(bash_tool["function"]["parameters"]["properties"].get("timeout_s").is_some(), "{bash_tool}");
         assert!(bash_tool["function"]["parameters"]["properties"].get("timeout").is_none(), "{bash_tool}");
 
@@ -11594,14 +11677,16 @@ mod tests {
         let session_min = fx_min.create();
         run_with(session_min, vec![user("go")]).await;
         let min_reqs = fx_min.server.requests();
-        let min_names: Vec<&str> = min_reqs[0]["tools"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .filter_map(|t| t["function"]["name"].as_str())
-            .collect();
-        assert!(min_names.contains(&"bash") && min_names.contains(&"read") && min_names.contains(&"finish"), "{min_names:?}");
-        assert!(!min_names.contains(&"write") && !min_names.contains(&"edit") && !min_names.contains(&"glob"), "{min_names:?}");
+        let min_names: Vec<&str> =
+            min_reqs[0]["tools"].as_array().unwrap().iter().filter_map(|t| t["function"]["name"].as_str()).collect();
+        assert!(
+            min_names.contains(&"bash") && min_names.contains(&"read") && min_names.contains(&"finish"),
+            "{min_names:?}"
+        );
+        assert!(
+            !min_names.contains(&"write") && !min_names.contains(&"edit") && !min_names.contains(&"glob"),
+            "{min_names:?}"
+        );
     }
 
     #[tokio::test]
@@ -11618,10 +11703,8 @@ mod tests {
                     // Extract the out:<handle> from the previous tool result to cite & pin it.
                     let all = body.to_string();
                     let pos = all.find("out:").expect("out handle");
-                    let handle: String = all[pos..]
-                        .chars()
-                        .take_while(|c| *c == ':' || c.is_ascii_alphanumeric())
-                        .collect();
+                    let handle: String =
+                        all[pos..].chars().take_while(|c| *c == ':' || c.is_ascii_alphanumeric()).collect();
                     let args = json!({
                         "note": format!("Established proof in {handle}; fabricated key out:deadbeefcafebabe must drop."),
                         "pin": [handle],

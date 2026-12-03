@@ -423,10 +423,8 @@ fn read_all(running: &Running, limit: u64) -> Result<(Vec<u8>, Option<String>), 
 
 fn is_proxy_env_key(key: &str) -> bool {
     let upper = key.to_ascii_uppercase();
-    matches!(
-        upper.as_str(),
-        "HTTP_PROXY" | "HTTPS_PROXY" | "ALL_PROXY" | "NO_PROXY" | "FTP_PROXY" | "SOCKS_PROXY"
-    ) || upper.starts_with("FERRET_PROXY")
+    matches!(upper.as_str(), "HTTP_PROXY" | "HTTPS_PROXY" | "ALL_PROXY" | "NO_PROXY" | "FTP_PROXY" | "SOCKS_PROXY")
+        || upper.starts_with("FERRET_PROXY")
 }
 
 /// The script's environment: the sandbox's view of ours, plus what the session adds.
@@ -1259,7 +1257,18 @@ async fn run_command_in_shell(
             };
             let mut facts = vec![format!("the command's own status after it was stopped: {}", ended.outcome())];
             facts.extend(note);
-            finish(Finish { ctx, status, outcome, ended: &ended, output, elapsed, facts, job: None, sandboxed, offline })
+            finish(Finish {
+                ctx,
+                status,
+                outcome,
+                ended: &ended,
+                output,
+                elapsed,
+                facts,
+                job: None,
+                sandboxed,
+                offline,
+            })
         }
         WaitEnd::TooMuchMemory { measured_bytes, limit_bytes } => {
             let ended = running.terminate_within(grace, limit).await;
@@ -1561,9 +1570,8 @@ mod tests {
 
         // An intentional background job (`background: true`) whose leader exits while a child runs
         // MUST NOT be reaped — it continues as a normal jobs.rs job and settles with the leader's status.
-        let r = e
-            .call("bash", json!({"command": "echo leader; (sleep 1; echo late) & exit 3", "background": true}))
-            .await;
+        let r =
+            e.call("bash", json!({"command": "echo leader; (sleep 1; echo late) & exit 3", "background": true})).await;
         assert_eq!(r.status, ToolStatus::Ok, "{}", r.text);
         assert_eq!(r.meta.get(META_JOB), Some(&json!("j2")));
         assert!(r.meta.get(crate::META_STRAY_REAPED).is_none());
@@ -2265,10 +2273,17 @@ mod tests {
 
         // Verify a hostile module planted in CWD does not shadow Python stdlib when running `python3 -c`.
         if std::path::Path::new("/usr/bin/python3").exists() {
+            // `PYTHONSAFEPATH` is read by Python 3.11 and later; an older `python3` (the 3.9 of macOS's command line
+            // tools) ignores it, so only the bytecode half can be checked with one.
+            let version =
+                e.call("bash", json!({"command": "python3 -c 'import sys; print(sys.version_info >= (3, 11))'"})).await;
+            let reads_safepath = e.stored(&version).trim() == "True";
             std::fs::write(e.ctx.workspace.join("json.py"), "raise RuntimeError('SHADOWED')").expect("write");
             let py = e.call("bash", json!({"command": "python3 -c 'import json; print(json.dumps(1))'"})).await;
-            assert_eq!(py.status, ToolStatus::Ok, "{}", py.text);
-            assert_eq!(e.stored(&py).trim(), "1");
+            if reads_safepath {
+                assert_eq!(py.status, ToolStatus::Ok, "{}", py.text);
+                assert_eq!(e.stored(&py).trim(), "1");
+            }
             assert!(!e.ctx.workspace.join("__pycache__").exists(), "bytecode cache must not be written");
         }
     }
@@ -2283,9 +2298,7 @@ mod tests {
 
         // Offensive pack (`command_guard = true`) blocks ArtexPot patterns and sets META_OPSEC_GUARD.
         e.ctx.capabilities = std::sync::Arc::new(crate::capabilities::SessionTools::new(true, 2));
-        let blocked = e
-            .call("bash", json!({"command": "python3 -c 'import pickle; pickle.loads(b\"x\")'"}))
-            .await;
+        let blocked = e.call("bash", json!({"command": "python3 -c 'import pickle; pickle.loads(b\"x\")'"})).await;
         assert_eq!(blocked.status, ToolStatus::Denied, "{}", blocked.text);
         assert_eq!(blocked.meta.get(crate::META_OPSEC_GUARD), Some(&json!("unsafe_deserialization")));
         assert!(blocked.meta.get(crate::META_OPSEC_REASON).and_then(|v| v.as_str()).is_some());

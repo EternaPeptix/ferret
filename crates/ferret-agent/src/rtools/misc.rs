@@ -227,11 +227,8 @@ impl Tool for Compact {
                     for rec in &report.records {
                         if let Event::ToolResult(tr) = &rec.event {
                             let own = tr.output.as_ref().is_some_and(|o| o.id == blob);
-                            let of = tr
-                                .meta
-                                .get(META_OF_BLOB)
-                                .and_then(Value::as_str)
-                                .is_some_and(|id| id == blob.as_str());
+                            let of =
+                                tr.meta.get(META_OF_BLOB).and_then(Value::as_str).is_some_and(|id| id == blob.as_str());
                             if own || of {
                                 matched = true;
                                 if !pins_to_emit.iter().any(|(id, _)| *id == tr.call_id) {

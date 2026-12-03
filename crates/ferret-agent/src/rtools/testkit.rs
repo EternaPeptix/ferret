@@ -218,7 +218,10 @@ impl Orchestrator for FakeOrch {
         lock(&self.producers).get(blob).cloned()
     }
 
-    fn target_nodes(&self, _session: &SessionId) -> Option<Result<(String, Vec<ferret_core::target::NodeView>), String>> {
+    fn target_nodes(
+        &self,
+        _session: &SessionId,
+    ) -> Option<Result<(String, Vec<ferret_core::target::NodeView>), String>> {
         lock(&self.target).clone().map(Ok)
     }
 
@@ -232,11 +235,7 @@ impl Orchestrator for FakeOrch {
         lock(&self.duplicate_findings).clone()
     }
 
-    fn target_dead_ends(
-        &self,
-        _session: &SessionId,
-        surface: Option<&str>,
-    ) -> Vec<ferret_core::target::TargetDeadEnd> {
+    fn target_dead_ends(&self, _session: &SessionId, surface: Option<&str>) -> Vec<ferret_core::target::TargetDeadEnd> {
         let all = lock(&self.target_dead_ends).clone();
         match surface.map(str::trim).filter(|s| !s.is_empty()) {
             Some(q) => all.into_iter().filter(|d| ferret_core::target::surface_matches(q, &d.surface)).collect(),

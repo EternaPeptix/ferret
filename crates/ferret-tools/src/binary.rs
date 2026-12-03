@@ -30,8 +30,8 @@ use crate::{
     Body, Tool, ToolCtx, ToolOutput,
 };
 use async_trait::async_trait;
-use goblin::Object;
 use ferret_core::event::{ToolClass, ToolSpec, ToolStatus, META_EVIDENCE_GRADE};
+use goblin::Object;
 use serde_json::{json, Map, Value};
 use sha2::{Digest, Sha256};
 use std::{
@@ -387,14 +387,7 @@ pub(crate) async fn command_bounded_with_env(
     for p in [&spec.out_path, &spec.exit_path, &proc::pid_path(&spec.out_path)] {
         let _ = std::fs::remove_file(p);
     }
-    Ok(CommandOutcome {
-        bytes,
-        ended,
-        completed: reason.is_none(),
-        stop_reason: reason,
-        memory_limit_fact,
-        written,
-    })
+    Ok(CommandOutcome { bytes, ended, completed: reason.is_none(), stop_reason: reason, memory_limit_fact, written })
 }
 
 /// Backends reopen this actor-unwritable copy, not the mutable workspace path hashed earlier.
@@ -1050,8 +1043,9 @@ mod tests {
         vars.insert("ENV".into(), hook.to_string_lossy().into_owned());
         vars.insert("LD_PRELOAD".into(), "untrusted".into());
         env.ctx.env = std::sync::Arc::new(vars);
-        let result = command(&env.ctx, "printf real_target".into(), 2).await.unwrap();
-        assert!(result.success());
+        // The limit is generous: under a loaded full test run a 2 s limit expired before `printf` ran.
+        let result = command(&env.ctx, "printf real_target".into(), 30).await.unwrap();
+        assert!(result.success(), "{:?}", result.ended);
         assert_eq!(result.bytes, b"real_target");
     }
 

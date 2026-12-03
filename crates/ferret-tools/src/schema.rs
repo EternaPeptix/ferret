@@ -776,9 +776,9 @@ pub fn suggest_non_antonym<'a>(submitted: &str, allowed: &[&'a str]) -> Option<&
         && !allowed.iter().any(|v| {
             let vl = v.to_ascii_lowercase();
             !vl.is_empty()
-                && allowed.iter().any(|other| {
-                    !other.eq_ignore_ascii_case(v) && other.to_ascii_lowercase().contains(&vl)
-                })
+                && allowed
+                    .iter()
+                    .any(|other| !other.eq_ignore_ascii_case(v) && other.to_ascii_lowercase().contains(&vl))
         });
 
     let near: Vec<&'a str> = allowed
@@ -1403,7 +1403,10 @@ mod tests {
 
         let forty = "a".repeat(39) + "b";
         assert_eq!(forty.chars().count(), 40);
-        assert_eq!(suggest_non_antonym(&forty, &["aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"]), Some("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"));
+        assert_eq!(
+            suggest_non_antonym(&forty, &["aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"]),
+            Some("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
+        );
         let forty_one = "a".repeat(41);
         assert_eq!(suggest_non_antonym(&forty_one, &["aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"]), None);
         let unicode_forty_one = "é".repeat(41);

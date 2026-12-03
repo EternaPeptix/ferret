@@ -75,7 +75,8 @@ impl SessionTools {
     /// Sorted names of all mounted credential profiles (excluding `"anon"`).
     pub fn mounted_profile_names(&self) -> Vec<String> {
         if let Some(map) = self.creds_profiles.get() {
-            let mut names: Vec<String> = map.keys().filter(|k| !k.is_empty() && k.as_str() != "anon").cloned().collect();
+            let mut names: Vec<String> =
+                map.keys().filter(|k| !k.is_empty() && k.as_str() != "anon").cloned().collect();
             names.sort();
             names.dedup();
             return names;
@@ -116,12 +117,8 @@ impl SessionTools {
                     return Ok((Some(inject.clone()), format!("profile:{name}")));
                 }
             } else if let Some(inject) = self.creds.get() {
-                let default_name = self
-                    .default_profile
-                    .get()
-                    .map(String::as_str)
-                    .filter(|s| !s.is_empty())
-                    .unwrap_or("default");
+                let default_name =
+                    self.default_profile.get().map(String::as_str).filter(|s| !s.is_empty()).unwrap_or("default");
                 if name == default_name {
                     return Ok((Some(inject.clone()), format!("profile:{name}")));
                 }
@@ -132,10 +129,7 @@ impl SessionTools {
                     "Unknown credential profile `{name}`: no credential profiles are mounted in this session (only `anon` is available)."
                 ))
             } else {
-                Err(format!(
-                    "Unknown credential profile `{name}`. Available profiles: anon, {}.",
-                    mounted.join(", ")
-                ))
+                Err(format!("Unknown credential profile `{name}`. Available profiles: anon, {}.", mounted.join(", ")))
             };
         }
         let default_name =
@@ -326,8 +320,10 @@ fn has_unsafe_yaml(text: &str) -> bool {
     static SAFE_LOADER_RE: OnceLock<regex::Regex> = OnceLock::new();
 
     let unsafe_re = UNSAFE_RE.get_or_init(|| {
-        regex::Regex::new(r"\b(?:yaml\s*\.\s*unsafe_load(?:_all)?\s*\(|from\s+yaml\s+import\s+[^\n;]*\bunsafe_load(?:_all)?\b)")
-            .unwrap_or_else(|e| unreachable!("valid static regex: {e}"))
+        regex::Regex::new(
+            r"\b(?:yaml\s*\.\s*unsafe_load(?:_all)?\s*\(|from\s+yaml\s+import\s+[^\n;]*\bunsafe_load(?:_all)?\b)",
+        )
+        .unwrap_or_else(|e| unreachable!("valid static regex: {e}"))
     });
     if unsafe_re.is_match(text) {
         return true;
@@ -351,10 +347,7 @@ fn has_unsafe_yaml(text: &str) -> bool {
         regex::Regex::new(r"\bfrom\s+yaml\s+import\s+[^\n;]*\bload(?:_all)?\b")
             .unwrap_or_else(|e| unreachable!("valid static regex: {e}"))
     });
-    if from_yaml.is_match(text) && !safe_loader.is_match(text) {
-        return true;
-    }
-    false
+    from_yaml.is_match(text) && !safe_loader.is_match(text)
 }
 
 /// Slice from just after `(` up to (excluding) its matching `)`, respecting nested parens and quotes.
@@ -582,11 +575,7 @@ fn interpreter_executes_stdin(bin: &str, args: &[String]) -> bool {
     match bin {
         "sh" | "bash" | "zsh" | "dash" | "ksh" | "ash" => true,
         "python" | "python2" | "python3" => !args.iter().any(|a| {
-            a == "-c"
-                || a == "-m"
-                || a.starts_with("-c")
-                || a.starts_with("-m")
-                || (!a.starts_with('-') && a != "-")
+            a == "-c" || a == "-m" || a.starts_with("-c") || a.starts_with("-m") || (!a.starts_with('-') && a != "-")
         }),
         "perl" | "ruby" | "node" => !args.iter().any(|a| {
             a == "-e" || a == "-E" || a == "--eval" || a.starts_with("-e") || (!a.starts_with('-') && a != "-")
@@ -851,10 +840,7 @@ mod tests {
             assert_eq!(block.opsec_rule, Some("git_dumper"), "{s}");
             assert!(block.message.contains("core.hooksPath=/dev/null"), "{s}: {}", block.message);
         }
-        for safe in [
-            "git -c core.hooksPath=/dev/null -c core.fsmonitor=false status",
-            "git grep git-dumper",
-        ] {
+        for safe in ["git -c core.hooksPath=/dev/null -c core.fsmonitor=false status", "git grep git-dumper"] {
             assert!(check_script(safe).is_ok(), "should allow: {safe}");
         }
 
@@ -942,10 +928,7 @@ mod tests {
         let user_b = make_inject("tok-b");
         multi.creds.set(user_a.clone()).unwrap();
         multi.default_profile.set("user_a".into()).unwrap();
-        multi
-            .creds_profiles
-            .set(BTreeMap::from([("user_a".into(), user_a), ("user_b".into(), user_b)]))
-            .unwrap();
+        multi.creds_profiles.set(BTreeMap::from([("user_a".into(), user_a), ("user_b".into(), user_b)])).unwrap();
         assert_eq!(multi.mounted_profile_names(), vec!["user_a".to_string(), "user_b".to_string()]);
 
         let (inj, tag) = multi.resolve_profile(None, false).unwrap();

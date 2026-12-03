@@ -141,9 +141,9 @@ use crate::assemble::{AssembleError, Assembler, Completion, SseParser, StreamEve
 use crate::limit::Limiter;
 use crate::request::ChatRequest;
 use bytes::Bytes;
-use futures_util::StreamExt;
 use ferret_core::config::{read_model_key, ModelProfile};
 use ferret_core::event::{FinishReason, Timing, Usage};
+use futures_util::StreamExt;
 use rand::RngExt;
 use serde_json::Value;
 use std::path::Path;
@@ -1038,9 +1038,8 @@ fn days_since_unix_epoch(year: u32, month: u32, day: u32) -> Option<u64> {
 }
 
 fn parse_http_date_secs(s: &str, current_year: u32) -> Option<u64> {
-    let is_wkday = |w: &str| {
-        ["mon", "tue", "wed", "thu", "fri", "sat", "sun"].iter().any(|d| w.eq_ignore_ascii_case(d))
-    };
+    let is_wkday =
+        |w: &str| ["mon", "tue", "wed", "thu", "fri", "sat", "sun"].iter().any(|d| w.eq_ignore_ascii_case(d));
     let is_weekday = |w: &str| {
         ["monday", "tuesday", "wednesday", "thursday", "friday", "saturday", "sunday"]
             .iter()
@@ -1051,9 +1050,8 @@ fn parse_http_date_secs(s: &str, current_year: u32) -> Option<u64> {
         let idx = months.iter().position(|n| m.eq_ignore_ascii_case(n))?;
         u32::try_from(idx + 1).ok()
     };
-    let is_gmt = |tz: &str| {
-        tz.eq_ignore_ascii_case("gmt") || tz.eq_ignore_ascii_case("utc") || matches!(tz, "+0000" | "-0000")
-    };
+    let is_gmt =
+        |tz: &str| tz.eq_ignore_ascii_case("gmt") || tz.eq_ignore_ascii_case("utc") || matches!(tz, "+0000" | "-0000");
     let parse_digits = |t: &str, min_len: usize, max_len: usize| -> Option<u32> {
         (min_len..=max_len).contains(&t.len()).then_some(())?;
         t.chars().all(|c| c.is_ascii_digit()).then_some(())?;
@@ -1109,8 +1107,7 @@ fn parse_http_date_secs(s: &str, current_year: u32) -> Option<u64> {
     };
 
     let days = days_since_unix_epoch(year, month, day)?;
-    days.checked_mul(86_400)?
-        .checked_add(u64::from(hour) * 3_600 + u64::from(min) * 60 + u64::from(sec.min(59)))
+    days.checked_mul(86_400)?.checked_add(u64::from(hour) * 3_600 + u64::from(min) * 60 + u64::from(sec.min(59)))
 }
 
 fn resp_content_type(resp: &reqwest::Response) -> String {
@@ -1317,13 +1314,7 @@ fn classify_status(status: u16, body: &str, retry_after: Option<Duration>) -> Fa
         } else {
             format!("the server answered HTTP {status}: {}", clip(&message, 300))
         };
-        return Fail::Retry {
-            reason,
-            retry_after,
-            sticky: false,
-            rate_limited: status == 429,
-            progressed: false,
-        };
+        return Fail::Retry { reason, retry_after, sticky: false, rate_limited: status == 429, progressed: false };
     }
     Fail::Fatal(ModelError::Rejected { status, message })
 }
@@ -1532,7 +1523,11 @@ mod tests {
     /// Runs a request with an unbounded window and returns its error. The timeout turns a hang into
     /// a failure.
     async fn gives_up(base: &str) -> ModelError {
-        let c = client_with(profile(base), Pacing { window: None, ..fast_pacing() });
+        gives_up_with(base, fast_pacing()).await
+    }
+
+    async fn gives_up_with(base: &str, pacing: Pacing) -> ModelError {
+        let c = client_with(profile(base), Pacing { window: None, ..pacing });
         tokio::time::timeout(Duration::from_secs(20), c.complete(&req("x"), None, &CancellationToken::new()))
             .await
             .expect("the request must give up instead of retrying for ever")
@@ -1541,8 +1536,12 @@ mod tests {
 
     /// As `gives_up`, against a server that always fails the same way.
     async fn fails_with(action: Action) -> (ModelError, MockServer) {
+        fails_with_pacing(action, fast_pacing()).await
+    }
+
+    async fn fails_with_pacing(action: Action, pacing: Pacing) -> (ModelError, MockServer) {
         let s = MockServer::start(Script::new(move |_, _| action.clone())).await.unwrap();
-        (gives_up(&s.base_url()).await, s)
+        (gives_up_with(&s.base_url(), pacing).await, s)
     }
 
     #[tokio::test]
@@ -1597,7 +1596,12 @@ mod tests {
     #[tokio::test]
     async fn an_endless_line_fails_after_three_attempts_naming_the_limit() {
         let body = format!("data: {}", "x".repeat(9 * 1024 * 1024));
-        let (err, s) = fails_with(Action::Status { status: 200, body, retry_after_s: None }).await;
+        // Part of a line is not progress, so on a slow runner the 300 ms stall of `fast_pacing` can
+        // fire before 8 MiB arrive. That failure is curable and resets the count of attempts in a
+        // row, so the client would give up later than the third attempt. The stall here outlasts
+        // the transfer.
+        let pacing = Pacing { stall: Duration::from_secs(10), ..fast_pacing() };
+        let (err, s) = fails_with_pacing(Action::Status { status: 200, body, retry_after_s: None }, pacing).await;
         match err {
             ModelError::Unavailable { attempts, last } => {
                 assert_eq!(attempts, 3);
@@ -2683,10 +2687,8 @@ mod tests {
             rate_limit_window: Some(Duration::from_secs(5)),
             ..fast_pacing()
         };
-        let done = client_with(profile(&url), pacing)
-            .complete(&req("x"), None, &CancellationToken::new())
-            .await
-            .unwrap();
+        let done =
+            client_with(profile(&url), pacing).complete(&req("x"), None, &CancellationToken::new()).await.unwrap();
         assert_eq!(done.text, "survived");
         assert_eq!(done.attempts, 5);
         task.abort();
@@ -2800,9 +2802,7 @@ mod tests {
                     let mut buf = [0u8; 4096];
                     let _ = sock.read(&mut buf).await;
                     if n == 0 {
-                        let _ = sock
-                            .write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n\r\n")
-                            .await;
+                        let _ = sock.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n\r\n").await;
                         for _ in 0..40 {
                             if sock.write_all(b": keep-alive\n\n").await.is_err() {
                                 break;
@@ -2824,15 +2824,15 @@ mod tests {
         let (tx, mut rx) = unbounded_channel();
         let pacing = Pacing { stall: Duration::from_millis(120), ..fast_pacing() };
         let began = Instant::now();
-        let done = client_with(profile(&url), pacing)
-            .complete(&req("x"), Some(&tx), &CancellationToken::new())
-            .await
-            .unwrap();
+        let done =
+            client_with(profile(&url), pacing).complete(&req("x"), Some(&tx), &CancellationToken::new()).await.unwrap();
         assert!(began.elapsed() < Duration::from_millis(600), "{:?}", began.elapsed());
         assert_eq!(done.text, "unstalled");
         assert_eq!(done.attempts, 2);
         let evs = drain(&mut rx);
-        assert!(evs.iter().any(|e| matches!(e, StreamEvent::Retrying { reason, .. } if reason.contains("delivered nothing for"))));
+        assert!(evs
+            .iter()
+            .any(|e| matches!(e, StreamEvent::Retrying { reason, .. } if reason.contains("delivered nothing for"))));
         task.abort();
     }
 

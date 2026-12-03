@@ -126,20 +126,13 @@ impl Default for AdvisoryOptions {
 }
 
 /// Render a deterministic vulnerability advisory from `ledger` and `blobs`.
-pub fn render_advisory(
-    ledger: &LedgerState,
-    blobs: &BlobStore,
-    opts: &AdvisoryOptions,
-) -> Result<String, String> {
+pub fn render_advisory(ledger: &LedgerState, blobs: &BlobStore, opts: &AdvisoryOptions) -> Result<String, String> {
     render_advisory_inner(ledger, Some(blobs), opts)
 }
 
 /// Render a deterministic vulnerability advisory from `ledger` without opening a [`BlobStore`]
 /// (`poc_handle` references are cited by handle without inlining blob contents).
-pub fn render_advisory_without_blobs(
-    ledger: &LedgerState,
-    opts: &AdvisoryOptions,
-) -> Result<String, String> {
+pub fn render_advisory_without_blobs(ledger: &LedgerState, opts: &AdvisoryOptions) -> Result<String, String> {
     render_advisory_inner(ledger, None, opts)
 }
 
@@ -192,10 +185,7 @@ fn render_advisory_inner(
             AdvisoryFormat::AsfPlain => {
                 let mut s = String::from("NO ACTIVE SECURITY FINDINGS RECORDED\n");
                 if let Some(mid) = non_empty(opts.mission_id.as_deref()) {
-                    s.push_str(&format!(
-                        "  Mission: {}\n",
-                        strip_markdown(&scrub_text_and_inline_urls(&scrub, mid))
-                    ));
+                    s.push_str(&format!("  Mission: {}\n", strip_markdown(&scrub_text_and_inline_urls(&scrub, mid))));
                 }
                 s
             }
@@ -242,17 +232,10 @@ fn select_findings<'a>(
         ));
     }
 
-    let mut active: Vec<&Finding> = ledger
-        .security
-        .findings
-        .values()
-        .filter(|f| include_withdrawn || f.status == FindingStatus::Active)
-        .collect();
+    let mut active: Vec<&Finding> =
+        ledger.security.findings.values().filter(|f| include_withdrawn || f.status == FindingStatus::Active).collect();
     active.sort_by(|a, b| {
-        a.severity
-            .cmp(&b.severity)
-            .then_with(|| Reverse(a.cvss).cmp(&Reverse(b.cvss)))
-            .then_with(|| a.id.cmp(&b.id))
+        a.severity.cmp(&b.severity).then_with(|| Reverse(a.cvss).cmp(&Reverse(b.cvss))).then_with(|| a.id.cmp(&b.id))
     });
     Ok(active)
 }
@@ -272,36 +255,16 @@ fn read_poc_excerpt(
 ) -> Option<PocExcerpt> {
     let handle = non_empty(finding.poc_handle.as_deref())?;
     let Some(store) = blobs else {
-        return Some(PocExcerpt {
-            handle: handle.to_string(),
-            text: String::new(),
-            shown_lines: 0,
-            total_lines: 0,
-        });
+        return Some(PocExcerpt { handle: handle.to_string(), text: String::new(), shown_lines: 0, total_lines: 0 });
     };
     if max_lines == 0 {
-        return Some(PocExcerpt {
-            handle: handle.to_string(),
-            text: String::new(),
-            shown_lines: 0,
-            total_lines: 0,
-        });
+        return Some(PocExcerpt { handle: handle.to_string(), text: String::new(), shown_lines: 0, total_lines: 0 });
     }
     let Ok(blob_id) = store.resolve(handle) else {
-        return Some(PocExcerpt {
-            handle: handle.to_string(),
-            text: String::new(),
-            shown_lines: 0,
-            total_lines: 0,
-        });
+        return Some(PocExcerpt { handle: handle.to_string(), text: String::new(), shown_lines: 0, total_lines: 0 });
     };
     let Ok(slice) = store.read_lines(&blob_id, 1, max_lines as u64) else {
-        return Some(PocExcerpt {
-            handle: handle.to_string(),
-            text: String::new(),
-            shown_lines: 0,
-            total_lines: 0,
-        });
+        return Some(PocExcerpt { handle: handle.to_string(), text: String::new(), shown_lines: 0, total_lines: 0 });
     };
     if slice.text.bytes().any(|b| b == 0) || slice.text.contains('\u{FFFD}') {
         return Some(PocExcerpt {
@@ -313,12 +276,7 @@ fn read_poc_excerpt(
     }
     let bounded = truncate_utf8(&slice.text, MAX_POC_BYTES);
     let scrubbed = scrub_text_and_inline_urls(scrub, bounded);
-    Some(PocExcerpt {
-        handle: handle.to_string(),
-        text: scrubbed,
-        shown_lines: slice.last,
-        total_lines: slice.total,
-    })
+    Some(PocExcerpt { handle: handle.to_string(), text: scrubbed, shown_lines: slice.last, total_lines: slice.total })
 }
 
 /// Scrub both free-text secrets (`Scrubber::text`) and embedded `http(s)://` URL query/userinfo
@@ -458,7 +416,9 @@ fn render_ghsa_one(
                 format!("{file}:{}", loc.start_line)
             };
             match non_empty(loc.label.as_deref()) {
-                Some(lbl) => out.push_str(&format!("- `{span}` — {}\n", one_line(&scrub_text_and_inline_urls(scrub, lbl)))),
+                Some(lbl) => {
+                    out.push_str(&format!("- `{span}` — {}\n", one_line(&scrub_text_and_inline_urls(scrub, lbl))))
+                }
                 None => out.push_str(&format!("- `{span}`\n")),
             }
             if let Some(snip) = non_empty(loc.snippet.as_deref()) {
@@ -470,9 +430,15 @@ fn render_ghsa_one(
     }
 
     if let Some(assump) = non_empty(f.assumptions.as_deref()) {
-        out.push_str(&format!("**Preconditions / Assumptions:** {}\n\n", scrub_text_and_inline_urls(scrub, assump).trim()));
+        out.push_str(&format!(
+            "**Preconditions / Assumptions:** {}\n\n",
+            scrub_text_and_inline_urls(scrub, assump).trim()
+        ));
     }
-    out.push_str(&format!("**Counterevidence Checked:** {}\n\n", scrub_text_and_inline_urls(scrub, &f.counterevidence).trim()));
+    out.push_str(&format!(
+        "**Counterevidence Checked:** {}\n\n",
+        scrub_text_and_inline_urls(scrub, &f.counterevidence).trim()
+    ));
     if let Some(rat) = non_empty(f.confidence_rationale.as_deref()) {
         out.push_str(&format!("**Confidence Rationale:** {}\n\n", scrub_text_and_inline_urls(scrub, rat).trim()));
     }
@@ -576,7 +542,11 @@ fn render_asf_one(
         .unwrap_or_else(|| {
             let t = scrub.url(&f.target);
             let stripped = strip_markdown(&one_line(&t));
-            if stripped.is_empty() { "Target Project".to_string() } else { stripped }
+            if stripped.is_empty() {
+                "Target Project".to_string()
+            } else {
+                stripped
+            }
         });
     let raw_title = strip_markdown(&one_line(&scrub_text_and_inline_urls(scrub, &f.title)));
     let subject_body = format!("{project}: {raw_title}");
@@ -585,9 +555,7 @@ fn render_asf_one(
     out.push_str(&format!("To: {recipient}\n"));
     out.push_str(&format!("Subject: [SECURITY] {subject_cut}\n\n"));
     out.push_str("Dear Security Team,\n\n");
-    out.push_str(&format!(
-        "We would like to report a security vulnerability affecting {project}.\n\n"
-    ));
+    out.push_str(&format!("We would like to report a security vulnerability affecting {project}.\n\n"));
 
     if f.status == FindingStatus::Withdrawn {
         let why = f
@@ -625,7 +593,10 @@ fn render_asf_one(
         out.push_str(&format!("  Target: {}\n", strip_markdown(&one_line(&scrub.url(&f.target)))));
     }
     if let Some(ver) = non_empty(opts.version.as_deref()) {
-        out.push_str(&format!("  Version / Commit: {}\n", strip_markdown(&one_line(&scrub_text_and_inline_urls(scrub, ver)))));
+        out.push_str(&format!(
+            "  Version / Commit: {}\n",
+            strip_markdown(&one_line(&scrub_text_and_inline_urls(scrub, ver)))
+        ));
     }
     if let Some(ep) = non_empty(f.endpoint.as_deref()) {
         let ep_clean = strip_markdown(&one_line(&scrub.url(ep)));
@@ -659,7 +630,10 @@ fn render_asf_one(
             format!("{file}:{}", loc.start_line)
         };
         match non_empty(loc.label.as_deref()) {
-            Some(lbl) => out.push_str(&format!("  Trace: {span} ({})\n", strip_markdown(&one_line(&scrub_text_and_inline_urls(scrub, lbl))))),
+            Some(lbl) => out.push_str(&format!(
+                "  Trace: {span} ({})\n",
+                strip_markdown(&one_line(&scrub_text_and_inline_urls(scrub, lbl)))
+            )),
             None => out.push_str(&format!("  Trace: {span}\n")),
         }
         if let Some(snip) = non_empty(loc.snippet.as_deref()) {
@@ -705,7 +679,11 @@ fn render_asf_one(
     }
     match (f.cvss, non_empty(f.cvss_vector.as_deref())) {
         (Some(score), Some(vec)) => {
-            out.push_str(&format!("  Severity: {} (CVSS {} {vec}).\n", f.severity.as_str(), score.format_one_decimal()));
+            out.push_str(&format!(
+                "  Severity: {} (CVSS {} {vec}).\n",
+                f.severity.as_str(),
+                score.format_one_decimal()
+            ));
         }
         (Some(score), None) => {
             out.push_str(&format!("  Severity: {} (CVSS {}).\n", f.severity.as_str(), score.format_one_decimal()));
@@ -719,7 +697,10 @@ fn render_asf_one(
     out.push_str("COUNTEREVIDENCE & CONDITIONS\n");
     out.push_str(&indent_plain(&strip_markdown(&scrub_text_and_inline_urls(scrub, &f.counterevidence)), "  "));
     if let Some(assump) = non_empty(f.assumptions.as_deref()) {
-        out.push_str(&format!("  Assumptions: {}\n", strip_markdown(&one_line(&scrub_text_and_inline_urls(scrub, assump)))));
+        out.push_str(&format!(
+            "  Assumptions: {}\n",
+            strip_markdown(&one_line(&scrub_text_and_inline_urls(scrub, assump)))
+        ));
     }
     out.push_str(&format!(
         "  Severity conditions: {}\n\n",
@@ -745,7 +726,10 @@ fn render_asf_one(
         wrote_fix = true;
     }
     if let Some(verif) = non_empty(f.fix_verification.as_deref()) {
-        out.push_str(&format!("  Verification: {}\n", strip_markdown(&one_line(&scrub_text_and_inline_urls(scrub, verif)))));
+        out.push_str(&format!(
+            "  Verification: {}\n",
+            strip_markdown(&one_line(&scrub_text_and_inline_urls(scrub, verif)))
+        ));
         wrote_fix = true;
     }
     if !wrote_fix {
@@ -872,11 +856,7 @@ fn strip_markdown(text: &str) -> String {
         if trimmed.starts_with("```") {
             continue;
         }
-        let deheaded = if trimmed.starts_with('#') {
-            trimmed.trim_start_matches('#').trim_start()
-        } else {
-            line
-        };
+        let deheaded = if trimmed.starts_with('#') { trimmed.trim_start_matches('#').trim_start() } else { line };
         let clean = deheaded.replace("**", "").replace('`', "");
         lines.push(clean);
     }
@@ -1108,10 +1088,7 @@ mod tests {
         assert!(md_all.contains("````\ncurl -sS"), "{md_all}");
 
         // Filter by unambiguous prefix of high_id renders only that finding with top-level `# `.
-        let single_opts = AdvisoryOptions {
-            finding_id: Some(high_id[..10].to_string()),
-            ..opts
-        };
+        let single_opts = AdvisoryOptions { finding_id: Some(high_id[..10].to_string()), ..opts };
         let md_one = render_advisory(&l, &blobs, &single_opts).unwrap();
         assert!(md_one.starts_with("# BOLA in /api/orders/{id}"), "{md_one}");
         assert!(!md_one.contains(&crit_id));
@@ -1136,7 +1113,10 @@ mod tests {
             ..Default::default()
         };
         let txt = render_advisory(&l, &blobs, &opts).unwrap();
-        assert!(txt.starts_with("To: security@superset.apache.org\nSubject: [SECURITY] Apache Superset: BOLA"), "{txt}");
+        assert!(
+            txt.starts_with("To: security@superset.apache.org\nSubject: [SECURITY] Apache Superset: BOLA"),
+            "{txt}"
+        );
         for header in [
             "AI DISCLOSURE\n",
             "SUMMARY\n",
@@ -1236,11 +1216,7 @@ mod tests {
         apply_sec(&mut l, "s-lead", SecurityOp::FindingRecord { finding: Box::new(finding) });
 
         for format in [AdvisoryFormat::GhsaMarkdown, AdvisoryFormat::AsfPlain] {
-            let opts = AdvisoryOptions {
-                format,
-                extra_secrets: vec![extra.to_string()],
-                ..Default::default()
-            };
+            let opts = AdvisoryOptions { format, extra_secrets: vec![extra.to_string()], ..Default::default() };
             assert!(opts.sanitize);
             let out = render_advisory(&l, &blobs, &opts).unwrap();
             for secret in [
@@ -1254,11 +1230,7 @@ mod tests {
                 "urlpassword",
                 "ep-query-secret",
             ] {
-                assert!(
-                    !out.contains(secret),
-                    "secret `{secret}` leaked into {:?} advisory:\n{out}",
-                    format
-                );
+                assert!(!out.contains(secret), "secret `{secret}` leaked into {:?} advisory:\n{out}", format);
             }
             assert!(out.contains("[redacted]"), "{out}");
         }
@@ -1312,12 +1284,8 @@ mod tests {
         );
         let empty_md = render_advisory(&l, &blobs, &AdvisoryOptions::default()).unwrap();
         assert!(empty_md.contains("No active security findings recorded."));
-        let explicit_withdrawn = render_advisory(
-            &l,
-            &blobs,
-            &AdvisoryOptions { finding_id: Some(fid), ..Default::default() },
-        )
-        .unwrap();
+        let explicit_withdrawn =
+            render_advisory(&l, &blobs, &AdvisoryOptions { finding_id: Some(fid), ..Default::default() }).unwrap();
         assert!(explicit_withdrawn.contains("WITHDRAWN"));
     }
 
@@ -1355,7 +1323,9 @@ mod tests {
 
         let finding = FindingInput {
             title: "Redirect leak —https://api.example.test/login?token=tok_title".into(),
-            description: "Flow: “http://api.example.test/step1?api_key=key_desc” →https://api.example.test/step2?secret=sec_desc".into(),
+            description:
+                "Flow: “http://api.example.test/step1?api_key=key_desc” →https://api.example.test/step2?secret=sec_desc"
+                    .into(),
             impact: "Exposes —https://u3:pw_impact@api.example.test/admin?access_token=tok_impact".into(),
             target: "https://api.example.test".into(),
             evidence: vec!["e1".into()],

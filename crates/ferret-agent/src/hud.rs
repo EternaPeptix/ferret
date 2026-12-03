@@ -232,14 +232,15 @@ pub fn format_meter(m: &HudMeter) -> String {
         }
         None => format!("ctx {}", format_compact_tokens(m.context_tokens)),
     };
-    let totals = match m.total_cached_tokens.min(m.total_prompt_tokens).saturating_mul(100).checked_div(m.total_prompt_tokens) {
-        Some(cached_pct) => format!(
-            "total in {} ({cached_pct}% cached) out {}",
-            format_compact_tokens(m.total_prompt_tokens),
-            format_compact_tokens(m.total_completion_tokens)
-        ),
-        None => format!("total in 0 out {}", format_compact_tokens(m.total_completion_tokens)),
-    };
+    let totals =
+        match m.total_cached_tokens.min(m.total_prompt_tokens).saturating_mul(100).checked_div(m.total_prompt_tokens) {
+            Some(cached_pct) => format!(
+                "total in {} ({cached_pct}% cached) out {}",
+                format_compact_tokens(m.total_prompt_tokens),
+                format_compact_tokens(m.total_completion_tokens)
+            ),
+            None => format!("total in 0 out {}", format_compact_tokens(m.total_completion_tokens)),
+        };
     let mut line = format!("Meter: step {} · {ctx} · {totals} · {}", m.step, format_elapsed(m.elapsed_ms));
     if let Some(usd) = m.cost_usd.filter(|v| v.is_finite() && *v >= 0.0) {
         line.push_str(&format!(" · ${usd:.2}"));
@@ -361,7 +362,10 @@ fn security_sections(sections: &mut Vec<String>, state: &SecurityState, now_ms: 
         .map(|c| {
             let short_id: String = c.id.chars().take(12).collect();
             let gap = c.reason.as_deref().unwrap_or("open proof gap");
-            format!("- {short_id} ({} / {}): {gap} — update with security_record coverage_update", c.surface, c.risk_area)
+            format!(
+                "- {short_id} ({} / {}): {gap} — update with security_record coverage_update",
+                c.surface, c.risk_area
+            )
         })
         .collect();
     push_list(sections, "Open surface coverage follow-ups", "", follow_ups);
@@ -385,10 +389,7 @@ fn security_sections(sections: &mut Vec<String>, state: &SecurityState, now_ms: 
             .into_iter()
             .map(|f| {
                 let short_id: String = f.id.chars().take(12).collect();
-                let score = f
-                    .cvss
-                    .map(|s| format!(" CVSS {}", s.format_one_decimal()))
-                    .unwrap_or_default();
+                let score = f.cvss.map(|s| format!(" CVSS {}", s.format_one_decimal())).unwrap_or_default();
                 format!(
                     "- {short_id} [{}{score}, confidence: {}, {}]: {}",
                     f.severity.as_str(),
@@ -518,9 +519,8 @@ fn cut(s: &str, max: usize) -> String {
 /// Deterministic trailing streak warning when the latest `>= NON_OK_STREAK_MIN` `ToolResult` records
 /// all called the same tool and returned `Error | Invalid | Denied | Timeout`.
 fn trailing_non_ok_streak(records: &[Record]) -> Option<String> {
-    let is_streak_fail = |s: ToolStatus| {
-        matches!(s, ToolStatus::Error | ToolStatus::Invalid | ToolStatus::Denied | ToolStatus::Timeout)
-    };
+    let is_streak_fail =
+        |s: ToolStatus| matches!(s, ToolStatus::Error | ToolStatus::Invalid | ToolStatus::Denied | ToolStatus::Timeout);
     let mut results = records.iter().rev().filter_map(|r| match &r.event {
         Event::ToolResult(t) => Some(t),
         _ => None,
@@ -1623,7 +1623,7 @@ Waiting on the operator (1):\n- q2: Which branch should this target?",
                 pack: pack.into(),
                 role: role.into(),
                 termination,
-                model: ModelRef { profile: "local".into(), model: "m".into(), context_window: 128_000 },
+                model: ModelRef { profile: "local".into(), model: "m".into(), context_window: 128_000, lineage: None },
                 reasoning_replay: ReasoningReplay::All,
                 system_prompt: "sys".into(),
                 tools: Vec::new(),
@@ -1714,12 +1714,8 @@ Waiting on the operator (1):\n- q2: Which branch should this target?",
         assert!(!render(&input(&free_recs)).contains("Source files read:"));
 
         let empty_dir = tempfile::tempdir().unwrap();
-        let empty_recs = vec![session_start_record(
-            empty_dir.path().to_str().unwrap(),
-            "vr",
-            "researcher",
-            Termination::Explicit,
-        )];
+        let empty_recs =
+            vec![session_start_record(empty_dir.path().to_str().unwrap(), "vr", "researcher", Termination::Explicit)];
         assert!(!render(&input(&empty_recs)).contains("Source files read:"));
     }
 

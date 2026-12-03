@@ -714,11 +714,8 @@ pub fn efficiency_table(outcomes: &[Outcome]) -> String {
         "findings / 1M uncached".into(),
     ]];
     for o in outcomes {
-        let rate = o
-            .mission
-            .verified_findings_per_1m_uncached()
-            .map(|r| format!("{r:.2}"))
-            .unwrap_or_else(|| "-".to_string());
+        let rate =
+            o.mission.verified_findings_per_1m_uncached().map(|r| format!("{r:.2}")).unwrap_or_else(|| "-".to_string());
         rows.push(vec![
             o.scenario.clone(),
             o.mission.uncached_prompt_tokens().to_string(),

@@ -218,9 +218,8 @@ pub fn analyze_workspace_coverage_with_config(
             }
             _ => {
                 if tr.name == "bash" || tr.class == ToolClass::Exec {
-                    if let Some(cmd) = call
-                        .and_then(|c| c.args.get("command").or_else(|| c.args.get("cmd")))
-                        .and_then(Value::as_str)
+                    if let Some(cmd) =
+                        call.and_then(|c| c.args.get("command").or_else(|| c.args.get("cmd"))).and_then(Value::as_str)
                     {
                         if command_looks_like_sweep(cmd) {
                             deterministic_sweep_ran = true;
@@ -234,13 +233,9 @@ pub fn analyze_workspace_coverage_with_config(
     let total_in_scope = in_scope.len();
     let files_read = read_files.len();
     let files_matched_or_listed = discovery_files.len();
-    let coverage_pct = if total_in_scope == 0 {
-        0.0
-    } else {
-        ((files_read as f64) * 1000.0 / (total_in_scope as f64)).round() / 10.0
-    };
-    let uninspected_sample =
-        in_scope.difference(&read_files).take(cfg.uninspected_sample_limit).cloned().collect();
+    let coverage_pct =
+        if total_in_scope == 0 { 0.0 } else { ((files_read as f64) * 1000.0 / (total_in_scope as f64)).round() / 10.0 };
+    let uninspected_sample = in_scope.difference(&read_files).take(cfg.uninspected_sample_limit).cloned().collect();
 
     SourceCoverageSummary {
         total_in_scope,
@@ -737,9 +732,25 @@ mod tests {
         let records = vec![
             // Read src/a.rs twice under different spellings -> counts once.
             call(1, "c1", "read", json!({"path": "src/a.rs"}), ToolClass::Read),
-            res(2, "c1", "read", ToolClass::Read, ToolStatus::Ok, "1\tfn a() {}", json!({"path": abs_a.to_str().unwrap()})),
+            res(
+                2,
+                "c1",
+                "read",
+                ToolClass::Read,
+                ToolStatus::Ok,
+                "1\tfn a() {}",
+                json!({"path": abs_a.to_str().unwrap()}),
+            ),
             call(3, "c2", "read", json!({"path": abs_a_dup.to_str().unwrap()}), ToolClass::Read),
-            res(4, "c2", "read", ToolClass::Read, ToolStatus::Ok, "1\tfn a() {}", json!({"path": abs_a_dup.to_str().unwrap()})),
+            res(
+                4,
+                "c2",
+                "read",
+                ToolClass::Read,
+                ToolStatus::Ok,
+                "1\tfn a() {}",
+                json!({"path": abs_a_dup.to_str().unwrap()}),
+            ),
             // Failed read of src/b.rs must NOT count as read.
             call(5, "c3", "read", json!({"path": "src/b.rs"}), ToolClass::Read),
             res(6, "c3", "read", ToolClass::Read, ToolStatus::Error, "denied", json!({"path": "src/b.rs"})),
@@ -791,7 +802,15 @@ mod tests {
                 json!({"path": ws.path().join("src/escape.rs").to_str().unwrap()}),
             ),
             call(3, "c2", "read", json!({"path": escape_rel}), ToolClass::Read),
-            res(4, "c2", "read", ToolClass::Read, ToolStatus::Ok, "secret", json!({"path": outside.path().join("secret.rs").to_str().unwrap()})),
+            res(
+                4,
+                "c2",
+                "read",
+                ToolClass::Read,
+                ToolStatus::Ok,
+                "secret",
+                json!({"path": outside.path().join("secret.rs").to_str().unwrap()}),
+            ),
             // Reading the in-workspace alias canonicalizes to `src/real.rs`.
             call(5, "c3", "read", json!({"path": "src/alias.rs"}), ToolClass::Read),
             res(

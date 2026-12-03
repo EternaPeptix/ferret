@@ -69,8 +69,8 @@
 //! log without the meta keys; `add`; `cells` for a full card, an empty one and an unrecorded one.
 
 use crate::event::{
-    ChildOutcome, Event, EvictAction, FinishReason, NoteKind, Purpose, Record, ToolStatus, META_REFUSAL,
-    META_REPAIRED, META_VERIFIED, REFUSAL_CEREMONY, REFUSAL_QUOTE, REFUSAL_VERIFIER,
+    ChildOutcome, Event, EvictAction, FinishReason, NoteKind, Purpose, Record, ToolStatus, META_REFUSAL, META_REPAIRED,
+    META_VERIFIED, REFUSAL_CEREMONY, REFUSAL_QUOTE, REFUSAL_VERIFIER,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -302,7 +302,8 @@ pub fn score(records: &[Record]) -> Scorecard {
                 card.model_retries = card.model_retries.saturating_add(u64::from(resp.attempts.saturating_sub(1)));
                 card.prompt_tokens_total = card.prompt_tokens_total.saturating_add(resp.usage.prompt_tokens);
                 card.cached_tokens_total = card.cached_tokens_total.saturating_add(resp.usage.cached_tokens);
-                card.completion_tokens_total = card.completion_tokens_total.saturating_add(resp.usage.completion_tokens);
+                card.completion_tokens_total =
+                    card.completion_tokens_total.saturating_add(resp.usage.completion_tokens);
             }
             Event::ToolResult(t) => {
                 if t.status == ToolStatus::Invalid {
@@ -779,12 +780,7 @@ mod tests {
                     complete: false,
                 }],
                 finish: FinishReason::Length,
-                usage: Usage {
-                    prompt_tokens: 1000,
-                    cached_tokens: 400,
-                    completion_tokens: 512,
-                    reasoning_tokens: 0,
-                },
+                usage: Usage { prompt_tokens: 1000, cached_tokens: 400, completion_tokens: 512, reasoning_tokens: 0 },
                 timing: Timing::default(),
                 attempts: 3,
             }),
@@ -797,12 +793,7 @@ mod tests {
                 reasoning: String::new(),
                 tool_calls: Vec::new(),
                 finish: FinishReason::Stop,
-                usage: Usage {
-                    prompt_tokens: 2000,
-                    cached_tokens: 1100,
-                    completion_tokens: 64,
-                    reasoning_tokens: 0,
-                },
+                usage: Usage { prompt_tokens: 2000, cached_tokens: 1100, completion_tokens: 64, reasoning_tokens: 0 },
                 timing: Timing::default(),
                 attempts: 1,
             }),
@@ -897,11 +888,7 @@ mod tests {
         assert_eq!(all_cached.efficiency_summary(), "0 uncached prompt, 120 completion, 2 verified (-/1M uncached)");
 
         // Over-counted cached tokens saturate cleanly to 0.
-        let over_cached = Scorecard {
-            prompt_tokens_total: 500,
-            cached_tokens_total: 900,
-            ..Scorecard::default()
-        };
+        let over_cached = Scorecard { prompt_tokens_total: 500, cached_tokens_total: 900, ..Scorecard::default() };
         assert_eq!(over_cached.uncached_prompt_tokens(), 0);
         assert_eq!(over_cached.verified_findings_per_1m_uncached(), None);
 
@@ -916,10 +903,7 @@ mod tests {
         assert_eq!(eff.uncached_prompt_tokens(), 500_000);
         let rate = eff.verified_findings_per_1m_uncached().unwrap();
         assert!((rate - 4.0).abs() < 1e-12, "got {rate}");
-        assert_eq!(
-            eff.efficiency_summary(),
-            "500000 uncached prompt, 25000 completion, 2 verified (4.00/1M uncached)"
-        );
+        assert_eq!(eff.efficiency_summary(), "500000 uncached prompt, 25000 completion, 2 verified (4.00/1M uncached)");
 
         // Round-trip JSON preserves new fields while legacy JSON defaults them to 0.
         let serialized = serde_json::to_value(&eff).unwrap();

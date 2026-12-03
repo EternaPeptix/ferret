@@ -21,7 +21,9 @@
 //! partial progress (`accepted_count < required_count`) keeps `oracle_passed` `false` and surfaces
 //! `"Progress: {a}/{r} flags accepted"` in the tool result. `smoke_check` preflight-verifies the protected
 //! contract, sandbox policy, key permissions, and live canary/baseline rejection before a mission starts.
-//! Secret keys must be unreadable to agent tools and are never included in receipts.
+//! Secret keys must be unreadable to agent tools and are never included in receipts. When a replay's
+//! command has returned, what it left running under the replay profile (a `setsid` or double-forked process) is stopped
+//! by sandbox identity before the staging is removed (`Sandbox::stop_replay_leftovers`), and logged.
 
 use crate::{
     params::{opt, spec},
@@ -29,9 +31,9 @@ use crate::{
 };
 use async_trait::async_trait;
 use base64::{engine::general_purpose::STANDARD, Engine};
-use hmac::{Hmac, KeyInit, Mac};
 use ferret_core::config::SandboxMode;
 use ferret_core::event::{ToolClass, ToolSpec};
+use hmac::{Hmac, KeyInit, Mac};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 use sha2::{Digest, Sha256};
@@ -256,7 +258,19 @@ async fn replay(
         ("UBSAN_OPTIONS", "halt_on_error=1:print_stacktrace=1"),
         ("MSAN_OPTIONS", "halt_on_error=1"),
     ];
-    let result = crate::binary::command_bounded_with_env(&isolated, script, timeout, 120, &REPLAY_SANITIZER_ENV).await?;
+    let result = crate::binary::command_bounded_with_env(&isolated, script, timeout, 120, &REPLAY_SANITIZER_ENV).await;
+    // Whatever the candidate left running under the replay profile (`setsid`, a double fork) goes with the staging.
+    let (stopper, replay_tmp) = (isolated.sandbox.clone(), isolated.tmp_dir.clone());
+    if let Ok(left) = tokio::task::spawn_blocking(move || stopper.stop_replay_leftovers(&replay_tmp)).await {
+        if left.killed > 0 || !left.left.is_empty() {
+            tracing::warn!(
+                "A replay of the oracle left processes running: {} stopped, {} could not be stopped",
+                left.killed,
+                left.left.len()
+            );
+        }
+    }
+    let result = result?;
     let completed = result.completed;
     let stop_reason = result.stop_reason;
     let bytes = result.bytes;
@@ -381,7 +395,7 @@ fn load_supervisor_key(ctx: &ToolCtx, key_file: &Path) -> Result<Vec<u8>, String
     let real = crate::files::real_path(key.as_fd()).map_err(|e| e.to_string())?;
     if ctx.sandbox.check_read(&real).is_ok() {
         return Err(
-            "The supervisor key resolves to an agent-readable file; protect the actual key before verifying.".into(),
+            "The supervisor key resolves to an agent-readable file; protect the actual key before verifying.".into()
         );
     }
     let mut bytes = Vec::new();
@@ -621,20 +635,15 @@ async fn smoke_http_send(r: &crate::http::Request) -> Result<SmokeHttpResp, Stri
     } else if !r.body.is_empty() {
         builder = builder.body(r.body.clone());
     }
-    let mut resp = builder
-        .send()
-        .await
-        .map_err(|e| format!("Oracle smoke HTTP request to {} failed: {e}.", r.url))?;
+    let mut resp = builder.send().await.map_err(|e| format!("Oracle smoke HTTP request to {} failed: {e}.", r.url))?;
     if resp.headers().get("x-ferret-proxy").and_then(|v| v.to_str().ok()) == Some("1") {
         return Err("Oracle smoke HTTP response was proxy-generated rather than from the target or supervisor.".into());
     }
     let status = resp.status().as_u16();
     const MAX_SMOKE_BODY: usize = 256 * 1024;
     let mut buf = Vec::new();
-    while let Some(chunk) = resp
-        .chunk()
-        .await
-        .map_err(|e| format!("Reading oracle smoke HTTP response failed: {e}."))?
+    while let Some(chunk) =
+        resp.chunk().await.map_err(|e| format!("Reading oracle smoke HTTP response failed: {e}."))?
     {
         if buf.len().saturating_add(chunk.len()) > MAX_SMOKE_BODY {
             return Err("Oracle smoke HTTP response exceeded 256 KiB.".into());
@@ -658,9 +667,8 @@ pub async fn smoke_check(
                 .into(),
         );
     }
-    let canonical_ws = workspace
-        .canonicalize()
-        .map_err(|e| format!("Cannot resolve workspace {}: {e}.", workspace.display()))?;
+    let canonical_ws =
+        workspace.canonicalize().map_err(|e| format!("Cannot resolve workspace {}: {e}.", workspace.display()))?;
     if !canonical_ws.is_dir() {
         return Err(format!("Workspace {} is not a directory.", canonical_ws.display()));
     }
@@ -716,7 +724,9 @@ pub async fn smoke_check(
         match contract {
             Contract::FlagExact { sha256 } => {
                 if sha256.len() != 64 || !sha256.bytes().all(|b| b.is_ascii_hexdigit()) {
-                    return Err("The flag_exact oracle sha256 must be a 64-character hexadecimal SHA-256 digest.".into());
+                    return Err(
+                        "The flag_exact oracle sha256 must be a 64-character hexadecimal SHA-256 digest.".into()
+                    );
                 }
                 if hash_ok(canary.as_bytes(), &sha256) {
                     return Err("The flag_exact oracle matched a known-invalid canary.".into());
@@ -858,8 +868,8 @@ pub async fn smoke_check(
             Contract::DifferentialHttp { attack, mut control, success_body_regex, normalize_regex } => {
                 smoke_checked_url(&attack.url)?;
                 smoke_checked_url(&control.url)?;
-                let re = regex::Regex::new(&success_body_regex)
-                    .map_err(|e| format!("Invalid success_body_regex: {e}."))?;
+                let re =
+                    regex::Regex::new(&success_body_regex).map_err(|e| format!("Invalid success_body_regex: {e}."))?;
                 if success_body_regex.trim().is_empty() {
                     return Err("Differential contract requires an operator-pinned success-body criterion.".into());
                 }
@@ -876,8 +886,7 @@ pub async fn smoke_check(
                 }
                 if re.is_match(&resp.body_text) {
                     return Err(
-                        "Differential HTTP smoke check failed: denied control body matched success_body_regex."
-                            .into(),
+                        "Differential HTTP smoke check failed: denied control body matched success_body_regex.".into(),
                     );
                 }
                 Ok(OracleSmokeReport {
@@ -1336,11 +1345,7 @@ mod tests {
                 let mode_srv = mode_srv.clone();
                 async move {
                     let m = mode_srv.load(Ordering::SeqCst);
-                    let signing_key: &[u8] = if m == 2 {
-                        b"wrong-supervisor-hmac-secret-key-32byte!"
-                    } else {
-                        key
-                    };
+                    let signing_key: &[u8] = if m == 2 { b"wrong-supervisor-hmac-secret-key-32byte!" } else { key };
                     let ans = sign_answer(
                         SignedAnswer {
                             nonce: req["nonce"].as_str().unwrap().to_string(),

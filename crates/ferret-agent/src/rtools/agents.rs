@@ -461,9 +461,7 @@ fn store_copy_artifacts(
     let mut added_blob_ids: Vec<String> = Vec::new();
 
     for rel in &changes.modified {
-        let old = canon_source
-            .as_deref()
-            .and_then(|cs| read_copy_utf8_file(source_dir, cs, rel, None));
+        let old = canon_source.as_deref().and_then(|cs| read_copy_utf8_file(source_dir, cs, rel, None));
         let new = read_copy_utf8_file(&copy.dir, &canon_copy, rel, Some(&copy.sandbox));
         append_bounded(&mut diff, &mut truncated, &format!("--- a/{rel}\n+++ b/{rel}\n"), COPY_DIFF_MAX_BYTES);
         match (old, new) {
@@ -488,7 +486,12 @@ fn store_copy_artifacts(
             Some(text) => {
                 let n_lines = text.lines().count();
                 if n_lines > 0 {
-                    append_bounded(&mut diff, &mut truncated, &format!("@@ -0,0 +1,{n_lines} @@\n"), COPY_DIFF_MAX_BYTES);
+                    append_bounded(
+                        &mut diff,
+                        &mut truncated,
+                        &format!("@@ -0,0 +1,{n_lines} @@\n"),
+                        COPY_DIFF_MAX_BYTES,
+                    );
                     for l in text.lines() {
                         append_bounded(&mut diff, &mut truncated, "+", COPY_DIFF_MAX_BYTES);
                         append_bounded(&mut diff, &mut truncated, l, COPY_DIFF_MAX_BYTES);
@@ -514,10 +517,7 @@ fn store_copy_artifacts(
 
     for rel in &changes.deleted {
         append_bounded(&mut diff, &mut truncated, &format!("--- a/{rel}\n+++ /dev/null\n"), COPY_DIFF_MAX_BYTES);
-        if let Some(old) = canon_source
-            .as_deref()
-            .and_then(|cs| read_copy_utf8_file(source_dir, cs, rel, None))
-        {
+        if let Some(old) = canon_source.as_deref().and_then(|cs| read_copy_utf8_file(source_dir, cs, rel, None)) {
             let n_lines = old.lines().count();
             if n_lines > 0 {
                 append_bounded(&mut diff, &mut truncated, &format!("@@ -1,{n_lines} +0,0 @@\n"), COPY_DIFF_MAX_BYTES);
@@ -857,7 +857,8 @@ fn scrub_brief_text(shared: &Shared, ctx: &ToolCtx, raw: &str, max_chars: usize)
 fn extract_surface_urls(text: &str) -> Vec<String> {
     let mut out = Vec::new();
     for tok in text.split_whitespace() {
-        let cleaned = tok.trim_matches(|c: char| matches!(c, '"' | '\'' | '`' | '(' | ')' | ',' | ';' | '<' | '>' | '[' | ']'));
+        let cleaned =
+            tok.trim_matches(|c: char| matches!(c, '"' | '\'' | '`' | '(' | ')' | ',' | ';' | '<' | '>' | '[' | ']'));
         if cleaned.starts_with("http://") || cleaned.starts_with("https://") {
             let base = cleaned.split(['?', '#']).next().unwrap_or(cleaned);
             if !base.is_empty() && !out.iter().any(|u: &String| u.eq_ignore_ascii_case(base)) {
@@ -871,13 +872,7 @@ fn extract_surface_urls(text: &str) -> Vec<String> {
 /// Mechanically append a compact, bounded, scrubbed "Prior attempts & dead ends on this surface"
 /// block to `brief.context` when `asset_id` or the brief text matches mission/target dead ends or
 /// `ruled_out` controls. Never modifies verifier/judge briefs or briefs with no surface matches.
-fn inject_surface_prior_context(
-    shared: &Shared,
-    ctx: &ToolCtx,
-    role: &str,
-    brief: &mut Brief,
-    asset_id: Option<&str>,
-) {
+fn inject_surface_prior_context(shared: &Shared, ctx: &ToolCtx, role: &str, brief: &mut Brief, asset_id: Option<&str>) {
     const MAX_DEAD_ENDS: usize = 8;
     const MAX_CONTROLS: usize = 6;
     const MAX_BLOCK_CHARS: usize = 2_400;
@@ -887,7 +882,8 @@ fn inject_surface_prior_context(
     }
     let ledger = shared.ledger().ok();
     let mut combined = String::new();
-    for part in [brief.scope.as_deref(), Some(brief.question.as_str()), brief.hypothesis.as_deref()].into_iter().flatten()
+    for part in
+        [brief.scope.as_deref(), Some(brief.question.as_str()), brief.hypothesis.as_deref()].into_iter().flatten()
     {
         if !combined.is_empty() {
             combined.push(' ');
@@ -1009,10 +1005,8 @@ fn inject_surface_prior_context(
     let mut control_lines: Vec<String> = Vec::new();
     let mut seen_ctrl: std::collections::HashSet<String> = std::collections::HashSet::new();
     if let Some(l) = &ledger {
-        let stale_ids: std::collections::HashSet<String> = super::security::sandbox_safe_stale_controls(ctx, &l.security)
-            .into_iter()
-            .map(|s| s.coverage_id)
-            .collect();
+        let stale_ids: std::collections::HashSet<String> =
+            super::security::sandbox_safe_stale_controls(ctx, &l.security).into_iter().map(|s| s.coverage_id).collect();
         for c in l.security.surface_coverage.values() {
             if control_lines.len() >= MAX_CONTROLS {
                 break;
@@ -1235,11 +1229,8 @@ impl Tool for AgentSpawn {
             Ok(s) => s,
             Err(out) => return *out,
         };
-        let (copy, mut stored) = if workspace == Workspace::Copy {
-            copy_report(shared, &ctx.blobs, &id).await
-        } else {
-            (None, Vec::new())
-        };
+        let (copy, mut stored) =
+            if workspace == Workspace::Copy { copy_report(shared, &ctx.blobs, &id).await } else { (None, Vec::new()) };
         let full_fact = settlement.full.as_ref().map(|full| {
             let fid = full.id.as_str().to_string();
             if !stored.contains(&fid) {
@@ -1423,9 +1414,7 @@ impl Tool for AgentFanout {
             }
         }
 
-        let any_join_err = slot_outcomes
-            .iter()
-            .any(|s| matches!(s, Some(FanoutSlot::Joined { result: Err(_), .. })));
+        let any_join_err = slot_outcomes.iter().any(|s| matches!(s, Some(FanoutSlot::Joined { result: Err(_), .. })));
         let cancelled = ctx.cancel.is_cancelled() && (any_join_err || !queue.is_empty());
         while let Some((idx, role, _)) = queue.pop_front() {
             if let Some(slot) = slot_outcomes.get_mut(idx) {
@@ -1436,9 +1425,8 @@ impl Tool for AgentFanout {
             for id in &started_ids {
                 let _ = shared.orch.stop_child(&shared.session, id).await;
             }
-            let any_settled_ok = slot_outcomes
-                .iter()
-                .any(|s| matches!(s, Some(FanoutSlot::Joined { result: Ok(_), .. })));
+            let any_settled_ok =
+                slot_outcomes.iter().any(|s| matches!(s, Some(FanoutSlot::Joined { result: Ok(_), .. })));
             if !any_settled_ok {
                 return ToolOutput::error(format!("Interrupted while waiting for {n} agents; they were stopped."));
             }
@@ -1527,10 +1515,7 @@ impl Tool for AgentFanout {
                 None
             };
 
-            let full_note = report_handle
-                .as_ref()
-                .map(|h| format!(" [report: {h}]"))
-                .unwrap_or_default();
+            let full_note = report_handle.as_ref().map(|h| format!(" [report: {h}]")).unwrap_or_default();
             let mut section = format!(
                 "===== agent {number} of {n}: {id_label} ({role}) \u{2014} {}, {steps} steps{full_note} =====\n{}\n\n",
                 outcome_word(outcome),
@@ -2232,9 +2217,8 @@ impl Tool for Verify {
         let claim_id = str_arg(args, "claim").filter(|c| !c.trim().is_empty());
         let finding_id = str_arg(args, "finding").filter(|c| !c.trim().is_empty());
         let statement = str_arg(args, "statement").filter(|c| !c.trim().is_empty());
-        let count = usize::from(claim_id.is_some())
-            + usize::from(finding_id.is_some())
-            + usize::from(statement.is_some());
+        let count =
+            usize::from(claim_id.is_some()) + usize::from(finding_id.is_some()) + usize::from(statement.is_some());
         if count != 1 {
             return ToolOutput::error(
                 "Give exactly one of `claim` (a ledger claim id), `finding` (a security finding id), or `statement` (the claim as text).",
@@ -2263,12 +2247,7 @@ impl Tool for Verify {
                         .unwrap_or_else(|| "no stored output".into());
                     let range = i.lines.map(|(a, b)| format!(" lines {a}-{b}")).unwrap_or_default();
                     let quote = cut(i.quote.as_deref().unwrap_or(""), 300);
-                    format!(
-                        "- {} ({side}; {}) {handle}{range}: {quote} \u{2014} {}",
-                        e.id,
-                        i.source_label(),
-                        i.note
-                    )
+                    format!("- {} ({side}; {}) {handle}{range}: {quote} \u{2014} {}", e.id, i.source_label(), i.note)
                 })
                 .collect()
         };
@@ -2729,10 +2708,7 @@ mod tests {
         // With 1 free slot (`max - 1` background agents running), a 2-agent fanout queues 1 at a time.
         let res = r.call("agent_fanout", json!({"agents":two()})).await;
         assert_eq!(res.status, ToolStatus::Ok, "{}", res.text);
-        assert_eq!(
-            r.orch.calls(),
-            vec!["spawn worker", "join s-kid1", "spawn verifier", "join s-kid2"]
-        );
+        assert_eq!(r.orch.calls(), vec!["spawn worker", "join s-kid1", "spawn verifier", "join s-kid2"]);
 
         // When all `max` slots are occupied by background agents (`slots == 0`), refuses upfront.
         let r2 = lead();
@@ -2754,17 +2730,17 @@ mod tests {
         assert_eq!(res.status, ToolStatus::Ok, "{}", res.text);
         assert!(res.text.contains("2 agents: 1 returned, 1 failed"), "{}", res.text);
         assert!(res.text.contains("wave one finding"), "{}", res.text);
-        assert!(res.text.contains("===== agent 2 of 2: not started (verifier) \u{2014} failed, 0 steps"), "{}", res.text);
+        assert!(
+            res.text.contains("===== agent 2 of 2: not started (verifier) \u{2014} failed, 0 steps"),
+            "{}",
+            res.text
+        );
         assert!(res.text.contains("Could not start agent: No capacity."), "{}", res.text);
         assert_eq!(r.orch.calls(), vec!["spawn worker", "spawn verifier", "join s-kid1"]);
 
         // When every slot fails to spawn, status is Error.
         let r2 = lead();
-        r2.orch
-            .spawn_script
-            .lock()
-            .unwrap()
-            .extend([Err("No capacity.".to_string()), Err("No capacity.".to_string())]);
+        r2.orch.spawn_script.lock().unwrap().extend([Err("No capacity.".to_string()), Err("No capacity.".to_string())]);
         let res2 = r2.call("agent_fanout", json!({"agents":two()})).await;
         assert_eq!(res2.status, ToolStatus::Error);
         assert!(res2.text.contains("2 agents: 2 failed"), "{}", res2.text);
@@ -3704,9 +3680,7 @@ mod tests {
         let r = rig_with(core_role("lead"), false, true, cfg.clone());
 
         // Over MAX_FANOUT_BATCH is refused before spawning anything.
-        let oversized: Vec<Value> = (0..=MAX_FANOUT_BATCH)
-            .map(|i| json!({"question": format!("entry {i}")}))
-            .collect();
+        let oversized: Vec<Value> = (0..=MAX_FANOUT_BATCH).map(|i| json!({"question": format!("entry {i}")})).collect();
         let bad = r.call("agent_fanout", json!({"agents": oversized})).await;
         assert_eq!(bad.status, ToolStatus::Error);
         assert!(bad.text.contains(&format!("at most {MAX_FANOUT_BATCH}")), "{}", bad.text);
@@ -3736,11 +3710,8 @@ mod tests {
 
         // Verify lazy-slot scheduling: with max_children=2, spawn #3 happens ONLY after a join completes!
         let calls = r.orch.calls();
-        let spawn_positions: Vec<usize> = calls
-            .iter()
-            .enumerate()
-            .filter_map(|(i, c)| c.starts_with("spawn").then_some(i))
-            .collect();
+        let spawn_positions: Vec<usize> =
+            calls.iter().enumerate().filter_map(|(i, c)| c.starts_with("spawn").then_some(i)).collect();
         let first_join = calls.iter().position(|c| c.starts_with("join")).unwrap();
         assert_eq!(spawn_positions.len(), 5, "{calls:?}");
         assert!(spawn_positions[2] > first_join, "3rd spawn must wait for a slot to free: {calls:?}");
@@ -3754,7 +3725,8 @@ mod tests {
         let r_cancel = rig_with(core_role("lead"), false, true, cfg);
         *r_cancel.orch.hang_all.lock().unwrap() = true;
         let five: Vec<Value> = (1..=5).map(|i| json!({"question": format!("q{i}")})).collect();
-        let (cancelled_res, ()) = tokio::join!(r_cancel.call("agent_fanout", json!({"agents": five})), cancel_soon(&r_cancel));
+        let (cancelled_res, ()) =
+            tokio::join!(r_cancel.call("agent_fanout", json!({"agents": five})), cancel_soon(&r_cancel));
         assert_eq!(cancelled_res.status, ToolStatus::Error);
         assert_eq!(spawned(&r_cancel).len(), 2, "queued items 3..5 must never spawn after cancel");
     }
@@ -3849,8 +3821,14 @@ mod tests {
         assert!(ctx.contains("Prior mission tried PUT"), "{ctx}");
         assert!(!ctx.contains(secret), "secret must be scrubbed from injected brief: {ctx}");
         assert!(!ctx.contains("leakme999"), "wrapped URL query secret must be scrubbed from injected brief: {ctx}");
-        assert!(!ctx.contains("relsecret777"), "quoted relative query secret must be scrubbed from injected brief: {ctx}");
-        assert!(!ctx.contains("btsecret888"), "backticked relative query secret must be scrubbed from injected brief: {ctx}");
+        assert!(
+            !ctx.contains("relsecret777"),
+            "quoted relative query secret must be scrubbed from injected brief: {ctx}"
+        );
+        assert!(
+            !ctx.contains("btsecret888"),
+            "backticked relative query secret must be scrubbed from injected brief: {ctx}"
+        );
         assert!(!ctx.contains("</harness-state>"), "harness tag must be neutralized: {ctx}");
 
         // Unrelated surface receives no spurious injection.
@@ -3861,9 +3839,7 @@ mod tests {
 
     #[tokio::test]
     async fn verify_finding_builds_rich_brief_and_supports_background_dispatch() {
-        use ferret_core::security_state::{
-            CodeLocation, FindingConfidence, FindingInput, FindingSeverity, SecurityOp,
-        };
+        use ferret_core::security_state::{CodeLocation, FindingConfidence, FindingInput, FindingSeverity, SecurityOp};
         let r = lead();
         with_claim(&r, true);
         let poc_h = r.output("curl -s https://api.acme.test/v1/admin\n", "bash", ToolClass::Exec);

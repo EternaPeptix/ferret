@@ -261,9 +261,9 @@ fn count(v: Option<&Value>) -> u64 {
 fn error_message(e: &Value) -> String {
     match e {
         Value::String(s) => s.clone(),
-        Value::Object(_) => str_member(e, "message")
-            .or_else(|| str_member(e, "detail"))
-            .map_or_else(|| e.to_string(), str::to_string),
+        Value::Object(_) => {
+            str_member(e, "message").or_else(|| str_member(e, "detail")).map_or_else(|| e.to_string(), str::to_string)
+        }
         other => other.to_string(),
     }
 }
@@ -1856,7 +1856,8 @@ mod tests {
         assert_eq!(raw["code"], 400);
 
         // Null `error` member on an ordinary chunk is ignored.
-        let evs = a.push(r#"{"choices":[{"index":0,"delta":{"content":"ok"},"finish_reason":null}],"error":null}"#).unwrap();
+        let evs =
+            a.push(r#"{"choices":[{"index":0,"delta":{"content":"ok"},"finish_reason":null}],"error":null}"#).unwrap();
         assert_eq!(evs, vec![StreamEvent::Text("ok".into())]);
     }
 
@@ -1898,7 +1899,10 @@ mod tests {
     #[test]
     fn push_with_progress_distinguishes_heartbeats_from_progress() {
         let mut a = Assembler::new();
-        assert_eq!(a.push_with_progress(&chunk(r#"{"role":"assistant","content":""}"#, "null")).unwrap(), (vec![], false));
+        assert_eq!(
+            a.push_with_progress(&chunk(r#"{"role":"assistant","content":""}"#, "null")).unwrap(),
+            (vec![], false)
+        );
         assert_eq!(a.push_with_progress(r#"{"choices":[],"usage":null}"#).unwrap(), (vec![], false));
         assert_eq!(
             a.push_with_progress(&chunk(r#"{"content":"x"}"#, "null")).unwrap(),

@@ -863,8 +863,8 @@ const ENUM_ANTONYMS: &[(&str, &str)] = &[
 ];
 
 const NEGATION_PREFIXES: &[&str] = &[
-    "not_a_", "not a ", "not-a-", "is_not_", "is not ", "isnt_", "isn't_", "isnt ", "not_", "not ",
-    "not-", "non_", "non-", "non", "no_", "no ", "no-", "un_", "un-", "un",
+    "not_a_", "not a ", "not-a-", "is_not_", "is not ", "isnt_", "isn't_", "isnt ", "not_", "not ", "not-", "non_",
+    "non-", "non", "no_", "no ", "no-", "un_", "un-", "un",
 ];
 
 fn norm_enum_token(s: &str) -> String {
@@ -872,11 +872,7 @@ fn norm_enum_token(s: &str) -> String {
 }
 
 fn fold_enum_sep(s: &str) -> String {
-    norm_enum_token(s)
-        .replace('-', "_")
-        .split_whitespace()
-        .collect::<Vec<_>>()
-        .join("_")
+    norm_enum_token(s).replace('-', "_").split_whitespace().collect::<Vec<_>>().join("_")
 }
 
 fn edit_distance(a: &str, b: &str) -> usize {
@@ -898,10 +894,8 @@ fn edit_distance(a: &str, b: &str) -> usize {
 
 fn negated_value<'a>(submitted: &str, permitted: &[&'a str]) -> Option<&'a str> {
     let needle = norm_enum_token(submitted);
-    let stem = NEGATION_PREFIXES
-        .iter()
-        .find_map(|prefix| needle.strip_prefix(prefix))?
-        .trim_start_matches(['_', '-', ' ']);
+    let stem =
+        NEGATION_PREFIXES.iter().find_map(|prefix| needle.strip_prefix(prefix))?.trim_start_matches(['_', '-', ' ']);
     if stem.is_empty() {
         return None;
     }
@@ -944,10 +938,7 @@ fn negation_complement<'a>(submitted: &str, permitted: &[&'a str]) -> Option<&'a
         return None;
     }
     let negated = negated_value(submitted, permitted)?;
-    permitted
-        .iter()
-        .copied()
-        .find(|v| !v.eq_ignore_ascii_case(negated) && !is_enum_vetoed(submitted, v))
+    permitted.iter().copied().find(|v| !v.eq_ignore_ascii_case(negated) && !is_enum_vetoed(submitted, v))
 }
 
 /// Suggest a permitted enum value for `submitted`, consulting curated synonyms, binary-enum negation
@@ -1085,7 +1076,10 @@ fn normalize_finding_fields(w: &mut Map<String, Value>, is_update: bool, l: &str
         let trimmed = raw.trim();
         let digits: String = if let Some(pos) = trimmed.to_ascii_uppercase().find("CWE-") {
             trimmed[pos + 4..].chars().take_while(char::is_ascii_digit).collect()
-        } else if trimmed.chars().all(|c| c.is_ascii_digit() || matches!(c, 'c' | 'w' | 'e' | 'C' | 'W' | 'E' | ':' | ' ' | '-')) {
+        } else if trimmed
+            .chars()
+            .all(|c| c.is_ascii_digit() || matches!(c, 'c' | 'w' | 'e' | 'C' | 'W' | 'E' | ':' | ' ' | '-'))
+        {
             trimmed.chars().filter(char::is_ascii_digit).collect()
         } else {
             String::new()

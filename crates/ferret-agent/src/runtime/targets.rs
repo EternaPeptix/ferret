@@ -253,11 +253,7 @@ impl Inner {
     }
 
     /// Prior-mission risk-area dispositions in the mission target's graph matching `surface`.
-    pub(super) fn target_dispositions_for_surface(
-        &self,
-        session: &SessionId,
-        surface: &str,
-    ) -> Vec<TargetDisposition> {
+    pub(super) fn target_dispositions_for_surface(&self, session: &SessionId, surface: &str) -> Vec<TargetDisposition> {
         let Some((t, mission)) = self.target_of(session) else { return Vec::new() };
         match self.target_store().dispositions_for_surface(&t.name, surface) {
             Ok(items) => items.into_iter().filter(|d| d.mission != mission).collect(),
@@ -301,10 +297,7 @@ impl Inner {
                 return;
             }
         }
-        self.target_write(
-            &t,
-            vec![GraphLine::Resolves { host, ip, mission, at_ms: ts, prev: String::new() }],
-        );
+        self.target_write(&t, vec![GraphLine::Resolves { host, ip, mission, at_ms: ts, prev: String::new() }]);
     }
 
     /// An exchange of a session whose mission has a target (T4 + Wave B passive signals): the host, its
@@ -372,11 +365,7 @@ impl Inner {
                     .filter(|s| !s.is_empty())
                     .map(str::to_string)
                     .unwrap_or_else(|| extract_dead_end_surface(what_t));
-                let raw_summary = if why_t.is_empty() {
-                    what_t.to_string()
-                } else {
-                    format!("{what_t}: {why_t}")
-                };
+                let raw_summary = if why_t.is_empty() { what_t.to_string() } else { format!("{what_t}: {why_t}") };
                 l.out.push(GraphLine::DeadEnd {
                     mission: l.mission.clone(),
                     surface: scrub(&raw_surface),
@@ -487,18 +476,16 @@ pub(crate) fn finding_dedup_axes(
         .or_else(|| cwe.map(str::trim).filter(|s| !s.is_empty()).map(str::to_string))
         .unwrap_or_else(|| title.trim().to_string());
 
-    let raw_ep = endpoint.map(str::trim).filter(|s| !s.is_empty()).map(|ep| {
-        match ep.split_once(char::is_whitespace) {
-            Some((m, rest))
-                if matches!(
-                    m.to_ascii_uppercase().as_str(),
-                    "GET" | "POST" | "PUT" | "PATCH" | "DELETE" | "HEAD" | "OPTIONS" | "TRACE"
-                ) =>
-            {
-                rest.trim()
-            }
-            _ => ep,
+    let raw_ep = endpoint.map(str::trim).filter(|s| !s.is_empty()).map(|ep| match ep.split_once(char::is_whitespace) {
+        Some((m, rest))
+            if matches!(
+                m.to_ascii_uppercase().as_str(),
+                "GET" | "POST" | "PUT" | "PATCH" | "DELETE" | "HEAD" | "OPTIONS" | "TRACE"
+            ) =>
+        {
+            rest.trim()
         }
+        _ => ep,
     });
 
     let surface = match raw_ep {
@@ -591,13 +578,8 @@ fn push_security_finding_line(l: &mut Lines, f: &Finding) {
     if f.status != FindingStatus::Active {
         return;
     }
-    let (vuln_class, surface, param_or_sink) = finding_dedup_axes(
-        f.cwe.as_deref(),
-        &f.title,
-        &f.target,
-        f.endpoint.as_deref(),
-        &f.code_locations,
-    );
+    let (vuln_class, surface, param_or_sink) =
+        finding_dedup_axes(f.cwe.as_deref(), &f.title, &f.target, f.endpoint.as_deref(), &f.code_locations);
     l.out.push(GraphLine::SecurityFinding {
         id: f.id.clone(),
         mission: l.mission.clone(),
@@ -718,7 +700,9 @@ fn security_lines(l: &mut Lines, op: &SecurityOp, state: &LedgerState) {
                 prev: String::new(),
             });
         }
-        SecurityOp::CoverageRecord { surface, risk_area, outcome, control, location, control_sha256, reason, .. } => {
+        SecurityOp::CoverageRecord {
+            surface, risk_area, outcome, control, location, control_sha256, reason, ..
+        } => {
             if matches!(outcome, SurfaceOutcome::RuledOut | SurfaceOutcome::NeedsFollowUp) {
                 l.out.push(GraphLine::Disposition {
                     mission: l.mission.clone(),
@@ -770,11 +754,10 @@ fn security_lines(l: &mut Lines, op: &SecurityOp, state: &LedgerState) {
             }
         }
         SecurityOp::FindingUpdate { update } => {
-            let finding = state
-                .security
-                .findings
-                .get(&update.id)
-                .or_else(|| state.security.resolve(&update.id).ok().and_then(|rid| state.security.findings.get(&rid)));
+            let finding =
+                state.security.findings.get(&update.id).or_else(|| {
+                    state.security.resolve(&update.id).ok().and_then(|rid| state.security.findings.get(&rid))
+                });
             if let Some(f) = finding {
                 push_security_finding_line(l, f);
             }
@@ -813,14 +796,12 @@ mod tests {
             loc("src/core/decode.c", 88, Some("vulnerable sink")),
             loc("src/core/cleanup.c", 140, Some("post")),
         ];
-        let (cls1, surf1, sink1) = finding_dedup_axes(
-            None,
-            "Heap Buffer Overflow in frame decoder",
-            "src/api/entry.c",
-            None,
-            &trace_labeled,
+        let (cls1, surf1, sink1) =
+            finding_dedup_axes(None, "Heap Buffer Overflow in frame decoder", "src/api/entry.c", None, &trace_labeled);
+        assert_eq!(
+            (cls1.as_str(), surf1.as_str(), sink1.as_str()),
+            ("buffer_overflow", "workspace", "src/core/decode.c:88")
         );
-        assert_eq!((cls1.as_str(), surf1.as_str(), sink1.as_str()), ("buffer_overflow", "workspace", "src/core/decode.c:88"));
 
         // Without an explicit `sink` label, falls back to `code_locations.last()`, not `.first()`.
         let trace_unlabeled = vec![loc("src/cli.c", 25, None), loc("./src/alloc.c", 204, None)];
@@ -828,7 +809,8 @@ mod tests {
             finding_dedup_axes(None, "Use After Free on teardown", "./src/cli.c", None, &trace_unlabeled);
         assert_eq!((cls2.as_str(), surf2.as_str(), sink2.as_str()), ("use_after_free", "workspace", "src/alloc.c:204"));
 
-        let (cls3, _, _) = finding_dedup_axes(None, "Out of bounds read in table", "local workspace", None, &trace_unlabeled);
+        let (cls3, _, _) =
+            finding_dedup_axes(None, "Out of bounds read in table", "local workspace", None, &trace_unlabeled);
         assert_eq!(cls3, "out_of_bounds");
     }
 
@@ -837,14 +819,9 @@ mod tests {
         let mounted = ferret_core::creds::Secrets::new(vec!["MOUNTED_COOKIE_VAL_999".into()]);
         let raw = "Tried MOUNTED_COOKIE_VAL_999 on (https://alice:pw123@api.acme.test/v1/x?api_key=leakme999), \"/v1/orders?token=relsecret777\", and `/v1/export?access_token=btsecret888` with Authorization: Bearer eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxIn0.sig1234567890";
         let scrubbed = sanitize_embedded_urls_and_text(raw, Some(&mounted));
-        for forbidden in [
-            "MOUNTED_COOKIE_VAL_999",
-            "pw123",
-            "leakme999",
-            "relsecret777",
-            "btsecret888",
-            "sig1234567890",
-        ] {
+        for forbidden in
+            ["MOUNTED_COOKIE_VAL_999", "pw123", "leakme999", "relsecret777", "btsecret888", "sig1234567890"]
+        {
             assert!(!scrubbed.contains(forbidden), "leaked `{forbidden}` in: {scrubbed}");
         }
         assert!(scrubbed.contains("https://api.acme.test/v1/x"), "{scrubbed}");

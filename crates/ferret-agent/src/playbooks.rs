@@ -57,9 +57,7 @@ pub fn valid_playbook_name(s: &str) -> bool {
         return false;
     }
     let is_alnum = |b: u8| b.is_ascii_lowercase() || b.is_ascii_digit();
-    is_alnum(bytes[0])
-        && is_alnum(bytes[bytes.len() - 1])
-        && bytes.iter().all(|&b| is_alnum(b) || b == b'-')
+    is_alnum(bytes[0]) && is_alnum(bytes[bytes.len() - 1]) && bytes.iter().all(|&b| is_alnum(b) || b == b'-')
 }
 
 /// Strip matching surrounding single or double quotes from a YAML-like scalar value.
@@ -293,7 +291,11 @@ pub fn parse_embedded_playbooks(label: &str, entries: &[(&str, &str)]) -> Result
 
 /// Load optional `playbooks/*.md` files from a filesystem pack directory.
 /// Symlinks escaping `pack_root` are rejected. A missing `playbooks/` directory returns an empty map.
-pub fn load_playbooks_dir(label: &str, pack_dir: &Path, pack_root: &Path) -> Result<BTreeMap<String, Playbook>, String> {
+pub fn load_playbooks_dir(
+    label: &str,
+    pack_dir: &Path,
+    pack_root: &Path,
+) -> Result<BTreeMap<String, Playbook>, String> {
     let pb_dir = pack_dir.join("playbooks");
     if !pb_dir.exists() {
         return Ok(BTreeMap::new());
@@ -307,8 +309,8 @@ pub fn load_playbooks_dir(label: &str, pack_dir: &Path, pack_root: &Path) -> Res
         return Err(format!("pack {label}: `playbooks` must be a directory"));
     }
 
-    let rd = std::fs::read_dir(&real_dir)
-        .map_err(|e| format!("pack {label}: playbooks directory cannot be listed: {e}"))?;
+    let rd =
+        std::fs::read_dir(&real_dir).map_err(|e| format!("pack {label}: playbooks directory cannot be listed: {e}"))?;
     let mut files = Vec::new();
     for entry in rd {
         let entry = entry.map_err(|e| format!("pack {label}: playbooks directory entry error: {e}"))?;
@@ -325,8 +327,8 @@ pub fn load_playbooks_dir(label: &str, pack_dir: &Path, pack_root: &Path) -> Res
 
     let mut out: BTreeMap<String, Playbook> = BTreeMap::new();
     for (fname, path) in files {
-        let real = std::fs::canonicalize(&path)
-            .map_err(|e| format!("pack {label}: playbooks/{fname} cannot be read: {e}"))?;
+        let real =
+            std::fs::canonicalize(&path).map_err(|e| format!("pack {label}: playbooks/{fname} cannot be read: {e}"))?;
         if !real.starts_with(pack_root) {
             return Err(format!("pack {label}: playbooks/{fname} resolves outside the pack directory"));
         }
@@ -440,14 +442,14 @@ mod tests {
         assert!(parse_playbook("t", "---\ndescription: b\n---\nbody").unwrap_err().contains("`name`"));
         assert!(parse_playbook("t", "---\nname: a\n---\nbody").unwrap_err().contains("`description`"));
         assert!(parse_playbook("t", "---\nname: Bad/Name\ndescription: b\n---\nbody").unwrap_err().contains("invalid"));
-        assert!(parse_playbook("t", "---\nname: a\ndescription: b\nextra: 1\n---\nbody").unwrap_err().contains("`extra`"));
+        assert!(parse_playbook("t", "---\nname: a\ndescription: b\nextra: 1\n---\nbody")
+            .unwrap_err()
+            .contains("`extra`"));
         assert!(parse_playbook("t", "---\nname: a\ndescription: b\n---\n   \n").unwrap_err().contains("empty"));
         let too_long = "x".repeat(MAX_DESCRIPTION_CHARS + 1);
-        assert!(
-            parse_playbook("t", &format!("---\nname: a\ndescription: {too_long}\n---\nbody"))
-                .unwrap_err()
-                .contains("exceeds")
-        );
+        assert!(parse_playbook("t", &format!("---\nname: a\ndescription: {too_long}\n---\nbody"))
+            .unwrap_err()
+            .contains("exceeds"));
     }
 
     #[test]
@@ -456,8 +458,14 @@ mod tests {
         assert_eq!(render_catalog(&empty), "");
 
         let mut map = BTreeMap::new();
-        map.insert("z-last".into(), Playbook { name: "z-last".into(), description: "Last.".into(), tags: vec![], body: "Z".into() });
-        map.insert("a-first".into(), Playbook { name: "a-first".into(), description: "First.".into(), tags: vec!["t".into()], body: "A".into() });
+        map.insert(
+            "z-last".into(),
+            Playbook { name: "z-last".into(), description: "Last.".into(), tags: vec![], body: "Z".into() },
+        );
+        map.insert(
+            "a-first".into(),
+            Playbook { name: "a-first".into(), description: "First.".into(), tags: vec!["t".into()], body: "A".into() },
+        );
         let cat = render_catalog(&map);
         assert!(cat.starts_with("# Playbooks\n"));
         assert!(cat.find("- a-first: First.").unwrap() < cat.find("- z-last: Last.").unwrap());

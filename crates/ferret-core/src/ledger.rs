@@ -166,6 +166,13 @@ pub enum LedgerOp {
         #[serde(default)]
         note: Option<String>,
     },
+    /// The operator withdraws one host of an earlier grant, exactly as it was granted (compared ignoring
+    /// ASCII case). Operator only; refused when the host is not granted now. A later `ScopeGrant` of the
+    /// same host grants it again.
+    ScopeRevoke {
+        host: String,
+        reason: String,
+    },
     /// Additive typed security observations; no change to existing op shapes.
     Security(crate::security_state::SecurityOp),
 }
@@ -451,6 +458,16 @@ pub struct ScopeGrantRecord {
     pub n: u64,
 }
 
+/// One operator withdrawal of a granted host.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ScopeRevokeRecord {
+    pub id: String,
+    /// The host as it was granted.
+    pub host: String,
+    pub reason: String,
+    pub n: u64,
+}
+
 /// The folded state of a mission. Ids are assigned by `fold`: constraints `k1…`, plan steps `p1…`,
 /// decisions `d1…`, dead ends `x1…`, reflections `r1…`, claims `c1…`, evidence `e1…`, obligations `o1…`,
 /// approvals `a1…`, questions `q1…`, finish claims `f1…`, scope grants `s1…`.
@@ -482,6 +499,9 @@ pub struct LedgerState {
     /// Operator grants of network hosts, in order. Never evicted.
     #[serde(default)]
     pub scope_grants: Vec<ScopeGrantRecord>,
+    /// Operator withdrawals of granted hosts, in order. Never evicted. Absent in older snapshots.
+    #[serde(default)]
+    pub scope_revokes: Vec<ScopeRevokeRecord>,
     /// The session that recorded each claim, in creation order (`claims[i]` was added by
     /// `claim_sessions[i]`). Kept so that a rule can be checked under the journal's append lock
     /// without a second read. Absent in older snapshots.
@@ -578,7 +598,15 @@ pub struct LedgerState {
 // grant; the letter `s` is used for nothing else). Hosts are kept as written and are not parsed; `validate`
 // requires a non-empty list, no blank entry, and no entry containing whitespace or a comma (one host per
 // entry). `granted_hosts()` returns every host granted so far, de-duplicated ignoring ASCII case, in
-// first-seen order. Release and grants are never evicted.
+// first-seen order, leaving out a host revoked after the grant that named it (below). Release and grants
+// are never evicted.
+//
+// Scope revoke (`ScopeRevoke{host, reason}`, `from_user` only): appends a `ScopeRevokeRecord` with id `v{i}`.
+// `validate` refuses a blank or whitespace/comma host or reason, and a host that is not granted now (compared
+// ignoring ASCII case, as the entry was written): the sentence lists the hosts granted now, and when a
+// wildcard grant covers the host it names that grant and says to revoke it. A grant is live unless a revoke
+// of the same host (ignoring case) has a later journal position (`n`) than the grant, so granting a host again
+// after revoking it grants it again. Revokes are never evicted; the Markdown view lists them.
 //
 // `open_items()`: plan steps `Todo`/`Doing`; obligations with no outcome; claims with status `Open`;
 // questions with `blocking` and no answer.
@@ -1027,15 +1055,23 @@ impl LedgerState {
                 let id = next_id("s", self.scope_grants.len());
                 self.scope_grants.push(ScopeGrantRecord { id, hosts: hosts.clone(), note: note.clone(), n });
             }
+            LedgerOp::ScopeRevoke { host, reason } => {
+                let id = next_id("v", self.scope_revokes.len());
+                self.scope_revokes.push(ScopeRevokeRecord { id, host: host.clone(), reason: reason.clone(), n });
+            }
         }
     }
 
-    /// Every host the operator has granted so far, de-duplicated (ignoring ASCII case) in first-seen order.
+    /// Every host the operator has granted and not revoked since, de-duplicated (ignoring ASCII case) in
+    /// first-seen order. A revoke withdraws the grants before it, not one made after it.
     pub fn granted_hosts(&self) -> Vec<String> {
         let mut out: Vec<String> = Vec::new();
-        for host in self.scope_grants.iter().flat_map(|g| g.hosts.iter()) {
-            if !out.iter().any(|h| h.eq_ignore_ascii_case(host)) {
-                out.push(host.clone());
+        for g in &self.scope_grants {
+            for host in &g.hosts {
+                let revoked = self.scope_revokes.iter().any(|r| r.n > g.n && r.host.eq_ignore_ascii_case(host));
+                if !revoked && !out.iter().any(|h| h.eq_ignore_ascii_case(host)) {
+                    out.push(host.clone());
+                }
             }
         }
         out
@@ -1374,6 +1410,36 @@ impl LedgerState {
                     return Err(needs_text("the release", "reason"));
                 }
             }
+            LedgerOp::ScopeRevoke { host, reason } => {
+                if !from_user {
+                    return Err(user_only("A network scope revoke"));
+                }
+                if blank(host) || host.chars().any(|c| c.is_whitespace() || c == ',') {
+                    return Err(format!("The host entry `{host}` is blank or contains whitespace or a comma. Give the one host to revoke, exactly as it was granted."));
+                }
+                if blank(reason) {
+                    return Err(needs_text("a scope revoke", "reason"));
+                }
+                let granted = self.granted_hosts();
+                if !granted.iter().any(|h| h.eq_ignore_ascii_case(host)) {
+                    let covering = granted.iter().find(|g| {
+                        g.strip_prefix("*.").is_some_and(|suffix| {
+                            let h = host.to_ascii_lowercase();
+                            let h = h.rsplit_once(':').map_or(h.as_str(), |(n, _)| n);
+                            h.len() > suffix.len() && h.ends_with(&format!(".{}", suffix.to_ascii_lowercase()))
+                        })
+                    });
+                    let now = if granted.is_empty() {
+                        "no host is granted now".to_string()
+                    } else {
+                        format!("granted now: {}", granted.join(", "))
+                    };
+                    return Err(match covering {
+                        Some(g) => format!("The host `{host}` is not granted by itself; the grant `{g}` covers it. Revoke `{g}` (a revoke names a grant exactly as it was written), then grant the hosts that should stay. ({now})"),
+                        None => format!("The host `{host}` is not granted, so there is nothing to revoke ({now}). Write the host exactly as it was granted."),
+                    });
+                }
+            }
             LedgerOp::ScopeGrant { hosts, .. } => {
                 if !from_user {
                     return Err(user_only("A network scope grant"));
@@ -1550,7 +1616,7 @@ impl LedgerState {
             sections.push(format!("Goal: {goal}"));
         }
 
-        if self.goal.is_some() || !self.scope_grants.is_empty() {
+        if self.goal.is_some() || !self.scope_grants.is_empty() || !self.scope_revokes.is_empty() {
             let mut s = String::new();
             if let Some(gm) = &self.goal_met {
                 if gm.status == GoalMetStatus::Open {
@@ -1943,6 +2009,16 @@ impl LedgerState {
             o.push('\n');
         }
 
+        for r in &self.scope_revokes {
+            o.push_str(&format!(
+                "- **{}** (entry {}): revoked {} — {}\n",
+                r.id,
+                r.n,
+                md_inline(&r.host),
+                md_inline(&r.reason)
+            ));
+        }
+
         o.push_str("\n## Finish claims\n\n");
         if self.finishes.is_empty() {
             o.push_str("(none)\n");
@@ -2017,6 +2093,7 @@ impl LedgerState {
             LedgerOp::ScopeGrant { hosts, note } => {
                 format!("scope granted: {}{}", hosts.join(", "), suffix(note.as_deref().unwrap_or("")))
             }
+            LedgerOp::ScopeRevoke { host, reason } => format!("scope revoked: {host}{}", suffix(reason)),
         };
         line(&s, 200)
     }
@@ -2249,8 +2326,20 @@ mod tests {
                 would_change: "a clean run of the target".into(),
             },
             LedgerOp::Decision { text: "t".into(), reason: "r".into() },
-            LedgerOp::DeadEnd { what: "w".into(), why: "y".into(), surface: None, parent_claim: None, failed_assumption: None, remaining_gap: None },
-            LedgerOp::ClaimAdd { text: "it works".into(), assets: Vec::new(), branches_from: Vec::new(), challenges: Vec::new() },
+            LedgerOp::DeadEnd {
+                what: "w".into(),
+                why: "y".into(),
+                surface: None,
+                parent_claim: None,
+                failed_assumption: None,
+                remaining_gap: None,
+            },
+            LedgerOp::ClaimAdd {
+                text: "it works".into(),
+                assets: Vec::new(),
+                branches_from: Vec::new(),
+                challenges: Vec::new(),
+            },
             LedgerOp::ClaimUpdate { id: "c1".into(), status: ClaimStatus::Supported, note: String::new() },
             LedgerOp::EvidenceAdd(ev("c1", true, true)),
             LedgerOp::ObligationOpen { kind: ObligationKind::Job, text: "job".into(), reference: "pid 4".into() },
@@ -2277,6 +2366,7 @@ mod tests {
                 hosts: vec!["a.example".into(), "b.example".into()],
                 note: Some("for the crawl".into()),
             },
+            LedgerOp::ScopeRevoke { host: "b.example".into(), reason: "out of scope".into() },
         ]
     }
 
@@ -2288,8 +2378,20 @@ mod tests {
             LedgerOp::PlanSet { steps: vec!["one".into(), "two".into()] },
             LedgerOp::PlanAdd { text: "three".into() },
             LedgerOp::Decision { text: "d".into(), reason: "r".into() },
-            LedgerOp::DeadEnd { what: "w".into(), why: "y".into(), surface: None, parent_claim: None, failed_assumption: None, remaining_gap: None },
-            LedgerOp::ClaimAdd { text: "c".into(), assets: Vec::new(), branches_from: Vec::new(), challenges: Vec::new() },
+            LedgerOp::DeadEnd {
+                what: "w".into(),
+                why: "y".into(),
+                surface: None,
+                parent_claim: None,
+                failed_assumption: None,
+                remaining_gap: None,
+            },
+            LedgerOp::ClaimAdd {
+                text: "c".into(),
+                assets: Vec::new(),
+                branches_from: Vec::new(),
+                challenges: Vec::new(),
+            },
             LedgerOp::EvidenceAdd(ev("c1", true, true)),
             LedgerOp::ObligationOpen { kind: ObligationKind::Promise, text: "o".into(), reference: String::new() },
             LedgerOp::ApprovalGrant { text: "a".into(), scope: "s".into() },
@@ -2363,7 +2465,12 @@ mod tests {
                 note: "ok".into(),
                 evidence: vec!["e2".into()],
             },
-            LedgerOp::ClaimAdd { text: "c".into(), assets: Vec::new(), branches_from: Vec::new(), challenges: Vec::new() },
+            LedgerOp::ClaimAdd {
+                text: "c".into(),
+                assets: Vec::new(),
+                branches_from: Vec::new(),
+                challenges: Vec::new(),
+            },
             LedgerOp::ClaimUpdate { id: "c1".into(), status: ClaimStatus::Withdrawn, note: "wrong".into() },
             LedgerOp::ObligationOpen { kind: ObligationKind::Job, text: "o".into(), reference: String::new() },
             LedgerOp::ObligationSettle { id: "o1".into(), outcome: "finished".into() },
@@ -2395,7 +2502,12 @@ mod tests {
     #[test]
     fn apply_ignores_unknown_ids() {
         let base = build(vec![
-            LedgerOp::ClaimAdd { text: "c".into(), assets: Vec::new(), branches_from: Vec::new(), challenges: Vec::new() },
+            LedgerOp::ClaimAdd {
+                text: "c".into(),
+                assets: Vec::new(),
+                branches_from: Vec::new(),
+                challenges: Vec::new(),
+            },
             LedgerOp::PlanAdd { text: "p".into() },
         ]);
         let mut s = base.clone();
@@ -2454,7 +2566,12 @@ mod tests {
         let s = build(vec![
             LedgerOp::ConstraintAdd { text: "a".into() },
             LedgerOp::PlanSet { steps: vec!["a".into(), "b".into()] },
-            LedgerOp::ClaimAdd { text: "c".into(), assets: Vec::new(), branches_from: Vec::new(), challenges: Vec::new() },
+            LedgerOp::ClaimAdd {
+                text: "c".into(),
+                assets: Vec::new(),
+                branches_from: Vec::new(),
+                challenges: Vec::new(),
+            },
             LedgerOp::ObligationOpen { kind: ObligationKind::Job, text: "o".into(), reference: String::new() },
             LedgerOp::ApprovalGrant { text: "a".into(), scope: "s".into() },
             LedgerOp::QuestionAsk { text: "q".into(), blocking: false },
@@ -2516,8 +2633,20 @@ mod tests {
             LedgerOp::PlanSet { steps: vec!["ok".into(), "  \n".into()] },
             LedgerOp::PlanAdd { text: " ".into() },
             LedgerOp::Decision { text: "".into(), reason: "r".into() },
-            LedgerOp::DeadEnd { what: "\t".into(), why: "y".into(), surface: None, parent_claim: None, failed_assumption: None, remaining_gap: None },
-            LedgerOp::ClaimAdd { text: "".into(), assets: Vec::new(), branches_from: Vec::new(), challenges: Vec::new() },
+            LedgerOp::DeadEnd {
+                what: "\t".into(),
+                why: "y".into(),
+                surface: None,
+                parent_claim: None,
+                failed_assumption: None,
+                remaining_gap: None,
+            },
+            LedgerOp::ClaimAdd {
+                text: "".into(),
+                assets: Vec::new(),
+                branches_from: Vec::new(),
+                challenges: Vec::new(),
+            },
             LedgerOp::ObligationOpen { kind: ObligationKind::Job, text: " ".into(), reference: String::new() },
             LedgerOp::QuestionAsk { text: "".into(), blocking: false },
             LedgerOp::FinishClaim { summary: "  ".into(), evidence: vec![] },
@@ -2528,9 +2657,31 @@ mod tests {
         refusal(&s, LedgerOp::GoalSet { text: " ".into() }, true);
         refusal(&s, LedgerOp::ConstraintAdd { text: "".into() }, true);
         // The sentence names the parameter of the `note` tool that was empty, not the field of the record.
-        let m = refusal(&s, LedgerOp::DeadEnd { what: "\t".into(), why: "y".into(), surface: None, parent_claim: None, failed_assumption: None, remaining_gap: None }, false);
+        let m = refusal(
+            &s,
+            LedgerOp::DeadEnd {
+                what: "\t".into(),
+                why: "y".into(),
+                surface: None,
+                parent_claim: None,
+                failed_assumption: None,
+                remaining_gap: None,
+            },
+            false,
+        );
         assert!(m.starts_with("The `text` of the dead end is empty."), "{m}");
-        let m = refusal(&s, LedgerOp::DeadEnd { what: "w".into(), why: "".into(), surface: None, parent_claim: None, failed_assumption: None, remaining_gap: None }, false);
+        let m = refusal(
+            &s,
+            LedgerOp::DeadEnd {
+                what: "w".into(),
+                why: "".into(),
+                surface: None,
+                parent_claim: None,
+                failed_assumption: None,
+                remaining_gap: None,
+            },
+            false,
+        );
         assert!(m.starts_with("The `why` of the dead end is empty."), "{m}");
         let m = refusal(&s, LedgerOp::Decision { text: "t".into(), reason: " ".into() }, false);
         assert!(m.starts_with("The `why` of the decision is empty."), "{m}");
@@ -2541,7 +2692,12 @@ mod tests {
     fn plan_update_rules() {
         let s = build(vec![
             LedgerOp::PlanAdd { text: "a".into() },
-            LedgerOp::ClaimAdd { text: "c".into(), assets: Vec::new(), branches_from: Vec::new(), challenges: Vec::new() },
+            LedgerOp::ClaimAdd {
+                text: "c".into(),
+                assets: Vec::new(),
+                branches_from: Vec::new(),
+                challenges: Vec::new(),
+            },
             LedgerOp::EvidenceAdd(ev("c1", true, true)),
         ]);
         let upd = |status, note: &str, evidence: Vec<&str>| LedgerOp::PlanUpdate {
@@ -2562,7 +2718,12 @@ mod tests {
 
     #[test]
     fn claim_update_rules() {
-        let mut ops = vec![LedgerOp::ClaimAdd { text: "c".into(), assets: Vec::new(), branches_from: Vec::new(), challenges: Vec::new() }];
+        let mut ops = vec![LedgerOp::ClaimAdd {
+            text: "c".into(),
+            assets: Vec::new(),
+            branches_from: Vec::new(),
+            challenges: Vec::new(),
+        }];
         let upd = |status, note: &str| LedgerOp::ClaimUpdate { id: "c1".into(), status, note: note.into() };
         let s = build(ops.clone());
         let m = refusal(&s, upd(ClaimStatus::Supported, ""), false);
@@ -2582,7 +2743,12 @@ mod tests {
 
     #[test]
     fn evidence_add_rules() {
-        let s = build(vec![LedgerOp::ClaimAdd { text: "c".into(), assets: Vec::new(), branches_from: Vec::new(), challenges: Vec::new() }]);
+        let s = build(vec![LedgerOp::ClaimAdd {
+            text: "c".into(),
+            assets: Vec::new(),
+            branches_from: Vec::new(),
+            challenges: Vec::new(),
+        }]);
         assert!(s.validate(&LedgerOp::EvidenceAdd(ev("c1", true, true)), false).is_ok());
         let mut no_note = ev("c1", true, true);
         no_note.note = "  ".into();
@@ -2628,7 +2794,12 @@ mod tests {
                 text: "benchmark job".into(),
                 reference: String::new(),
             },
-            LedgerOp::ClaimAdd { text: "it is fast".into(), assets: Vec::new(), branches_from: Vec::new(), challenges: Vec::new() },
+            LedgerOp::ClaimAdd {
+                text: "it is fast".into(),
+                assets: Vec::new(),
+                branches_from: Vec::new(),
+                challenges: Vec::new(),
+            },
             LedgerOp::QuestionAsk { text: "blocking q".into(), blocking: true },
             LedgerOp::QuestionAsk { text: "idle q".into(), blocking: false },
         ]);
@@ -2679,8 +2850,18 @@ mod tests {
             LedgerOp::ObligationOpen { kind: ObligationKind::Job, text: "a".into(), reference: String::new() },
             LedgerOp::ObligationOpen { kind: ObligationKind::Job, text: "b".into(), reference: String::new() },
             LedgerOp::ObligationSettle { id: "o1".into(), outcome: "x".into() },
-            LedgerOp::ClaimAdd { text: "a".into(), assets: Vec::new(), branches_from: Vec::new(), challenges: Vec::new() },
-            LedgerOp::ClaimAdd { text: "b".into(), assets: Vec::new(), branches_from: Vec::new(), challenges: Vec::new() },
+            LedgerOp::ClaimAdd {
+                text: "a".into(),
+                assets: Vec::new(),
+                branches_from: Vec::new(),
+                challenges: Vec::new(),
+            },
+            LedgerOp::ClaimAdd {
+                text: "b".into(),
+                assets: Vec::new(),
+                branches_from: Vec::new(),
+                challenges: Vec::new(),
+            },
             LedgerOp::ClaimUpdate { id: "c2".into(), status: ClaimStatus::Withdrawn, note: "n".into() },
             LedgerOp::QuestionAsk { text: "a".into(), blocking: true },
             LedgerOp::QuestionAsk { text: "b".into(), blocking: true },
@@ -2742,7 +2923,12 @@ mod tests {
                 reference: String::new(),
             },
             LedgerOp::ObligationSettle { id: "o2".into(), outcome: "kept".into() },
-            LedgerOp::ClaimAdd { text: "parser handles nesting".into(), assets: Vec::new(), branches_from: Vec::new(), challenges: Vec::new() },
+            LedgerOp::ClaimAdd {
+                text: "parser handles nesting".into(),
+                assets: Vec::new(),
+                branches_from: Vec::new(),
+                challenges: Vec::new(),
+            },
             LedgerOp::EvidenceAdd(ev("c1", true, true)),
             LedgerOp::Decision { text: "use nom".into(), reason: "speed".into() },
             LedgerOp::Decision { text: "drop serde".into(), reason: "size".into() },
@@ -2817,7 +3003,12 @@ mod tests {
             LedgerOp::GoalSet { text: long.clone() },
             LedgerOp::ConstraintAdd { text: long.clone() },
             LedgerOp::PlanAdd { text: long.clone() },
-            LedgerOp::ClaimAdd { text: "é".repeat(100), assets: Vec::new(), branches_from: Vec::new(), challenges: Vec::new() },
+            LedgerOp::ClaimAdd {
+                text: "é".repeat(100),
+                assets: Vec::new(),
+                branches_from: Vec::new(),
+                challenges: Vec::new(),
+            },
         ]);
         let b = s.brief(&BriefOpts { max_decisions: 1, max_dead_ends: 1, max_line: 20, ..BriefOpts::default() });
         // the operator's words are never cut
@@ -2863,14 +3054,24 @@ mod tests {
             });
         }
         for i in 0..settled {
-            ops.push(LedgerOp::ClaimAdd { text: format!("settled claim {i}"), assets: Vec::new(), branches_from: Vec::new(), challenges: Vec::new() });
+            ops.push(LedgerOp::ClaimAdd {
+                text: format!("settled claim {i}"),
+                assets: Vec::new(),
+                branches_from: Vec::new(),
+                challenges: Vec::new(),
+            });
             ops.push(LedgerOp::ClaimUpdate {
                 id: format!("c{}", i + 1),
                 status: ClaimStatus::Withdrawn,
                 note: "no".into(),
             });
         }
-        ops.push(LedgerOp::ClaimAdd { text: "still open".into(), assets: Vec::new(), branches_from: Vec::new(), challenges: Vec::new() });
+        ops.push(LedgerOp::ClaimAdd {
+            text: "still open".into(),
+            assets: Vec::new(),
+            branches_from: Vec::new(),
+            challenges: Vec::new(),
+        });
         build(ops)
     }
 
@@ -2934,8 +3135,18 @@ mod tests {
         assert!(b.contains("(1 older settled not shown: c1;"), "{b}");
         // an open claim older than the settled ones is kept at cap 0
         let s = build(vec![
-            LedgerOp::ClaimAdd { text: "first, open".into(), assets: Vec::new(), branches_from: Vec::new(), challenges: Vec::new() },
-            LedgerOp::ClaimAdd { text: "second".into(), assets: Vec::new(), branches_from: Vec::new(), challenges: Vec::new() },
+            LedgerOp::ClaimAdd {
+                text: "first, open".into(),
+                assets: Vec::new(),
+                branches_from: Vec::new(),
+                challenges: Vec::new(),
+            },
+            LedgerOp::ClaimAdd {
+                text: "second".into(),
+                assets: Vec::new(),
+                branches_from: Vec::new(),
+                challenges: Vec::new(),
+            },
             LedgerOp::ClaimUpdate { id: "c2".into(), status: ClaimStatus::Withdrawn, note: "no".into() },
         ]);
         let b = s.brief(&BriefOpts { max_claims: 0, ..BriefOpts::default() });
@@ -2999,7 +3210,12 @@ mod tests {
             });
         }
         for i in 0..74 {
-            ops.push(LedgerOp::ClaimAdd { text: text("claim", i), assets: Vec::new(), branches_from: Vec::new(), challenges: Vec::new() });
+            ops.push(LedgerOp::ClaimAdd {
+                text: text("claim", i),
+                assets: Vec::new(),
+                branches_from: Vec::new(),
+                challenges: Vec::new(),
+            });
             if i < 60 {
                 ops.push(LedgerOp::ClaimUpdate {
                     id: format!("c{}", i + 1),
@@ -3120,7 +3336,12 @@ mod tests {
                 note: String::new(),
                 evidence: vec![],
             });
-            ops.push(LedgerOp::ClaimAdd { text: format!("claim {i}"), assets: Vec::new(), branches_from: Vec::new(), challenges: Vec::new() });
+            ops.push(LedgerOp::ClaimAdd {
+                text: format!("claim {i}"),
+                assets: Vec::new(),
+                branches_from: Vec::new(),
+                challenges: Vec::new(),
+            });
             ops.push(LedgerOp::ClaimUpdate { id: format!("c{i}"), status: ClaimStatus::Withdrawn, note: "no".into() });
             ops.push(LedgerOp::ObligationOpen {
                 kind: ObligationKind::Job,
@@ -3216,7 +3437,12 @@ mod tests {
     fn with_goal_and_run() -> LedgerState {
         build(vec![
             LedgerOp::GoalSet { text: "g".into() },
-            LedgerOp::ClaimAdd { text: "it runs".into(), assets: Vec::new(), branches_from: Vec::new(), challenges: Vec::new() },
+            LedgerOp::ClaimAdd {
+                text: "it runs".into(),
+                assets: Vec::new(),
+                branches_from: Vec::new(),
+                challenges: Vec::new(),
+            },
             LedgerOp::EvidenceAdd(ev("c1", true, true)),
         ])
     }
@@ -3232,13 +3458,27 @@ mod tests {
     #[test]
     fn goal_met_is_absent_before_a_goal_and_open_after() {
         assert_eq!(LedgerState::default().goal_met, None);
-        assert_eq!(build(vec![LedgerOp::ClaimAdd { text: "c".into(), assets: Vec::new(), branches_from: Vec::new(), challenges: Vec::new() }]).goal_met, None);
+        assert_eq!(
+            build(vec![LedgerOp::ClaimAdd {
+                text: "c".into(),
+                assets: Vec::new(),
+                branches_from: Vec::new(),
+                challenges: Vec::new()
+            }])
+            .goal_met,
+            None
+        );
         let s = build(vec![LedgerOp::GoalSet { text: "g".into() }]);
         assert_eq!(s.goal_met.as_ref().map(|g| g.status), Some(GoalMetStatus::Open));
         // Setting the goal again does not reopen a conclusion.
         let s = build(vec![
             LedgerOp::GoalSet { text: "g".into() },
-            LedgerOp::ClaimAdd { text: "c".into(), assets: Vec::new(), branches_from: Vec::new(), challenges: Vec::new() },
+            LedgerOp::ClaimAdd {
+                text: "c".into(),
+                assets: Vec::new(),
+                branches_from: Vec::new(),
+                challenges: Vec::new(),
+            },
             LedgerOp::EvidenceAdd(ev("c1", true, true)),
             conclude(GoalMetStatus::Supported, &["e1"]),
             LedgerOp::GoalSet { text: "g2".into() },
@@ -3250,7 +3490,12 @@ mod tests {
     fn goal_met_needs_a_goal_and_execution_evidence() {
         // before any goal
         let s = build(vec![
-            LedgerOp::ClaimAdd { text: "c".into(), assets: Vec::new(), branches_from: Vec::new(), challenges: Vec::new() },
+            LedgerOp::ClaimAdd {
+                text: "c".into(),
+                assets: Vec::new(),
+                branches_from: Vec::new(),
+                challenges: Vec::new(),
+            },
             LedgerOp::EvidenceAdd(ev("c1", true, true)),
         ]);
         for st in [GoalMetStatus::Supported, GoalMetStatus::Refuted] {
@@ -3262,7 +3507,12 @@ mod tests {
         assert!(s.validate(&conclude(GoalMetStatus::Refuted, &["e1"]), false).is_ok());
         let folded = build(vec![
             LedgerOp::GoalSet { text: "g".into() },
-            LedgerOp::ClaimAdd { text: "c".into(), assets: Vec::new(), branches_from: Vec::new(), challenges: Vec::new() },
+            LedgerOp::ClaimAdd {
+                text: "c".into(),
+                assets: Vec::new(),
+                branches_from: Vec::new(),
+                challenges: Vec::new(),
+            },
             LedgerOp::EvidenceAdd(ev("c1", true, true)),
             conclude(GoalMetStatus::Refuted, &["e1"]),
         ]);
@@ -3278,7 +3528,12 @@ mod tests {
         // static-only basis
         let s = build(vec![
             LedgerOp::GoalSet { text: "g".into() },
-            LedgerOp::ClaimAdd { text: "c".into(), assets: Vec::new(), branches_from: Vec::new(), challenges: Vec::new() },
+            LedgerOp::ClaimAdd {
+                text: "c".into(),
+                assets: Vec::new(),
+                branches_from: Vec::new(),
+                challenges: Vec::new(),
+            },
             LedgerOp::EvidenceAdd(static_ev("c1")),
             LedgerOp::EvidenceAdd(ev("c1", true, true)),
         ]);
@@ -3291,7 +3546,12 @@ mod tests {
         // evidence that does not support, or is not attested, is refused
         let s = build(vec![
             LedgerOp::GoalSet { text: "g".into() },
-            LedgerOp::ClaimAdd { text: "c".into(), assets: Vec::new(), branches_from: Vec::new(), challenges: Vec::new() },
+            LedgerOp::ClaimAdd {
+                text: "c".into(),
+                assets: Vec::new(),
+                branches_from: Vec::new(),
+                challenges: Vec::new(),
+            },
             LedgerOp::EvidenceAdd(ev("c1", false, true)),
             LedgerOp::EvidenceAdd(ev("c1", true, false)),
         ]);
@@ -3312,7 +3572,12 @@ mod tests {
         // A forged Open entry cannot retract a conclusion.
         let mut s = build(vec![
             LedgerOp::GoalSet { text: "g".into() },
-            LedgerOp::ClaimAdd { text: "c".into(), assets: Vec::new(), branches_from: Vec::new(), challenges: Vec::new() },
+            LedgerOp::ClaimAdd {
+                text: "c".into(),
+                assets: Vec::new(),
+                branches_from: Vec::new(),
+                challenges: Vec::new(),
+            },
             LedgerOp::EvidenceAdd(ev("c1", true, true)),
             conclude(GoalMetStatus::Supported, &["e1"]),
         ]);
@@ -3335,7 +3600,12 @@ mod tests {
     fn concluded_and_finished(status: GoalMetStatus) -> Vec<LedgerOp> {
         vec![
             LedgerOp::GoalSet { text: "g".into() },
-            LedgerOp::ClaimAdd { text: "it runs".into(), assets: Vec::new(), branches_from: Vec::new(), challenges: Vec::new() },
+            LedgerOp::ClaimAdd {
+                text: "it runs".into(),
+                assets: Vec::new(),
+                branches_from: Vec::new(),
+                challenges: Vec::new(),
+            },
             LedgerOp::EvidenceAdd(ev("c1", true, true)),
             conclude(status, &["e1"]),
             LedgerOp::FinishClaim { summary: "done".into(), evidence: vec![] },
@@ -3444,7 +3714,12 @@ mod tests {
     fn goal_met_is_not_an_ordinary_open_claim() {
         let s = build(vec![
             LedgerOp::GoalSet { text: "g".into() },
-            LedgerOp::ClaimAdd { text: "c".into(), assets: Vec::new(), branches_from: Vec::new(), challenges: Vec::new() },
+            LedgerOp::ClaimAdd {
+                text: "c".into(),
+                assets: Vec::new(),
+                branches_from: Vec::new(),
+                challenges: Vec::new(),
+            },
             LedgerOp::EvidenceAdd(ev("c1", true, true)),
             LedgerOp::ClaimUpdate { id: "c1".into(), status: ClaimStatus::Supported, note: String::new() },
         ]);
@@ -3464,7 +3739,12 @@ mod tests {
         let ops = |st| {
             vec![
                 LedgerOp::GoalSet { text: "g".into() },
-                LedgerOp::ClaimAdd { text: "c".into(), assets: Vec::new(), branches_from: Vec::new(), challenges: Vec::new() },
+                LedgerOp::ClaimAdd {
+                    text: "c".into(),
+                    assets: Vec::new(),
+                    branches_from: Vec::new(),
+                    challenges: Vec::new(),
+                },
                 LedgerOp::EvidenceAdd(ev("c1", true, true)),
                 conclude(st, &["e1"]),
             ]
@@ -3544,6 +3824,67 @@ mod tests {
     }
 
     #[test]
+    fn a_scope_revoke_is_operator_only_withdraws_the_grant_and_a_regrant_restores_it() {
+        let grant =
+            |hosts: &[&str]| LedgerOp::ScopeGrant { hosts: hosts.iter().map(|h| h.to_string()).collect(), note: None };
+        let revoke = |host: &str, reason: &str| LedgerOp::ScopeRevoke { host: host.into(), reason: reason.into() };
+        let s =
+            build(vec![LedgerOp::GoalSet { text: "g".into() }, grant(&["a.example", "*.b.example", "127.0.0.1:9"])]);
+        // A tool call cannot revoke.
+        let m = refusal(&s, revoke("a.example", "r"), false);
+        assert!(m.contains("operator's own words") && m.contains("cannot be written by a tool call"), "{m}");
+        // Blank or malformed entries and a blank reason.
+        assert!(refusal(&s, revoke(" ", "r"), true).contains("blank"));
+        assert!(refusal(&s, revoke("a.example b.example", "r"), true).contains("whitespace"));
+        assert!(refusal(&s, revoke("a.example", " "), true).contains("reason"));
+        // A host that is not granted: the sentence lists what is granted.
+        let m = refusal(&s, revoke("c.example", "r"), true);
+        assert!(m.contains("not granted") && m.contains("granted now: a.example, *.b.example, 127.0.0.1:9"), "{m}");
+        // A host a wildcard grant covers: the sentence names the grant to revoke.
+        let m = refusal(&s, revoke("x.b.example", "r"), true);
+        assert!(m.contains("`*.b.example` covers it") && m.contains("Revoke `*.b.example`"), "{m}");
+        let m = refusal(&s, revoke("x.b.example:8080", "r"), true);
+        assert!(m.contains("`*.b.example` covers it"), "{m}");
+        assert!(s.validate(&revoke("A.Example", "scope"), true).is_ok(), "compared ignoring case");
+        // The fold: the host leaves granted_hosts, the others stay, the record is kept.
+        let s = build(vec![
+            LedgerOp::GoalSet { text: "g".into() },
+            grant(&["a.example", "*.b.example"]),
+            revoke("A.example", "wrong target"),
+        ]);
+        assert_eq!(s.granted_hosts(), ["*.b.example"]);
+        assert_eq!(s.scope_revokes.len(), 1);
+        assert_eq!((s.scope_revokes[0].id.as_str(), s.scope_revokes[0].n), ("v1", 3));
+        assert!(s.brief(&BriefOpts::default()).contains("authorized hosts: *.b.example"));
+        let md = s.render_markdown();
+        assert!(md.contains("- **v1** (entry 3): revoked A.example — wrong target"), "{md}");
+        // Revoked twice is refused the second time.
+        assert!(refusal(&s, revoke("a.example", "again"), true).contains("not granted"));
+        // Granting it again, later, grants it again; an earlier revoke does not withdraw the later grant.
+        let s = build(vec![
+            LedgerOp::GoalSet { text: "g".into() },
+            grant(&["a.example"]),
+            revoke("a.example", "r"),
+            grant(&["a.example", "d.example"]),
+        ]);
+        assert_eq!(s.granted_hosts(), ["a.example", "d.example"]);
+        // Only the revoked host of a multi-host grant leaves.
+        let s = build(vec![
+            LedgerOp::GoalSet { text: "g".into() },
+            grant(&["x.example", "y.example"]),
+            revoke("x.example", "r"),
+        ]);
+        assert_eq!(s.granted_hosts(), ["y.example"]);
+        // The wire form.
+        let op: Result<LedgerOp, _> = serde_json::from_str(r#"{"op":"scope_revoke","host":"a.example","reason":"r"}"#);
+        assert!(matches!(op, Ok(LedgerOp::ScopeRevoke { .. })));
+        // A snapshot written before revokes existed folds with none.
+        let old = r#"{"goal":"g","constraints":[],"plan":[],"decisions":[],"dead_ends":[],"claims":[],"evidence":[],"obligations":[],"approvals":[],"questions":[],"finishes":[],"entries":1}"#;
+        let st: LedgerState = serde_json::from_str(old).unwrap_or_else(|e| panic!("{e}"));
+        assert!(st.scope_revokes.is_empty());
+    }
+
+    #[test]
     fn a_journal_written_before_these_records_still_folds() {
         // The entries as the base version wrote them: no goal-met, release or scope-grant fields anywhere.
         let lines = [
@@ -3582,8 +3923,15 @@ mod tests {
     }
 
     fn goal_with(evs: Vec<EvidenceInput>) -> LedgerState {
-        let mut ops =
-            vec![LedgerOp::GoalSet { text: "g".into() }, LedgerOp::ClaimAdd { text: "c".into(), assets: Vec::new(), branches_from: Vec::new(), challenges: Vec::new() }];
+        let mut ops = vec![
+            LedgerOp::GoalSet { text: "g".into() },
+            LedgerOp::ClaimAdd {
+                text: "c".into(),
+                assets: Vec::new(),
+                branches_from: Vec::new(),
+                challenges: Vec::new(),
+            },
+        ];
         ops.extend(evs.into_iter().map(LedgerOp::EvidenceAdd));
         build(ops)
     }
@@ -3629,7 +3977,12 @@ mod tests {
 
     #[test]
     fn a_grade_that_contradicts_the_kind_is_refused() {
-        let s = build(vec![LedgerOp::ClaimAdd { text: "c".into(), assets: Vec::new(), branches_from: Vec::new(), challenges: Vec::new() }]);
+        let s = build(vec![LedgerOp::ClaimAdd {
+            text: "c".into(),
+            assets: Vec::new(),
+            branches_from: Vec::new(),
+            challenges: Vec::new(),
+        }]);
         let run_but_static = EvidenceInput { kind: EvidenceKind::Static, ..graded("c1", "bash", EvidenceGrade::Run) };
         let analysis_but_exec =
             EvidenceInput { kind: EvidenceKind::Execution, ..graded("c1", "dep_scan", EvidenceGrade::Analysis) };
@@ -3682,7 +4035,12 @@ mod tests {
         assert!(brief.contains("- c1 [open] c (evidence: e1 analysis by dep_scan, e2 run, e3 read)"), "{brief}");
         let met = build(vec![
             LedgerOp::GoalSet { text: "g".into() },
-            LedgerOp::ClaimAdd { text: "c".into(), assets: Vec::new(), branches_from: Vec::new(), challenges: Vec::new() },
+            LedgerOp::ClaimAdd {
+                text: "c".into(),
+                assets: Vec::new(),
+                branches_from: Vec::new(),
+                challenges: Vec::new(),
+            },
             LedgerOp::EvidenceAdd(graded("c1", "bash", EvidenceGrade::Run)),
             conclude_with(&["e1"]),
         ]);
@@ -3705,7 +4063,12 @@ mod tests {
         use crate::security_state::{AssetInput, AssetKind, SecurityOp};
         let s = build(vec![
             LedgerOp::GoalSet { text: "Audit the service".into() },
-            LedgerOp::ClaimAdd { text: "Host responds".into(), assets: Vec::new(), branches_from: Vec::new(), challenges: Vec::new() },
+            LedgerOp::ClaimAdd {
+                text: "Host responds".into(),
+                assets: Vec::new(),
+                branches_from: Vec::new(),
+                challenges: Vec::new(),
+            },
             LedgerOp::EvidenceAdd(ev("c1", true, true)),
             LedgerOp::Security(SecurityOp::AssetUpsert {
                 asset: AssetInput {
@@ -3735,9 +4098,19 @@ mod tests {
 
         let mut s = build(vec![
             LedgerOp::GoalSet { text: "Verify auth bypass".into() },
-            LedgerOp::ClaimAdd { text: "Endpoint allows unauth read".into(), assets: Vec::new(), branches_from: Vec::new(), challenges: Vec::new() },
+            LedgerOp::ClaimAdd {
+                text: "Endpoint allows unauth read".into(),
+                assets: Vec::new(),
+                branches_from: Vec::new(),
+                challenges: Vec::new(),
+            },
             LedgerOp::EvidenceAdd(ev("c1", true, true)),
-            LedgerOp::ClaimAdd { text: "Secondary check".into(), assets: Vec::new(), branches_from: Vec::new(), challenges: Vec::new() },
+            LedgerOp::ClaimAdd {
+                text: "Secondary check".into(),
+                assets: Vec::new(),
+                branches_from: Vec::new(),
+                challenges: Vec::new(),
+            },
             LedgerOp::EvidenceAdd(static_ev("c2")),
         ]);
         assert!(!s.claim_is_live("c999"));
@@ -3839,14 +4212,18 @@ mod tests {
         assert!(s.validate(&withdraw_fn, false).is_ok());
         s.apply(&entry(8, withdraw_fn));
 
-        let refute_c1 = LedgerOp::ClaimUpdate { id: "c1".into(), status: ClaimStatus::Refuted, note: "disproved".into() };
+        let refute_c1 =
+            LedgerOp::ClaimUpdate { id: "c1".into(), status: ClaimStatus::Refuted, note: "disproved".into() };
         assert!(s.validate(&refute_c1, false).is_ok());
         s.apply(&entry(9, refute_c1));
         assert!(!s.claim_is_live("c1"));
 
         // GoalMetSet refuses execution evidence e1 because parent claim c1 is Refuted (alone or mixed with e2).
         let err_single = refusal(&s, conclude(GoalMetStatus::Supported, &["e1"]), false);
-        assert!(err_single.contains("e1") && err_single.contains("c1") && err_single.contains("refuted or withdrawn"), "{err_single}");
+        assert!(
+            err_single.contains("e1") && err_single.contains("c1") && err_single.contains("refuted or withdrawn"),
+            "{err_single}"
+        );
         let err_mixed = refusal(&s, conclude(GoalMetStatus::Supported, &["e1", "e2"]), false);
         assert!(err_mixed.contains("e1") && err_mixed.contains("c1"), "{err_mixed}");
 
@@ -3896,16 +4273,13 @@ mod tests {
         assert_eq!(serde_json::to_string(&cl_op).unwrap(), legacy_claim_json);
 
         // Old folded DeadEnd and Claim snapshots without new fields also deserialize cleanly.
-        let legacy_de: DeadEnd =
-            serde_json::from_str(r#"{"id":"x1","what":"w","why":"y","n":1}"#).unwrap();
+        let legacy_de: DeadEnd = serde_json::from_str(r#"{"id":"x1","what":"w","why":"y","n":1}"#).unwrap();
         assert_eq!(
             (legacy_de.surface, legacy_de.parent_claim, legacy_de.failed_assumption, legacy_de.remaining_gap),
             (None, None, None, None)
         );
-        let legacy_claim: Claim = serde_json::from_str(
-            r#"{"id":"c1","text":"t","status":"open","note":"","evidence":[]}"#,
-        )
-        .unwrap();
+        let legacy_claim: Claim =
+            serde_json::from_str(r#"{"id":"c1","text":"t","status":"open","note":"","evidence":[]}"#).unwrap();
         assert!(legacy_claim.branches_from.is_empty() && legacy_claim.challenges.is_empty());
 
         // 2. Lineage-enriched ClaimAdd & DeadEnd round-trip, validate, fold, and render cleanly.

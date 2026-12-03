@@ -428,12 +428,7 @@ pub fn present_for_profile(spec: &ToolSpec, dialect: Dialect, profile: ToolProfi
         m.insert("properties".into(), Value::Object(props));
         m.insert("required".into(), Value::Array(required));
     }
-    ToolSpec {
-        name: spec.name.clone(),
-        description: rename_text(&spec.description),
-        parameters,
-        class: spec.class,
-    }
+    ToolSpec { name: spec.name.clone(), description: rename_text(&spec.description), parameters, class: spec.class }
 }
 
 // ---------------------------------------------------------------------------------------------
