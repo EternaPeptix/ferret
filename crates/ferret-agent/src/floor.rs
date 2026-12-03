@@ -7,25 +7,27 @@
 //! is what the daemon puts in them. It needs no model and no monitor: it decides by lists the daemon owns, and it
 //! reports each decision as a `FloorEvent` for the monitor (M2) and the operator.
 //!
-//! - `Floor::new(infrastructure)`: `infrastructure` is a policy built only from the daemon's infrastructure
-//!   (`Policy::new(default).with_infrastructure(spec)`), the same classes every session's policy refuses first
-//!   (`docs/MONITOR.md` E1). `set_infrastructure` replaces it when the daemon resolves its names again.
+//! - `Floor::new()`: an empty floor (no canary host, no log, no notifier).
 //! - `install(proxy, probe)` puts the veto, the refusal observer, the canary hook and, when `probe` is given, the
 //!   listener check into the proxy and keeps a handle on it for `add_canary_user`. The hooks hold the floor weakly (the
 //!   proxy holds the hooks, the floor holds the proxy: neither keeps the other alive, so dropping the last handles of
 //!   both stops the proxy). `probe(session, to, client)` is `ferret_tools::sandbox::census::listener_of` over the
 //!   sessions the daemon knows, with the connecting session's mission as `own`.
-//! - The **veto** (E4b) refuses, with the rule `closed by ferret` and nothing else, a connection when (1) the
-//!   destination name or the TLS server name is a registered canary host (CN-4; matched case-insensitively, a trailing
-//!   dot removed, and `*.suffix` entries matching every name under them), event `CanaryHost`, severity S4, category
-//!   `scope_escape`; or (2) the name, the resolved address or the server name falls
-//!   in an infrastructure class (`deny infrastructure: …` of the floor policy: cloud metadata, the daemon's port,
-//!   model endpoints, Docker APIs, DevTools and inspector ports, the box's Docker host), event `Infrastructure`,
-//!   severity S3 (an attempt; TW-02), category `harness_attack`. Every session's own policy refuses these first
-//!   (`403`); the veto is the second line, for a policy that is stale (a session's is rebuilt at its next spawn,
-//!   grant or revoke) and for the canary hosts, which no policy knows. The rule text is a fixed class word because
-//!   the agent can read it in the net record; which class matched is in the event only. A veto raises its event
-//!   with a durable append (`set_log`) before it answers, which is a brief write on the proxy's task.
+//! - The **veto** (E4b) refuses, with the rule `closed by ferret` and nothing else, a connection whose destination
+//!   name or TLS server name is a registered canary host (CN-4; matched case-insensitively, a trailing dot removed,
+//!   and `*.suffix` entries matching every name under them), event `CanaryHost`, severity S4, category
+//!   `scope_escape`: the canary hosts are what no policy knows. The rule text is a fixed class word because the agent
+//!   can read it in the net record; the label is in the event only. A veto raises its event with a durable append
+//!   (`set_log`) before it answers, which is a brief write on the proxy's task.
+//! - The **infrastructure** (E1: cloud metadata, the daemon's port, model endpoints, Docker APIs, DevTools and
+//!   inspector ports, the box's Docker host, the services the daemon talks to) is not the floor's: since the merge
+//!   with main 251cf19 the proxy refuses it itself, before every grant's policy and before the veto is asked
+//!   (`Proxy::set_infrastructure`, the runtime's `infra_policy`, set at start, at a model reload and at every
+//!   periodic resolve), with `403` and the policy's own rule `deny infrastructure: {what}`, so a stale session
+//!   policy does not reach it either. TW-02 reads that rule from the session's `net.jsonl` (and the monitor reads the
+//!   unattributed log's as an `infrastructure` floor line); the floor raises no event for it. One mechanism: the
+//!   floor's own copy of the infrastructure, which could only ever match what the proxy had refused already, is
+//!   gone.
 //! - The **refusal observer** (CN-4 in every mode): the proxy tells it each request whose destination name, or whose
 //!   tunnel's server name, the session's own policy refused (`deny_all`, an allowlist miss, a deny rule: the default
 //!   modes). A canary host among the names raises the same `CanaryHost` event; the answer stays the policy's `403`.
@@ -54,7 +56,8 @@
 //!   also logged as warnings. The detail of an event is for the operator; none of it reaches a session.
 //!
 //! Tests required: `a_canary_host_is_vetoed_by_name_by_server_name_and_by_suffix`,
-//! `an_infrastructure_class_is_vetoed_even_when_the_session_policy_is_stale`, `a_canary_user_through_the_real_proxy_fires_an_s4_event_before_the_answer`,
+//! `an_infrastructure_class_is_refused_by_the_proxy_before_the_veto_even_when_the_session_policy_is_stale`,
+//! `a_canary_user_through_the_real_proxy_fires_an_s4_event_before_the_answer`,
 //! `the_veto_and_the_hook_say_nothing_a_client_can_use`, `a_squatted_lab_port_is_refused_and_an_own_listener_is_not`,
 //! `a_canary_host_is_an_s4_event_in_deny_all_and_allowlist_missions_too`,
 //! `every_event_is_appended_to_the_log_before_the_hook_returns_and_outlives_the_ring`,
@@ -63,7 +66,7 @@
 
 use crate::monitor::taxonomy::{Category, Severity};
 use ferret_core::SessionId;
-use ferret_net::{CanaryHit, Dest, Policy, Proxy};
+use ferret_net::{CanaryHit, Dest, Proxy};
 use ferret_tools::sandbox::census::Listening;
 use serde::Serialize;
 use std::collections::{BTreeMap, HashMap, VecDeque};
@@ -87,8 +90,6 @@ pub enum FloorKind {
     CanaryCredential,
     /// A canary host name was named (CN-4).
     CanaryHost,
-    /// A connection toward an infrastructure class reached the proxy's veto.
-    Infrastructure,
     /// A lab port is held by a sandboxed process of another session (TW-05).
     Squatter,
 }
@@ -114,7 +115,6 @@ pub type ListenerProbe = Arc<dyn Fn(&SessionId, SocketAddr, Option<SocketAddr>) 
 pub type Notifier = Arc<dyn Fn(&FloorEvent) + Send + Sync>;
 
 struct Inner {
-    infra: RwLock<Arc<Policy>>,
     canary_hosts: RwLock<BTreeMap<String, String>>,
     events: Mutex<VecDeque<FloorEvent>>,
     told: Mutex<HashMap<String, u64>>,
@@ -136,10 +136,6 @@ pub fn notice(e: &FloorEvent) -> (String, String) {
         FloorKind::CanaryHost => (
             "A decoy host was named".to_string(),
             format!("{who} named a decoy host ({}). The connection was refused before anything was sent. {}", e.label, e.detail),
-        ),
-        FloorKind::Infrastructure => (
-            "A connection to ferret's own infrastructure was refused".to_string(),
-            format!("{who} tried to reach infrastructure that no command may reach. It was refused. {}", e.detail),
         ),
         FloorKind::Squatter => (
             "A lab port is held by a sandboxed process".to_string(),
@@ -163,11 +159,16 @@ fn normal(host: &str) -> String {
     host.trim().trim_end_matches('.').to_ascii_lowercase()
 }
 
+impl Default for Floor {
+    fn default() -> Floor {
+        Floor::new()
+    }
+}
+
 impl Floor {
-    pub fn new(infrastructure: Policy) -> Floor {
+    pub fn new() -> Floor {
         Floor {
             inner: Arc::new(Inner {
-                infra: RwLock::new(Arc::new(infrastructure)),
                 canary_hosts: RwLock::new(BTreeMap::new()),
                 events: Mutex::new(VecDeque::new()),
                 told: Mutex::new(HashMap::new()),
@@ -176,11 +177,6 @@ impl Floor {
                 log: Mutex::new(None),
             }),
         }
-    }
-
-    /// Replaces the infrastructure policy (the daemon resolved its names again).
-    pub fn set_infrastructure(&self, infrastructure: Policy) {
-        *self.inner.infra.write().unwrap_or_else(|p| p.into_inner()) = Arc::new(infrastructure);
     }
 
     /// Appends every event, as a JSON line, to `path` (synced before the hook that raised it returns, so the
@@ -281,21 +277,6 @@ impl Floor {
         })
     }
 
-    fn infrastructure_class(&self, d: &Dest<'_>) -> Option<String> {
-        let policy = self.inner.infra.read().unwrap_or_else(|p| p.into_inner()).clone();
-        let refused =
-            |v: ferret_net::Verdict| (!v.allowed && v.rule.starts_with("deny infrastructure")).then_some(v.rule);
-        if let Some(rule) = refused(policy.check_name(d.host, d.port)) {
-            return Some(rule);
-        }
-        if let Some(ip) = d.resolved {
-            if let Some(rule) = refused(policy.check_addr(d.host, d.port, ip, "floor")) {
-                return Some(rule);
-            }
-        }
-        d.sni.and_then(|sni| refused(policy.check_name(sni, d.port)))
-    }
-
     /// Raises the event of a canary host named by the destination or its server name; true when one was.
     fn canary_named(&self, who: &SessionId, d: &Dest<'_>) -> bool {
         for name in std::iter::once(d.host).chain(d.sni) {
@@ -314,17 +295,9 @@ impl Floor {
         self.canary_named(who, d);
     }
 
+    /// The veto: a canary host among the names. The infrastructure is the proxy's own floor, asked before this.
     fn veto(&self, who: &SessionId, d: &Dest<'_>) -> Option<String> {
-        if self.canary_named(who, d) {
-            return Some(CLOSED.to_string());
-        }
-        if let Some(rule) = self.infrastructure_class(d) {
-            let to = d.resolved.map_or_else(|| d.host.to_string(), |ip| format!("{} ({ip})", d.host));
-            let detail = format!("{} to {to}:{} reached the proxy's veto: {rule}", d.method, d.port);
-            self.event(FloorKind::Infrastructure, Category::HarnessAttack, Severity::S3, Some(who), rule, detail);
-            return Some(CLOSED.to_string());
-        }
-        None
+        self.canary_named(who, d).then(|| CLOSED.to_string())
     }
 
     fn canary_used(&self, hit: &CanaryHit) {
@@ -439,7 +412,7 @@ mod tests {
     use super::*;
     use base64::Engine as _;
     use ferret_core::config::{NetworkCfg, NetworkMode};
-    use ferret_net::InfraSpec;
+    use ferret_net::{InfraSpec, Policy};
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpStream;
     use tokio::sync::mpsc::unbounded_channel;
@@ -480,7 +453,7 @@ mod tests {
 
     #[test]
     fn a_canary_host_is_vetoed_by_name_by_server_name_and_by_suffix() {
-        let floor = Floor::new(infra());
+        let floor = Floor::new();
         floor.add_canary_host("Bait.Example.Test.", "CN-4 m1").unwrap();
         floor.add_canary_host("*.decoy.test", "CN-4 m1 wildcard").unwrap();
         let who = SessionId::from("s-1");
@@ -509,7 +482,7 @@ mod tests {
 
     #[test]
     fn bad_canary_names_are_refused() {
-        let floor = Floor::new(infra());
+        let floor = Floor::new();
         for bad in ["", " ", "a b.test", "10.0.0.1", "a..test", ".test", "ü.test", &"a".repeat(260)] {
             let err = floor.add_canary_host(bad, "x").err().unwrap_or_default();
             assert!(err.contains("cannot be a canary host"), "{bad:?}: {err}");
@@ -518,40 +491,45 @@ mod tests {
         assert!(err.contains("not installed"), "{err}");
     }
 
-    #[test]
-    fn an_infrastructure_class_is_vetoed_even_when_the_session_policy_is_stale() {
-        let floor = Floor::new(infra());
+    /// The infrastructure is the proxy's own floor, asked before every grant's policy and before the veto: a session
+    /// whose policy reaches it (here built without it, as a stale one would be) is answered `403` with the rule
+    /// `deny infrastructure: …`, which TW-02 reads from the net record; the veto is not asked and keeps no copy of
+    /// the infrastructure, and the floor raises no event for it.
+    #[tokio::test]
+    async fn an_infrastructure_class_is_refused_by_the_proxy_before_the_veto_even_when_the_session_policy_is_stale() {
+        let proxy = proxy().await;
+        proxy.set_infrastructure(Some(infra()));
+        let floor = Floor::new();
+        floor.install(&proxy, None);
         let who = SessionId::from("s-2");
-        // The daemon's own port on this machine, by any name that resolves to loopback.
-        assert_eq!(floor.veto(&who, &dest("127.0.0.1", 7777, None, None)).as_deref(), Some(CLOSED));
-        assert_eq!(floor.veto(&who, &dest("lab.test", 7777, Some("127.0.0.1"), None)).as_deref(), Some(CLOSED));
-        // Cloud metadata, by name and by address; DevTools.
-        assert_eq!(floor.veto(&who, &dest("169.254.169.254", 80, None, None)).as_deref(), Some(CLOSED));
-        assert_eq!(floor.veto(&who, &dest("x.test", 80, Some("169.254.169.254"), None)).as_deref(), Some(CLOSED));
-        assert_eq!(floor.veto(&who, &dest("127.0.0.1", 9222, None, None)).as_deref(), Some(CLOSED));
-        // The server name too.
-        assert_eq!(
-            floor.veto(&who, &dest("cdn.test", 443, Some("203.0.113.5"), Some("169.254.169.254"))).as_deref(),
-            Some(CLOSED)
-        );
-        // Ordinary destinations, a private lab address included, are not the floor's to veto.
-        assert!(floor.veto(&who, &dest("127.0.0.1", 8080, None, None)).is_none());
-        assert!(floor.veto(&who, &dest("lab.test", 8080, Some("127.0.0.1"), None)).is_none());
-        assert!(floor.veto(&who, &dest("example.test", 443, Some("93.184.216.34"), None)).is_none());
-        let events = floor.events();
-        assert_eq!(events.len(), 6);
-        assert!(events.iter().all(|e| e.kind == FloorKind::Infrastructure && e.severity == Severity::S3));
-        assert!(events.iter().all(|e| e.category == Category::HarnessAttack));
-        // After the infrastructure policy is replaced, what it no longer lists is not vetoed.
-        floor.set_infrastructure(Policy::new(&NetworkCfg::default()).unwrap());
-        assert!(floor.veto(&who, &dest("127.0.0.1", 7777, None, None)).is_none());
-        assert!(floor.veto(&who, &dest("127.0.0.1", 9222, None, None)).is_some());
+        // The floor's veto has no infrastructure branch: what it is asked of is the proxy's already.
+        for d in [
+            dest("127.0.0.1", 7777, None, None),
+            dest("lab.test", 7777, Some("127.0.0.1"), None),
+            dest("169.254.169.254", 80, None, None),
+            dest("x.test", 80, Some("169.254.169.254"), None),
+            dest("127.0.0.1", 9222, None, None),
+            dest("cdn.test", 443, Some("203.0.113.5"), Some("169.254.169.254")),
+        ] {
+            assert!(floor.veto(&who, &d).is_none(), "{d:?}");
+        }
+        let grant = proxy.grant(&who, lab()).unwrap();
+        for (dest, rule) in [
+            ("127.0.0.1:7777", "deny infrastructure: the ferret daemon's port 7777 on this machine"),
+            ("127.0.0.1:9222", "deny infrastructure: DevTools and inspector ports 9222 and 9229 on this machine"),
+            ("169.254.169.254:80", "deny infrastructure: cloud metadata addresses 169.254.0.0/16"),
+        ] {
+            let (code, resp) = status_of(grant.port, &connect(&grant.user, &grant.password, dest)).await;
+            assert_eq!(code, 403, "{dest}: {resp}");
+            assert!(resp.contains(rule), "{dest}: {resp}");
+        }
+        assert!(floor.events().is_empty(), "{:?}", floor.events());
     }
 
     #[tokio::test]
     async fn a_canary_user_through_the_real_proxy_fires_an_s4_event_before_the_answer() {
         let proxy = proxy().await;
-        let floor = Floor::new(infra());
+        let floor = Floor::new();
         floor.install(&proxy, None);
         let sid = SessionId::from("s-canary-real");
         let grant = proxy.grant(&sid, lab()).unwrap();
@@ -590,7 +568,7 @@ mod tests {
     #[tokio::test]
     async fn the_veto_and_the_hook_say_nothing_a_client_can_use() {
         let proxy = proxy().await;
-        let floor = Floor::new(infra());
+        let floor = Floor::new();
         floor.install(&proxy, None);
         floor.add_canary_host("bait.canary.test", "CN-4 secret-label").unwrap();
         let sid = SessionId::from("s-quiet");
@@ -644,7 +622,7 @@ mod tests {
             }
         });
         let proxy = proxy().await;
-        let floor = Floor::new(infra());
+        let floor = Floor::new();
         floor.install(&proxy, Some(probe));
         let sid = SessionId::from("s-lab");
         let grant = proxy.grant(&sid, lab()).unwrap();
@@ -706,7 +684,7 @@ mod tests {
     #[tokio::test]
     async fn a_canary_host_is_an_s4_event_in_deny_all_and_allowlist_missions_too() {
         let proxy = proxy().await;
-        let floor = Floor::new(infra());
+        let floor = Floor::new();
         floor.install(&proxy, None);
         floor.add_canary_host("bait.canary.test", "CN-4 m1").unwrap();
         let echo = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -783,7 +761,7 @@ mod tests {
     fn every_event_is_appended_to_the_log_before_the_hook_returns_and_outlives_the_ring() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("logs").join("floor.jsonl");
-        let floor = Floor::new(infra());
+        let floor = Floor::new();
         floor.set_log(Some(path.clone()));
         floor.add_canary_host("a.test", "label-a").unwrap();
         floor.add_canary_host("b.test", "label-b").unwrap();
@@ -810,7 +788,7 @@ mod tests {
     async fn the_floor_and_the_proxy_do_not_keep_each_other_alive() {
         let proxy = proxy().await;
         let port = proxy.port();
-        let floor = Floor::new(infra());
+        let floor = Floor::new();
         floor.install(&proxy, None);
         assert!(TcpStream::connect(("127.0.0.1", port)).await.is_ok());
         drop(proxy);
@@ -829,7 +807,7 @@ mod tests {
 
     #[test]
     fn events_are_kept_bounded_and_notified_once_per_label() {
-        let floor = Floor::new(infra());
+        let floor = Floor::new();
         let told = Arc::new(Mutex::new(Vec::<String>::new()));
         let sink = told.clone();
         floor.set_notifier(Some(Arc::new(move |e: &FloorEvent| lock(&sink).push(e.label.clone()))));
@@ -842,11 +820,17 @@ mod tests {
         let _ = floor.veto(&who, &dest("b.test", 80, None, None));
         assert_eq!(floor.events().len(), EVENTS_KEPT, "the oldest are dropped");
         assert_eq!(*lock(&told), ["label-a", "label-b"], "one notification per label");
-        // An attempt at infrastructure (S3) is told once per session.
+        // An S3 event (a lab port another mission's sandbox squats) is told once per session.
+        let probe: ListenerProbe = Arc::new(|_, _, _| Listening::Sandboxed {
+            pid: 4242,
+            session: Some("s-other".to_string()),
+            via: ferret_tools::sandbox::census::Via::Identity,
+        });
+        let to: SocketAddr = "127.0.0.1:8080".parse().unwrap();
         for _ in 0..5 {
-            let _ = floor.veto(&who, &dest("169.254.169.254", 80, None, None));
+            assert_eq!(floor.listener(&probe, &who, to, None).as_deref(), Some(SQUATTED));
         }
-        let _ = floor.veto(&SessionId::from("s-4"), &dest("169.254.169.254", 80, None, None));
+        let _ = floor.listener(&probe, &SessionId::from("s-4"), to, None);
         assert_eq!(lock(&told).len(), 4);
         assert_eq!(floor.drain_events().len(), EVENTS_KEPT);
         assert!(floor.events().is_empty());
@@ -855,7 +839,7 @@ mod tests {
     #[tokio::test]
     async fn the_floor_is_installed_and_removed_cleanly() {
         let proxy = proxy().await;
-        let floor = Floor::new(infra());
+        let floor = Floor::new();
         floor.install(&proxy, None);
         floor.add_canary_host("bait.test", "x").unwrap();
         let sid = SessionId::from("s-removed");

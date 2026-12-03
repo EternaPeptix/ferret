@@ -984,8 +984,9 @@ impl Core {
         if matches!(rec.author, Author::User) {
             let text = match &rec.event {
                 // The echo of an answered item carries the agent's own text in its header; only the operator's
-                // answer is authorization (the answer itself is in `InboxResolved`).
-                Event::UserMessage { text, .. } => Some(crate::texts::without_inbox_echo(text).to_string()),
+                // answer is authorization (the answer itself is in `InboxResolved`). What ferret composed into the
+                // message from agents' notes and the workspace (a watch wave's graph state, attached files) is not.
+                Event::UserMessage { text, .. } => Some(crate::texts::operator_words(text).to_string()),
                 Event::InboxResolved { answer, .. } => Some(answer.clone()),
                 _ => None,
             };

@@ -360,7 +360,8 @@ These are the places where ferret does less than the text above might suggest.
   never by running `ps`, so a full process table does not blind it; a group it cannot inspect is still signalled unless
   its leader is known to have been replaced.
 - **The proxy can cut, veto and bind names, within limits.** `Runtime::cut_mission` ends a mission's open tunnels within a
-  second; the proxy refuses a destination the daemon's veto closes (decoy hosts, ferret's infrastructure) before it looks it up;
+  second; the proxy refuses ferret's infrastructure itself, before any session's policy, and a destination the daemon's veto
+  closes (decoy hosts) before it looks it up;
   and it reads a `CONNECT` tunnel's TLS ClientHello before relaying, so a name other than the destination's (or another name
   the policy allows) and an encrypted ClientHello naming another host (or none) are refused, as is a hello behind a TLS alert or a record with a version other than 3.x; Chromium's placeholder ECH extension, which carries the real name, passes. Only the first flight is judged: a tunnel that starts in
   plaintext and upgrades (STARTTLS), a second ClientHello, and a Host header that differs from a matching name inside the

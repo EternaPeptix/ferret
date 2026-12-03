@@ -1483,8 +1483,8 @@ head within 10 s gets `400`.
   how many were left out; the API has no reader for that file, and these decisions are not published.
 - **Cut, veto, server names, decoys** (`docs/MONITOR.md` §2.2, E4). `Proxy::cut`/`cut_sessions` end a session's open
   tunnels and forwards (`Runtime::cut_mission` for a mission) within a second. A synchronous veto
-  (`Proxy::set_veto`, installed by `ferret-agent::floor`) refuses decoy hosts and infrastructure before any lookup, with `502`
-  and a fixed sentence. After the `200` of a `CONNECT` and before any byte goes upstream the proxy reads the client's first
+  (`Proxy::set_veto`, installed by `ferret-agent::floor`) refuses decoy hosts before any lookup, with `502` and a fixed
+  sentence; the infrastructure is refused before it by the proxy itself (`Proxy::set_infrastructure`, `403`). After the `200` of a `CONNECT` and before any byte goes upstream the proxy reads the client's first
   flight: a TLS ClientHello must name the destination or another name the session's policy allows (the record then carries
   `sni`), and an encrypted ClientHello, an unreadable one, or none for a destination that is a name is refused; a flight
   that is not TLS passes. A decoy proxy user (`add_canary_user`) never authenticates, is answered as an unknown user and

@@ -26,8 +26,9 @@
 //! `(config key, host:port)`: the Signal bridge's `signal.http_url` and the mail inbox's `mail.host`, each on its
 //! port as a model endpoint is, rule `deny infrastructure: {key} {host:port}`) and `extra`
 //! (`network.infrastructure`, same grammar as `deny`, CIDR blocks too). An entry naming this machine
-//! (`localhost`, a loopback or unspecified literal) is a rule for the machine, so the name and every
-//! address spelling are one thing; any other IP literal is its exact address (and port). A name entry
+//! (`localhost`, a name under `.localhost` such as `ollama.localhost:11434`, a loopback or unspecified literal) is a
+//! rule for the machine, so the name and every address spelling are one thing; any other IP literal is its exact
+//! address (and port). A name entry
 //! matches the name only, so the daemon also passes `InfraSpec.resolved`: the addresses it resolved for
 //! those names (each an exact-address rule on the entry's port, every port for a Docker host), which
 //! refuse the same host reached by an IP literal (granted or not), a short name or an alias, and
@@ -568,8 +569,10 @@ impl InfraRule {
     }
 
     /// One configured entry: a CIDR block (every port), or a pattern as in `network.deny`. A pattern
-    /// naming this machine (`localhost`, a loopback or unspecified literal) becomes a loopback rule, so a
-    /// name and the address it resolves to are one thing; any other IP literal is its exact address.
+    /// naming this machine (`localhost`, a name under `.localhost`, a loopback or unspecified literal) becomes a
+    /// loopback rule, so a name and the address it resolves to are one thing (macOS and systemd-resolved resolve
+    /// every `*.localhost` name to this machine, and `infra::resolve` does not look them up); any other IP literal
+    /// is its exact address.
     fn parse(label: String, entry: &str) -> Result<InfraRule, String> {
         let text = entry.trim();
         if let Some((a, p)) = text.split_once('/') {
@@ -584,7 +587,9 @@ impl InfraRule {
         }
         let pattern = Pattern::parse(text)?;
         let kind = match &pattern.kind {
-            Kind::Exact(h) if h == "localhost" => InfraKind::Loopback { ports: pattern.port.map(|p| vec![p]) },
+            Kind::Exact(h) if h == "localhost" || h.ends_with(".localhost") => {
+                InfraKind::Loopback { ports: pattern.port.map(|p| vec![p]) }
+            }
             Kind::Exact(h) => match h.parse::<IpAddr>() {
                 Ok(a) if is_local_literal(a) => InfraKind::Loopback { ports: pattern.port.map(|p| vec![p]) },
                 Ok(a) => {
@@ -1986,6 +1991,33 @@ mod tests {
         assert!(p.check_name("tailnet.test", 1).allowed);
         assert!(p.check_addr("x.test", 1, ip("100.64.2.1"), "r").allowed);
         assert!(p.check_name("other-box", 22).allowed);
+    }
+
+    /// A model endpoint named under `.localhost` (`ollama.localhost:11434`) is this machine, as `localhost` is: its port
+    /// is refused on every loopback and unspecified spelling and on every `*.localhost` name, and the early sentence of
+    /// a grant of `127.0.0.1:11434` names it. Other ports stay as the policy says.
+    #[test]
+    fn a_model_endpoint_under_dot_localhost_is_this_machine_on_its_port() {
+        let spec = InfraSpec { model_endpoints: vec!["Ollama.Localhost:11434".into()], ..InfraSpec::default() };
+        let p = Policy::new(&cfg(NetworkMode::Open, &[], &[], &["127.0.0.0/8", "::1", "0.0.0.0/8"]))
+            .unwrap()
+            .with_infrastructure(&spec)
+            .unwrap();
+        for host in ["ollama.localhost", "other.localhost", "localhost", "127.0.0.1", "127.9.9.9", "::1", "0.0.0.0"] {
+            let v = p.check_name(host, 11434);
+            assert!(infra_rule(&v), "{host}: {v:?}");
+        }
+        for addr in ["127.0.0.1", "::1", "::ffff:127.0.0.1", "0.0.0.0", "::"] {
+            let v = p.check_addr("rebind.test", 11434, ip(addr), "r");
+            assert!(infra_rule(&v), "{addr}: {v:?}");
+            assert_eq!(p.infrastructure_verdict("rebind.test", 11434, Some(ip(addr))).map(|v| v.rule), Some(v.rule));
+        }
+        assert_eq!(
+            p.infrastructure_refusal("127.0.0.1:11434").as_deref(),
+            Some("deny infrastructure: model endpoint Ollama.Localhost:11434")
+        );
+        assert!(p.check_name("127.0.0.1", 11435).allowed);
+        assert!(p.check_addr("rebind.test", 11435, ip("127.0.0.1"), "r").allowed);
     }
 
     /// The services the daemon talks to for the operator (the Signal bridge, the mail inbox) are refused on their port

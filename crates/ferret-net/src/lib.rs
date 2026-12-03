@@ -22,8 +22,8 @@ pub use inject::Inject;
 pub use pace::{render_noise_profile_prompt, Governor, HostNoise, NoiseProfile};
 pub use policy::{InfraAddr, InfraSpec, Policy, Verdict};
 pub use proxy::{
-    host_listed, AuditFn, CanaryFn, CanaryHit, Dest, Limits, ListenerFn, Proxy, ProxyError, ReferenceGrant, RefusalFn,
-    SessionGrant, VetoFn, CHECK_METHOD, RULE_HEADER,
+    host_listed, is_cut_rule, AuditFn, CanaryFn, CanaryHit, Dest, Limits, ListenerFn, Proxy, ProxyError,
+    ReferenceGrant, RefusalFn, SessionGrant, VetoFn, CHECK_METHOD, RULE_HEADER,
 };
 pub use rewrite::{
     AssessmentUa, HeaderMatch, RewriteAction, RewriteMatcher, RewritePhase, RewriteRule, RewriteSet, RewriteStore,

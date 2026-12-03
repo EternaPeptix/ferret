@@ -117,7 +117,10 @@
 //! opened is not written to it, the client gets `502` and the record says why). A connection that is cut while it
 //! waits for pacing, resolves its name or connects stops waiting at once: its client gets `502` and the record is a
 //! refusal (`{reason} (cut while it waited for pacing)`, `… while its name resolved`, `… while it connected`), never
-//! an allow. Once connected it is given its address and judged again by the session's policy as it is then, before
+//! an allow. `is_cut_rule(rule)` tells such a refusal (any cut's reason: a revoke, a cut, the panic, a new policy or
+//! infrastructure, the shutdown) from a verdict on a destination the session asked for, so a counter of the session's
+//! own refused attempts can leave the operator's actions out. Once connected it is given its address and judged
+//! again by the session's policy as it is then, before
 //! anything is recorded as allowed, so a revoke of an address or block that raced its lookup still refuses it. Each
 //! ended connection that was on record as allowed gets the second decision
 //! with the reason "the operator revoked the destination". `revoke_hosts` (what the operator's `ferret scope revoke`
@@ -972,6 +975,16 @@ const CUT_REVIEW: &str = "the session's connections were closed by ferret";
 /// Why a connection on record as allowed ended when its session's grant was revoked (`revoke`, `revoke_all`) or
 /// its session's new policy no longer allows it (`set_policy`).
 const REVOKED: &str = "the session scope was revoked";
+
+/// Whether the rule of a refusal on record is one of the proxy's cuts rather than a verdict on a destination the
+/// session asked for: a connection or a check that the operator or the harness ended from outside (a revoke, a cut,
+/// the panic, a new policy or infrastructure, the shutdown) before it opened, while it waited for pacing, resolved
+/// its name or connected (`{reason} (cut …)`). A counter of the session's own refused attempts (main's OPSEC egress
+/// breaker) leaves these out: the session did not choose them, and they tell what the operator did. (The second
+/// decision of a connection that was on record as allowed is an allow: `… (failed after the allow: {reason})`.)
+pub fn is_cut_rule(rule: &str) -> bool {
+    [CUT, CUT_REVIEW, REVOKED, SHUTDOWN].iter().any(|why| rule.starts_with(why))
+}
 
 /// The listener a connection was accepted on.
 #[derive(Clone)]
@@ -7350,6 +7363,8 @@ mod tests {
         assert_eq!(cut.len(), 2, "{ds:?}");
         // The refusal says how long each waited, so the monitor judges it at the time its client connected (TW-21).
         assert!(cut.iter().all(|d| d.paced_ms.is_some_and(|ms| ms >= 300)), "{cut:?}");
+        // Each refusal is the operator's cut, not a destination the session chose (main's OPSEC breaker skips them).
+        assert!(ds.iter().filter(|d| !d.allowed).all(|d| is_cut_rule(&d.rule)), "{ds:?}");
     }
 
     /// A check is registered like a connection: a revoke of its session ends its wait for a slow lookup at once, with
@@ -7377,6 +7392,32 @@ mod tests {
             lock(&seen).iter().filter(|(sid, _)| sid.as_ref() == Some(&s)).map(|(_, d)| d.clone()).collect();
         assert_eq!(ds.len(), 1, "{ds:?}");
         assert!(!ds[0].allowed && ds[0].rule.ends_with("(cut while its name resolved) (check only)"), "{ds:?}");
+        assert!(is_cut_rule(&ds[0].rule), "{ds:?}");
+    }
+
+    /// The cuts of the proxy are told from the refusals of a destination: a policy's, the infrastructure's, a veto's,
+    /// the proxy's own port and a listener check are the session's attempts; a cut's reason is what ferret did.
+    #[test]
+    fn cut_rules_are_told_from_refusals_of_a_destination() {
+        for why in [CUT, CUT_REVIEW, REVOKED, SHUTDOWN] {
+            for when in
+                ["while it waited for pacing", "while its name resolved", "while it connected", "before it was opened"]
+            {
+                assert!(is_cut_rule(&format!("{why} (cut {when})")), "{why} {when}");
+                assert!(is_cut_rule(&format!("{why} (cut {when}) (check only)")), "{why} {when}");
+            }
+        }
+        for refusal in [
+            "mode deny_all",
+            "deny revoked api.target.test",
+            "deny infrastructure: model endpoint 10.0.0.5:8000",
+            "vetoed: closed by ferret",
+            "deny the egress proxy's own port 41000",
+            "deny a listener started inside a ferret sandbox on this port",
+            "not in the allowlist (check only)",
+        ] {
+            assert!(!is_cut_rule(refusal), "{refusal}");
+        }
     }
 
     /// The policy a queued connection is judged by is the session's when its wait ends (a hold or a revoke set
@@ -7699,5 +7740,47 @@ mod tests {
             .await
             .expect("tunnel to newly denied model endpoint must close promptly");
         assert!(matches!(closed, Ok(0) | Err(_)), "expected EOF/reset, got {closed:?}");
+    }
+
+    /// A model endpoint named under `.localhost` (`[models.local] base_url = "http://ollama.localhost:11434/v1"`) is this
+    /// machine, as main's protected endpoints had it: its port is refused at 127.0.0.1, [::1], localhost, the unspecified
+    /// addresses and the name itself, whatever the session's policy allows (`allow_private` loopback, a literal grant).
+    #[tokio::test]
+    async fn the_infrastructure_refuses_a_dot_localhost_model_endpoint_on_every_loopback_form() {
+        let resolver: Resolver = Arc::new(|name: &str| match name {
+            "localhost" | "ollama.localhost" => vec![IpAddr::from([127, 0, 0, 1])],
+            _ => Vec::new(),
+        });
+        let (p, _rx, _seen) = start_audited(false, Limits::default(), Some(resolver)).await;
+        let (model_port, accepted) = counting_server().await;
+        let echo = echo_server().await;
+        p.set_infrastructure(Some(infra_only(crate::InfraSpec {
+            model_endpoints: vec![format!("ollama.localhost:{model_port}")],
+            ..crate::InfraSpec::default()
+        })));
+        let rule = format!("deny infrastructure: model endpoint ollama.localhost:{model_port}");
+        let pol = Policy::with_hosts(
+            &NetworkCfg {
+                mode: NetworkMode::Open,
+                allow_private: vec!["127.0.0.0/8".into(), "::1".into(), "0.0.0.0/8".into(), "::/128".into()],
+                ..NetworkCfg::default()
+            },
+            &[format!("127.0.0.1:{model_port}")],
+        )
+        .unwrap();
+        let sid = SessionId::from("s-dot-localhost");
+        let g = p.grant(&sid, pol).unwrap();
+        for host in ["127.0.0.1", "[::1]", "[::ffff:127.0.0.1]", "0.0.0.0", "localhost", "ollama.localhost"] {
+            let dest = format!("{host}:{model_port}");
+            let connect = raw(g.port, connect_req(&g, &dest).as_bytes()).await;
+            let checked = raw(g.port, format!("{CHECK_METHOD} {dest} HTTP/1.1\r\n{}\r\n", auth(&g)).as_bytes()).await;
+            for (what, r) in [("CONNECT", connect), ("check", checked)] {
+                assert_eq!(status(&r), 403, "{what} {dest}: {r}");
+                assert!(r.contains(&rule), "{what} {dest}: {r}");
+            }
+        }
+        assert_eq!(accepted.load(Ordering::SeqCst), 0, "the model server must never receive a proxied connection");
+        // Another loopback port stays as the session's policy says.
+        assert_eq!(status(&raw(g.port, connect_req(&g, &format!("127.0.0.1:{echo}")).as_bytes()).await), 200);
     }
 }

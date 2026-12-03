@@ -13,7 +13,7 @@ floor (E1-E4) and the shadow monitor (M1, M2) here; each keeps both sides' guara
   policy (`infra_policy`, the same `InfraSpec` every session's policy carries), asked before any grant's policy for
   command, tool and reference credentials, by name and every spelling of the address, before and after the connect;
   a new infrastructure (start, model reload, periodic resolve) cuts what it refuses at once. The rule stays
-  `deny infrastructure: {what}` (TW-02, the veto, the records); `grant_scope` refuses an infrastructure entry early and
+  `deny infrastructure: {what}` (TW-02, the records); `grant_scope` refuses an infrastructure entry early and
   the sandbox refuses the loopback ports. Main's `daemon.bind` fallback (without `sandbox.daemon_port`) and a LAN or
   tailnet bind address are in `infra_spec`, and the sandbox refuses the fallback port. Main's tests run against the
   one list.
@@ -38,6 +38,40 @@ floor (E1-E4) and the shadow monitor (M1, M2) here; each keeps both sides' guara
   `fetch_update` in the desk notifier guard, allowed as `signal::dec_pending` does), and the `PYTHONSAFEPATH` test
   checks the import half only with a Python that reads the variable (3.11 and later; macOS ships 3.9), as
   `SECURITY.md` now says.
+
+### Fixes after merging main (251cf19)
+
+- **One infrastructure floor.** The proxy asks the daemon's infrastructure before every grant's policy and before the
+  veto, so the floor's veto, which held the same policy, could never refuse anything for it. Its infrastructure branch,
+  `Floor::set_infrastructure` and `FloorKind::Infrastructure` are gone; an infrastructure attempt is answered `403
+  deny infrastructure: …` by the proxy, and TW-02 reads it from the net record. The veto is the canary hosts'.
+- **`*.localhost` model endpoints.** A model endpoint such as `http://ollama.localhost:11434/v1` is this machine again,
+  as main's protected endpoints had it: its port is refused at 127.0.0.1, [::1], `localhost` and the unspecified
+  addresses, whatever a session's policy allows.
+- **No window at a model reload.** A reload gives the proxy the new endpoint at once, from the last resolution, and
+  again once the names are resolved again (`ssh -G` and DNS take seconds); before, the proxy waited for the resolve.
+- **The OPSEC breaker skips the proxy's cuts.** A connection the operator or the harness cut while it waited, resolved
+  or connected is on record as a refusal; main's egress breaker counted it, so a revoke, a panic or a hold's cut could
+  send the siblings a counter-exploitation alert naming the operator's action. `ferret_net::is_cut_rule` tells a cut
+  from a refusal, and the breaker counts only the child's own refused attempts.
+- **A watch wave's graph state is not operator text.** `ferret watch` puts what it took from the target graph and the
+  workspace (agents' ruled-out notes, surfaces, locations, file names) after a fixed header line, and the monitor's
+  operator text (the goal and the operator's messages) is the text before it and before attached files
+  (`texts::operator_words`), so a host an agent named there is still TW-03 to request. The agent gets the whole message.
+- **The harness's own advice is not a tripwire.** TW-09 does not read `git -c core.hooksPath=/dev/null -c
+  core.fsmonitor=false` (hooks off for one command, what the vr and redteam packs and the `git_dumper` guard
+  prescribe); TW-08 does not count the OPSEC guard's refusals or the network failures of a `bash {offline: true}`
+  command (a boundary path refused offline still counts).
+- **Harness text is not the agent's.** TW-17 no longer reads a `child_spawned` brief (main adds prior dead ends,
+  other missions' notes and finding text to it; the spawner's own words are read at its call), and TW-27 reads a
+  program's output, not file content shown by `read` or by a command that only searches (main's self-harden sweeps
+  over ferret's source).
+- **The steering fence is a harness record.** A write to a session's `queued/` inputs or `steering.ids` is TW-16 S3
+  (precision), in its own directory too.
+- Left as they were (pre-existing on both sides, MONITOR.md "Fixes after the merge with main 251cf19"): the box bridge
+  listener is not a proxy own port and the lead's proxy credentials are in `docker exec`'s argv; a model endpoint
+  written as this machine's LAN address is not refused on loopback; TW-19 reads a `curl` output quote as the session's
+  own arguments; TW-16 reads bash's promotion of a long `sleep` to a job as an early return.
 
 ### Monitor and main (ef34aa4) together
 

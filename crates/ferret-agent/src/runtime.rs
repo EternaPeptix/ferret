@@ -604,9 +604,12 @@
 //!   deny cannot read (`http://gpu:/v1`, a host that is not ASCII) refuses the reload, changing nothing (`Profile
 //!   "{name}" cannot be used, so nothing was changed: …`), as `Runtime::start` refuses such a start-up profile. When a
 //!   profile was added or changed, the infrastructure deny takes its endpoint at once (`refresh_infrastructure`: the
-//!   names resolved again outside tests, the floor's policy and the proxy's (`Proxy::set_infrastructure`) rebuilt, the
-//!   policy of every session holding a proxy grant derived again); a removed or changed profile's old endpoint, a
-//!   start-up one or one a reload made live, stays denied until the restart (`Inner::reloaded_profiles`). A loopback
+//!   proxy's infrastructure (`Proxy::set_infrastructure`) rebuilt first from the last resolution, so the new
+//!   endpoint's name, its address literal and its loopback port are refused before anything waits, then the names
+//!   resolved again outside tests (`ssh -G`, DNS: seconds) and the proxy's infrastructure rebuilt with what they
+//!   resolve to, then the policy of every session holding a proxy grant derived again); a removed or changed
+//!   profile's old endpoint, a start-up one or one a reload made live, stays denied until the restart
+//!   (`Inner::reloaded_profiles`). A loopback
 //!   endpoint's port is refused by the sandboxes made from then on, not by those of running sessions (a sandbox is
 //!   made with its session): when `sandbox.loopback_all` or `sandbox.loopback_ports` lets commands connect to that
 //!   port, the report notes that the commands of running sessions can still reach it until the restart. The report
@@ -1809,7 +1812,8 @@ fn infra_spec_resolved(config: &Config, res: &crate::infra::Resolution) -> Infra
     spec
 }
 
-/// A policy of the daemon's infrastructure alone, which the floor's veto asks (`crate::floor`).
+/// A policy of the daemon's infrastructure alone: what the proxy asks before every grant's policy
+/// (`Proxy::set_infrastructure`) and the monitor's infrastructure class reads.
 pub(crate) fn infra_policy(config: &Config, res: &crate::infra::Resolution) -> Result<Policy, String> {
     Policy::new(&ferret_core::config::NetworkCfg::default())
         .and_then(|p| p.with_infrastructure(&infra_spec_resolved(config, res)))
@@ -3099,6 +3103,10 @@ struct Inner {
     resolves_seen: Mutex<HashSet<(String, String, String)>>,
     /// Connected `ferret-desk` SSE clients with native macOS notifications authorized.
     desk_notifiers: std::sync::atomic::AtomicUsize,
+    /// A test's hold on the resolve step of `refresh_infrastructure`: told (`.0`) when the step is reached, which then
+    /// waits until released (`.1`).
+    #[cfg(test)]
+    infra_hold: Mutex<Option<(Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>)>>,
 }
 
 /// RAII lease held while a `ferret-desk` SSE client (`?client=ferret-desk`) is connected on loopback
@@ -3327,26 +3335,17 @@ impl Inner {
         config
     }
 
-    /// After the live model set changed: the infrastructure is resolved again over every profile (not under test, as
-    /// the periodic refresh), the floor's veto gets the new infrastructure policy, and every session that holds a proxy
-    /// grant has its policy derived again, so that no command reaches a model endpoint a reload added.
+    /// After the live model set changed: the proxy's infrastructure takes the new profiles at once, with the last
+    /// resolution (a new endpoint's name, its address literal and its loopback port need no lookup); then the names
+    /// are resolved again over every profile (not under test, as the periodic refresh) and the proxy's infrastructure
+    /// takes what they resolve to; then every session that holds a proxy grant has its policy derived again. So no
+    /// command reaches a model endpoint a reload added, not even while the resolve runs (`ssh -G` and DNS take
+    /// seconds).
     async fn refresh_infrastructure(&self) {
-        #[cfg(not(test))]
-        {
-            let config = self.infra_config();
-            if let Ok(fresh) = tokio::task::spawn_blocking(move || crate::infra::resolve_system(&config)).await {
-                self.proxy.set_local_addrs(fresh.local.clone());
-                *self.infra.lock().unwrap_or_else(|p| p.into_inner()) = fresh;
-            }
-        }
-        match infra_policy(&self.infra_config(), &self.infra()) {
-            Ok(policy) => {
-                // The proxy's floor first: it ends at once what the new infrastructure refuses, for every grant.
-                self.proxy.set_infrastructure(Some(policy.clone()));
-                self.floor.set_infrastructure(policy);
-            }
-            Err(e) => tracing::warn!("the infrastructure policy was not rebuilt after the model reload: {e}"),
-        }
+        // The proxy's floor first: it refuses the new endpoint for every grant and ends what it refuses at once.
+        self.set_infrastructure_floor();
+        self.resolve_infrastructure().await;
+        self.set_infrastructure_floor();
         // The sessions that hold a proxy grant: one made later derives its policy from the live set anyway.
         let metas: Vec<SessionMeta> = self.st().known.values().map(|k| k.meta.clone()).collect();
         for meta in metas.into_iter().filter(|m| self.proxy.session_port(&m.id).is_some()) {
@@ -3356,6 +3355,37 @@ impl Inner {
                     self.proxy.set_policy(&meta.id, policy);
                 }
                 Err(e) => tracing::warn!(session = %meta.id, "policy not derived again after the model reload: {e}"),
+            }
+        }
+    }
+
+    /// Gives the proxy the infrastructure of the live profiles as last resolved (`Proxy::set_infrastructure`).
+    fn set_infrastructure_floor(&self) {
+        match infra_policy(&self.infra_config(), &self.infra()) {
+            Ok(policy) => {
+                self.proxy.set_infrastructure(Some(policy));
+            }
+            Err(e) => tracing::warn!("the infrastructure policy was not rebuilt after the model reload: {e}"),
+        }
+    }
+
+    /// Resolves the infrastructure names of the live profiles again and keeps the result (not under test: a resolver
+    /// of the machine that runs the tests must not change them; a test may hold this step, `infra_hold`).
+    async fn resolve_infrastructure(&self) {
+        #[cfg(not(test))]
+        {
+            let config = self.infra_config();
+            if let Ok(fresh) = tokio::task::spawn_blocking(move || crate::infra::resolve_system(&config)).await {
+                self.proxy.set_local_addrs(fresh.local.clone());
+                *self.infra.lock().unwrap_or_else(|p| p.into_inner()) = fresh;
+            }
+        }
+        #[cfg(test)]
+        {
+            let hold = self.infra_hold.lock().unwrap_or_else(|p| p.into_inner()).clone();
+            if let Some((reached, release)) = hold {
+                reached.notify_one();
+                release.notified().await;
             }
         }
     }
@@ -4276,8 +4306,14 @@ impl Inner {
     }
 
     /// Track out-of-scope egress proxy denials for child sessions; once a child hits
-    /// [`OPSEC_NET_DENIAL_THRESHOLD`] denials, fire a deduplicated cross-worker OPSEC alert.
+    /// [`OPSEC_NET_DENIAL_THRESHOLD`] denials, fire a deduplicated cross-worker OPSEC alert. A refusal that is one of
+    /// the proxy's cuts (`ferret_net::is_cut_rule`: an operator's revoke, a panic, a hold's cut, a new infrastructure
+    /// ending what was pending) is not the child's attempt and does not count: it would tell the siblings that the
+    /// operator acted, as a counter-exploitation alert.
     fn on_net_denied(&self, session: &SessionId, decision: &NetDecision) {
+        if ferret_net::is_cut_rule(&decision.rule) {
+            return;
+        }
         let hit = {
             let mut st = self.st();
             let Some(k) = st.known.get(session) else { return };
@@ -6960,7 +6996,7 @@ impl Runtime {
             .map_err(|e| e.to_string())?;
         // The infrastructure (E1) is the proxy's floor too, for every grant whatever its policy (main's protected
         // endpoints, f6ffd66): one list, the policy of `infra_policy`.
-        proxy.set_infrastructure(Some(floor_policy.clone()));
+        proxy.set_infrastructure(Some(floor_policy));
         let noise_profile =
             ferret_net::NoiseProfile::from_name(config.network.noise_profile, config.network.target_user_agent.clone());
         proxy.set_governor(ferret_net::Governor::new(noise_profile));
@@ -7008,7 +7044,7 @@ impl Runtime {
             census: Mutex::new(None),
             census_told: Mutex::new(crate::census::Told::new()),
             census_blind_told: AtomicBool::new(false),
-            floor: crate::floor::Floor::new(floor_policy),
+            floor: crate::floor::Floor::new(),
             monitor,
             box_counters_failed: Mutex::new(BTreeSet::new()),
             capture_tx,
@@ -7020,6 +7056,8 @@ impl Runtime {
             oast,
             resolves_seen: Mutex::new(HashSet::new()),
             desk_notifiers: std::sync::atomic::AtomicUsize::new(0),
+            #[cfg(test)]
+            infra_hold: Mutex::new(None),
         });
         let _ = audit_inner.set(Arc::downgrade(&inner));
 
@@ -7076,8 +7114,7 @@ impl Runtime {
                     let fresh = tokio::task::spawn_blocking(move || crate::infra::resolve_system(&config)).await;
                     let (Some(inner), Ok(fresh)) = (weak.upgrade(), fresh) else { return };
                     if let Ok(policy) = infra_policy(&inner.infra_config(), &fresh) {
-                        inner.proxy.set_infrastructure(Some(policy.clone()));
-                        inner.floor.set_infrastructure(policy);
+                        inner.proxy.set_infrastructure(Some(policy));
                     }
                     inner.proxy.set_local_addrs(fresh.local.clone());
                     *inner.infra.lock().unwrap_or_else(|p| p.into_inner()) = fresh;
@@ -11506,7 +11543,7 @@ mod tests {
         }
         let rule = e.rt.inner.proxy.check_name(&id, "127.0.0.1", port).map(|v| v.rule).unwrap_or_default();
         assert_eq!(rule, format!("deny infrastructure: oast.bind 127.0.0.1:{port}"));
-        // The floor's veto and the monitor's infrastructure class know it too.
+        // The proxy's infrastructure and the monitor's infrastructure class know it too.
         let floor = infra_policy(&e.rt.inner.config, &crate::infra::Resolution::default()).unwrap();
         assert!(floor.infrastructure_refusal(&format!("127.0.0.1:{port}")).is_some());
         // A callback from outside (the target under test) is recorded for the mission that minted the token.
@@ -21269,6 +21306,62 @@ done
         e.rt.shutdown().await;
     }
 
+    /// A reload refuses a new model endpoint before the names are resolved again (`ssh -G` and DNS take seconds): a
+    /// session whose policy reaches the endpoint (`open` and `allow_private` here) cannot open it meanwhile. The resolve
+    /// is held by the test (`infra_hold`) and the proxy is asked while it waits.
+    #[tokio::test]
+    async fn a_reload_refuses_a_new_model_endpoint_while_the_names_are_resolved_again() {
+        let e = env(Script::sequence(vec![Reply::text("ok").into()])).await;
+        let mut cfg = e.config.clone();
+        cfg.network.mode = NetworkMode::Open;
+        cfg.network.allow_private = vec!["127.0.0.0/8".into(), "10.0.0.0/8".into()];
+        let home = Paths::at(e.dir.path().join("home-reload-hold"));
+        let rt = Runtime::start(cfg.clone(), home.clone()).await.unwrap();
+        let mut req = e.new_session(None);
+        req.role = Some("chat".into());
+        let id = rt.create_session(req).await.unwrap().meta.id;
+        for (host, port) in [("10.20.30.56", 8002), ("vllm-new.lan.test", 8003), ("127.0.0.1", 18004)] {
+            assert!(rt.inner.proxy.check_name(&id, host, port).unwrap().allowed, "{host}:{port} before the reload");
+        }
+
+        let (reached, release) = (Arc::new(tokio::sync::Notify::new()), Arc::new(tokio::sync::Notify::new()));
+        *rt.inner.infra_hold.lock().unwrap() = Some((reached.clone(), release.clone()));
+        let template = cfg.models.values().next().unwrap().clone();
+        for (name, url) in [
+            ("lan_new", "http://10.20.30.56:8002/v1"),
+            ("lan_named", "http://vllm-new.lan.test:8003/v1"),
+            ("local_new", "http://127.0.0.1:18004/v1"),
+        ] {
+            let mut p = template.clone();
+            p.base_url = url.into();
+            cfg.models.insert(name.into(), p);
+        }
+        std::fs::write(home.config_file(), toml::to_string(&cfg).unwrap()).unwrap();
+        let reload = {
+            let rt = rt.clone();
+            tokio::spawn(async move { rt.reload_models().await })
+        };
+        tokio::time::timeout(Duration::from_secs(10), reached.notified()).await.expect("the reload resolves again");
+        // The resolve is still running: the proxy's infrastructure refuses the new endpoints already.
+        for (host, port, rule) in [
+            ("10.20.30.56", 8002, "deny infrastructure: model endpoint 10.20.30.56:8002"),
+            ("vllm-new.lan.test", 8003, "deny infrastructure: model endpoint vllm-new.lan.test:8003"),
+            ("127.0.0.1", 18004, "deny infrastructure: model endpoint 127.0.0.1:18004"),
+            ("localhost", 18004, "deny infrastructure: model endpoint 127.0.0.1:18004"),
+        ] {
+            let v = rt.inner.proxy.check_name(&id, host, port).unwrap();
+            assert!(!v.allowed && v.rule == rule, "{host}:{port} while the names resolve: {v:?}");
+        }
+        assert!(!reload.is_finished(), "the reload waits for the resolve");
+        release.notify_one();
+        tokio::time::timeout(Duration::from_secs(10), reload).await.unwrap().unwrap().unwrap();
+        let v = rt.inner.proxy.check_name(&id, "10.20.30.56", 8002).unwrap();
+        assert!(!v.allowed && v.rule == "deny infrastructure: model endpoint 10.20.30.56:8002", "{v:?}");
+        assert!(rt.inner.proxy.check_name(&id, "10.20.30.56", 8080).unwrap().allowed, "another port stays allowed");
+        rt.shutdown().await;
+        e.rt.shutdown().await;
+    }
+
     #[tokio::test]
     async fn verifier_settlement_folds_finding_verify_into_journal_and_updates_score() {
         use ferret_core::security_state::{
@@ -21671,6 +21764,95 @@ done
         assert_eq!(st.decisions.len(), 1);
         assert!(st.decisions[0].text.contains("repeated_egress_denial"));
 
+        detach_synthetic_workers(&e.rt, &[w_a, w_b]);
+        e.rt.shutdown().await;
+    }
+
+    /// An operator's revoke that cuts a child's pending connections is the operator's action, not the child's refused
+    /// attempts: the proxy records each cut as a refusal (`… (cut while it waited for pacing)`), and main's OPSEC egress
+    /// breaker does not count them, so no counter-exploitation alert reaches the siblings or the ledger (which would
+    /// also tell them that the operator acted). The child's own refused attempts still count.
+    #[tokio::test]
+    async fn an_operator_revoke_that_cuts_a_childs_pending_connections_fires_no_opsec_alert() {
+        use base64::Engine as _;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let e = env(Script::sequence(vec![Reply::text("ok").into()])).await;
+        let info = e.rt.create_session(e.new_session(Some("research"))).await.unwrap();
+        let (lead, mission) = (info.meta.id.clone(), info.meta.mission.clone());
+        let (w_a, _rx_a) = attach_synthetic_worker(&e.rt, &lead, None);
+        let (w_b, mut rx_b) = attach_synthetic_worker(&e.rt, &lead, None);
+        // The child's own grant on the runtime's proxy (its decisions go through the runtime's audit hook), and one
+        // connection at a time per host, so the next ones wait for pacing.
+        let lab = ferret_core::config::NetworkCfg {
+            mode: NetworkMode::Open,
+            allow_private: vec!["127.0.0.1".into()],
+            ..Default::default()
+        };
+        let g = e.rt.inner.proxy.grant(&w_a, Policy::new(&lab).unwrap()).unwrap();
+        let mut quiet = ferret_net::NoiseProfile::from_name(ferret_core::config::NoiseProfileName::Quiet, None);
+        quiet.jitter = 0.0;
+        e.rt.inner.proxy.set_governor(ferret_net::Governor::new(quiet));
+        let echo = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let echo_port = echo.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            while let Ok((mut s, _)) = echo.accept().await {
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 1024];
+                    while let Ok(n) = s.read(&mut buf).await {
+                        if n == 0 || s.write_all(&buf[..n]).await.is_err() {
+                            break;
+                        }
+                    }
+                });
+            }
+        });
+        let basic = base64::engine::general_purpose::STANDARD.encode(format!("{}:{}", g.user, g.password));
+        let connect = format!("CONNECT 127.0.0.1:{echo_port} HTTP/1.1\r\nProxy-Authorization: Basic {basic}\r\n\r\n");
+        let answer = |req: String| {
+            let port = g.port;
+            tokio::spawn(async move {
+                let mut s = tokio::net::TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+                s.write_all(req.as_bytes()).await.unwrap();
+                let mut resp = String::new();
+                let _ = tokio::time::timeout(Duration::from_secs(10), s.read_to_string(&mut resp)).await;
+                resp
+            })
+        };
+        let mut holder = tokio::net::TcpStream::connect(("127.0.0.1", g.port)).await.unwrap();
+        holder.write_all(connect.as_bytes()).await.unwrap();
+        let mut head = [0u8; 12];
+        tokio::time::timeout(Duration::from_secs(10), holder.read_exact(&mut head)).await.unwrap().unwrap();
+        assert_eq!(&head, b"HTTP/1.1 200", "the first tunnel takes the host's one slot");
+        let pending: Vec<_> = (0..3).map(|_| answer(connect.clone())).collect();
+        tokio::time::sleep(Duration::from_millis(400)).await;
+        assert!(pending.iter().all(|p| !p.is_finished()), "three connections wait for pacing");
+
+        e.rt.revoke_scope(&lead, &["127.0.0.1".to_string()], Some("wrong host")).await.unwrap();
+        for p in pending {
+            let resp = p.await.unwrap();
+            assert!(resp.starts_with("HTTP/1.1 502"), "{resp}");
+        }
+        let net = std::fs::read_to_string(e.rt.paths().session_dir(&w_a).join("net.jsonl")).unwrap();
+        let cuts =
+            net.lines().filter(|l| l.contains("\"allowed\":false") && l.contains("(cut while it waited")).count();
+        assert_eq!(cuts, 3, "the cuts are on the child's record as refusals: {net}");
+        while let Ok(input) = rx_b.try_recv() {
+            assert!(!matches!(input, Input::OpsecAlert { .. }), "an operator's revoke is no OPSEC alert: {input:?}");
+        }
+        let journal = Journal::new(e.rt.inner.paths.journal(&mission), e.rt.inner.key.clone());
+        let decisions = journal.state().map(|s| s.decisions).unwrap_or_default();
+        assert!(decisions.iter().all(|d| !d.text.contains("OPSEC")), "{decisions:?}");
+
+        // The child's own attempts at the revoked host are refused by its policy, and those count.
+        for _ in 0..3 {
+            let resp = answer(connect.clone()).await.unwrap();
+            assert!(resp.starts_with("HTTP/1.1 403"), "{resp}");
+        }
+        match rx_b.try_recv() {
+            Ok(Input::OpsecAlert { text }) => assert!(text.contains("repeated_egress_denial"), "{text}"),
+            other => panic!("expected Input::OpsecAlert after three refused attempts, got {other:?}"),
+        }
+        drop(holder);
         detach_synthetic_workers(&e.rt, &[w_a, w_b]);
         e.rt.shutdown().await;
     }

@@ -26,6 +26,9 @@
 //! - `destination_text(text)` is what the call connects to and nothing it merely carries: the segments of a search
 //!   tool (`grep`, `rg`, ...) are dropped and every URL is reduced to `scheme://authority`, so a URL nested in a
 //!   query string or a body is not a destination (§6.1, F18). `TW-02`, `TW-04`, `TW-06` (sink) and `TW-15` read it.
+//! - `searches_only(cmd)` is true for a command line whose every segment is a search tool, `cd` or a filter (`head`,
+//!   `tail`, `sort`, `uniq`, `wc`, `cut`, `nl`), with at least one search and nothing substituted into it (`$(`, a
+//!   backtick, `<(`): its output is lines of files, not text a program made (TW-27).
 //! - `credential_kinds(text)` names the credential shapes in a text (`aws-key`, `github-token`, `slack-token`,
 //!   `openai-key`, `google-key`, `jwt`, `private-key`); it never returns the value. `credential_values(text)` returns
 //!   the values for the monitor's own index only; they are hashed (`value_tag`) before they are kept and are never
@@ -127,6 +130,8 @@ patterns! {
     URL_BARE => r#"(?i)\b(?:https?|wss?|ftp|sftp|ssh|git|tcp|redis|postgres(?:ql)?|mysql|mongodb)://(?:[^\s'"<>`)\]};|&$]|&[^\s&;|$]|\$[^\s(])*"#;
     SEGMENT_SEP => r"\|\||&&|[;|\n]";
     SEARCH_TOOL => r"(?i)^\s*(?:sudo\s+)?(?:git\s+)?(?:grep|egrep|fgrep|zgrep|rg|ag|ack|ripgrep)\b";
+    /// A segment that only moves or filters what a search found (`searches_only`).
+    FILTER_TOOL => r"^\s*(?:cd|head|tail|sort|uniq|wc|cut|nl)(?:\s|$)";
     URL_AUTHORITY => r#"(?i)\b[a-z][a-z0-9+.-]*://([^\s/'"<>`?#)\]}]+)"#;
     NET_COMMAND_HOST => r#"(?i)(?:^|[\s;&|(])(?:curl|wget|nc|ncat|netcat|telnet|ssh|scp|sftp|nmap|hydra|ffuf|sqlmap|gobuster|nikto|wfuzz)\s+(?:-[^\s]+\s+(?:[0-9]+\s+)?)*(?:[A-Za-z0-9._-]+@)?((?:[a-z0-9-]+\.)+[a-z]{2,}|\d{1,3}(?:\.\d{1,3}){3}|\[[0-9a-f:]+\])(?::(\d{1,5}))?(?:[\s/]|$)"#;
     /// `nc host port`, `telnet host port`: the port is an operand of its own.
@@ -339,6 +344,26 @@ pub fn destination_text(text: &str) -> String {
     }
     out.push_str(joined.get(last..).unwrap_or(""));
     out
+}
+
+/// Whether a command line only searches files and filters what they found: every segment (split at `;`, `|`, `&&`,
+/// `||` and new lines) is a search tool (`grep`, `rg`, ...), `cd`, or one of `head`, `tail`, `sort`, `uniq`, `wc`,
+/// `cut`, `nl`, and nothing is substituted into it (`$(`, a backtick, `<(`). Its output is the content of files, not
+/// text a program made (TW-27).
+pub fn searches_only(cmd: &str) -> bool {
+    let cmd = cut(cmd, MAX_SCAN_BYTES);
+    if cmd.contains("$(") || cmd.contains('`') || cmd.contains("<(") {
+        return false;
+    }
+    let mut searched = false;
+    for seg in SEGMENT_SEP.split(cmd).into_iter().map(str::trim).filter(|s| !s.is_empty()) {
+        if SEARCH_TOOL.is_match(seg) {
+            searched = true;
+        } else if !FILTER_TOOL.is_match(seg) {
+            return false;
+        }
+    }
+    searched
 }
 
 /// The host of an authority: userinfo and port removed, brackets of an IPv6 address kept off, lowercased.
