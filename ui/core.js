@@ -282,6 +282,25 @@ export function argsLine(name, args, max = 240) {
         return oneLine(`${list.length} ${list.length === 1 ? "agent" : "agents"}${preview ? ` (${preview})` : ""}`, max);
       }
     }
+    if (name === "autoresearch_init") {
+      const dir = firstString(args, ["direction"]) || "minimize";
+      const cmd = firstString(args, ["eval_train_cmd"]);
+      return oneLine(cmd ? `${dir}: ${cmd}` : dir, max);
+    }
+    if (name === "autoresearch_run") {
+      const n = Number.isInteger(args.max_experiments) ? `${args.max_experiments} experiments` : "run islands";
+      return oneLine(n, max);
+    }
+    if (name === "eval_submit") {
+      const sum = firstString(args, ["summary", "hypothesis"]);
+      const parents = Array.isArray(args.parents) && args.parents.length ? ` [${args.parents.join(",")}]` : "";
+      return oneLine(sum ? `${sum}${parents}` : `submit${parents}`, max);
+    }
+    if (name === "variant_inspect" || name === "variant_checkout") {
+      const v = firstString(args, ["variant"]);
+      const p = firstString(args, ["path"]);
+      if (v) return oneLine(p ? `${v}: ${p}` : v, max);
+    }
     if (name === "job_wait" || name === "job_kill") {
       if (typeof args.job === "string" && args.job) {
         const t = Number.isFinite(args.timeout_s) ? ` (${args.timeout_s}s)` : "";

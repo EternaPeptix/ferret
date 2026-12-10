@@ -1111,6 +1111,7 @@ async fn packs(State(s): State<ApiState>) -> Res<Response> {
                     name: p.name,
                     description: p.description,
                     default_role: p.default_role,
+                    topology: pack_def.map_or(ferret_agent::pack::PackTopology::Hierarchy, |pd| pd.topology),
                     intercept: p.intercept,
                     requires_restricted_network: p.requires_restricted_network,
                     roles,

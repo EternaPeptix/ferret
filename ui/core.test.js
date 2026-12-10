@@ -5319,6 +5319,11 @@ test("argsLine formats security, HTTP, oracle, agent, blob, and job tools concis
   assert.equal(C.argsLine("out_read", { handle: "out:abcdef012345", start: 10, end: 40 }), "out:abcdef012345 10–40");
   assert.equal(C.argsLine("out_grep", { pattern: "admin", handle: "out:abcdef012345" }), "admin in out:abcdef012345");
   assert.equal(C.argsLine("job_wait", { job: "j7", timeout_s: 30 }), "j7 (30s)");
+  assert.equal(C.argsLine("autoresearch_init", { direction: "minimize", eval_train_cmd: "python3 eval.py" }), "minimize: python3 eval.py");
+  assert.equal(C.argsLine("autoresearch_run", { max_experiments: 16 }), "16 experiments");
+  assert.equal(C.argsLine("eval_submit", { summary: "ADC + LSGM hybrid", parents: ["v0", "v2"] }), "ADC + LSGM hybrid [v0,v2]");
+  assert.equal(C.argsLine("variant_inspect", { variant: "v4", path: "methods/opt.py" }), "v4: methods/opt.py");
+  assert.equal(C.argsLine("variant_checkout", { variant: "v2" }), "v2");
   assert.equal(C.argsLine("job_wait", { reason: "awaiting background probers" }), "wait: awaiting background probers");
 });
 

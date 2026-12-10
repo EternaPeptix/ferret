@@ -221,18 +221,20 @@ truncation detectable, not impossible: see the limits below.
 
 These are the places where ferret does less than the text above might suggest.
 
-- **Reads are allowed by default.** The sandbox denies reads of the credential list, the whole ferret home
+- **Reads are allowed by default unless `strict_reads = true`.** By default, the sandbox denies reads of the credential list, the whole ferret home
   (`~/.ferret`: other sessions' and its own logs, stored outputs, mission journals, configuration, token and
   keys; only the session's temp directory is readable), and `unreadable_paths`. Everything else your user can read, a command can read: your
   documents, shell history, other projects, source trees, tokens kept in files that are not on the
-  list, and anything under a directory that is or contains the workspace. Set the workspace to the
-  smallest directory that works, and add paths to `unreadable_paths`.
-- **The seatbelt profile starts from allow-everything and subtracts.** It denies writes, the listed
-  reads, the network and the launch routes above. What it does not name is allowed: running programs,
-  reading system information, local inter-process communication. A new macOS facility is open until the
-  profile is extended. `sandbox-exec` is deprecated by Apple, though it still works. The denials of
-  LaunchServices, Apple Events and launchd jobs were checked to compile into the profile but have
-  not been exercised from a graphical login session.
+  list, and anything under a directory that is or contains the workspace. Enable `[sandbox] strict_reads = true`
+  (with optional `extra_readable` for user toolchains like `~/.cargo/bin`) to switch Seatbelt, Bubblewrap, Landlock,
+  and in-process file tools to default-deny reads, or narrow the workspace and add paths to `unreadable_paths`.
+- **Seatbelt parameterization and limits.** Dynamic paths in the Seatbelt profile are passed to `sandbox-exec`
+  via `-DP<n>=<path>` parameters (`(param "P<n>")`) rather than raw string interpolation. Unless `strict_reads = true`,
+  the profile starts from allow-everything and subtracts writes, listed reads, network, and the launch/mount/preference
+  routes above. What it does not name is allowed: running programs, reading system information, local inter-process
+  communication. A new macOS facility is open until the profile is extended. `sandbox-exec` is deprecated by Apple,
+  though it still works. The denials of LaunchServices, Apple Events and launchd jobs were checked to compile into
+  the profile but have not been exercised from a graphical login session.
 - **The file tools run in the daemon, outside the OS sandbox.** They apply the same rules themselves.
   `read`, `write` and `edit` check the real path of what they actually opened, not a path checked
   earlier: a file is opened and then judged by the path the system gives for the open file, and a write
@@ -249,10 +251,18 @@ These are the places where ferret does less than the text above might suggest.
   list names it should not (never content). macOS shows `/Users`, `/private` and the other folders of the
   data volume under `/System/Volumes/Data` too; a path in that form is given its usual form back before the
   rules are applied. All of them refuse to touch anything that is not a regular file.
-- **Without macOS there is no sandbox.** On other systems the daemon starts only with
-  `[sandbox] mode = "none"`, and then commands are unconfined. The file tools still refuse the protected
-  and credential paths, and the network proxy still exists, but a command can ignore it. Do not run
-  ferret in that mode on a machine or account you care about.
+- **Linux sandboxes (`bubblewrap` and `landlock`).** On Linux x86_64/aarch64, `mode = "bubblewrap"` (the default on
+  Linux) confines commands with `--unshare-all`, read-only host mounts (or a minimal system root under `strict_reads = true`),
+  pinned file descriptors, seccomp syscall filtering, and a private Unix-socket loopback relay (`/run/ferret-relay`)
+  bridging the session's `ferret-net` egress proxy and explicit `loopback_ports` without exposing any raw network
+  interface (offline `bash {offline: true}` disables the relay and denies all sockets). `mode = "landlock"` provides
+  zero-userns, zero-`bwrap` confinement on Linux 6.7+ (Landlock ABI 4+ with ABI 6 signal/abstract-socket scoping)
+  paired with a `SECCOMP_RET_USER_NOTIF` + `pidfd_getfd` loopback supervisor that enforces loopback-only TCP `connect`/`bind`/`listen`,
+  `daemon_port` exclusion, and explicit `unix_sockets`. Because Landlock is allow-only, parent directories that directly
+  contain carved-out protected/denied entries (such as a workspace root holding `.git` and `.ferret`) cannot have new
+  direct children created in them under Landlock; subdirectories and `$TMPDIR` remain fully writable. On other non-macOS/non-Linux
+  systems the daemon starts only with `[sandbox] mode = "none"`, where commands are unconfined; do not run ferret in
+  that mode on a machine or account you care about.
 - **Environment scrubbing is by name and by URL.** Names with a secret word, session, auth, pass, jwt,
   webhook or private parts, every model profile's `api_key_env`, and values that are URLs with a
   password in them are withheld. A secret in a variable called something else, in another form, is

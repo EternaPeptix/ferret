@@ -182,22 +182,37 @@ linked worktrees. Normal source edits still work. Commands that explicitly write
 `/private/var/folders` must use `$TMPDIR` instead; a read-only verifier can write only its own session
 temp and device files. Other readable files remain untrusted inputs.
 
-Linux `mode = "bubblewrap"` uses a read-only host tree, private temp/run mounts, hidden credential
-stores, and a seccomp socket deny policy. The original user home (when protecting credentials),
-Ferret home, and workspace `.ferret` are hidden by private mounts; scoped workspace/temp roots are
-restored from pinned descriptors. Create workspace `.ferret` first. Missing explicit unreadable
-paths outside hidden parents are refused, and the whole user home cannot be a writable root. Bind sources are pinned by harness descriptors; missing protected paths under writable roots must
-exist first (including the reserved workspace `.ferret` directory). Existing Git directories are entirely read-only there;
-future repositories must be created by the operator outside the session. It has no shell egress
-proxy bridge: use `network.mode = "deny_all"` with no active grants or socket exceptions. In-process
-reference GET tools may use `reference_hosts`; the shell cannot use their separate credential.
+Set `[sandbox] strict_reads = true` (opt-in) to flip Seatbelt, Bubblewrap, Landlock, and in-process file
+tools to **default-deny reads**: commands and file tools can read only OS/runtime/toolchain paths, the
+workspace, `$TMPDIR`, `extra_writable`, and any paths you list in `extra_readable` (such as `~/.cargo/bin`
+or `~/.rustup`), while credentials and `~/.ferret` remain denied even inside those roots. All dynamic paths
+in Seatbelt profiles are passed via `sandbox-exec -D` parameters (`(param "P<n>")`).
+
+Linux `mode = "bubblewrap"` uses a read-only host tree (or minimal system root under `strict_reads = true`),
+private temp/run mounts, hidden credential stores, and seccomp syscall filtering. The original user home
+(when protecting credentials), Ferret home, and workspace `.ferret` are hidden by private mounts; scoped
+workspace/temp roots are restored from pinned descriptors. Create workspace `.ferret` first. Missing explicit
+unreadable paths outside hidden parents are refused, and the whole user home cannot be a writable root. Bind
+sources are pinned by harness descriptors; missing protected paths under writable roots must exist first
+(including the reserved workspace `.ferret` directory). Existing Git directories are entirely read-only there;
+future repositories must be created by the operator outside the session. Explicit `loopback_ports` and the
+session's `ferret-net` egress proxy are bridged across the isolated network namespace via a private Unix-socket
+relay (`/run/ferret-relay`, excluding `daemon_port`), while `bash {offline: true}` drops the relay and denies
+all socket syscalls. `loopback_all` and `unix_sockets` remain refused under Bubblewrap.
+
+Linux `mode = "landlock"` provides zero-userns, zero-`bwrap` confinement on Linux 6.7+ (Landlock ABI 4+,
+with ABI 6 signal and abstract-Unix-socket scoping) paired with a `SECCOMP_RET_USER_NOTIF` + `pidfd_getfd`
+supervisor that enforces loopback-only TCP `connect`/`bind`/`listen`, `daemon_port` exclusion, `loopback_all`,
+and explicit `unix_sockets`. Because Landlock is allow-only, directories directly holding a carved-out path
+(like `.git` or `.ferret`) are expanded into their non-carved entries (new direct children cannot be created
+in that parent directory; subdirectories and `$TMPDIR` remain fully writable).
 
 `network.reference_hosts = ["docs.rs:443"]` enables a separate in-process reference GET capability.
 Raw proxy access to those names is refused even under open mode or explicit grants. Do not treat
 GET-only requests or stripped auth headers as an exfiltration guarantee: URL paths/queries can carry
 secrets, and host-pattern rules do not identify every alias or tenant of a shared service.
 
-Other files are readable.
+Other files are readable unless `strict_reads = true`.
 
 `protect_credentials = true` (the default) also makes these unreadable and unwritable to commands and
 file tools: `~/.ssh`, `~/.aws`, `~/.gnupg`, `~/.config/gh`, `~/.config/gcloud`, `~/.azure`, `~/.kube`,

@@ -94,6 +94,26 @@ use std::collections::BTreeMap;
 use std::path::{Component, Path};
 use std::sync::Arc;
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PackTopology {
+    #[default]
+    Hierarchy,
+    Autoresearch,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, Deserialize)]
+pub struct AutoresearchPackCfg {
+    pub islands: u32,
+    pub epoch_len: u32,
+    pub patience: u32,
+    pub default_max_experiments: u32,
+    pub episode_max_steps: u32,
+    pub bootstrap_role: String,
+    pub researcher_role: String,
+    pub verifier_role: Option<String>,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RoleDef {
     pub pack: String,
@@ -145,6 +165,8 @@ pub struct RoleDef {
     pub context_meter: Option<bool>,
     /// Shared read-only map of this pack's progressive-disclosure methodology playbooks.
     pub playbooks: Arc<BTreeMap<String, Playbook>>,
+    /// Copied from the pack's `[autoresearch]` configuration when `topology == Autoresearch`.
+    pub autoresearch: Option<AutoresearchPackCfg>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -152,6 +174,8 @@ pub struct Pack {
     pub name: String,
     pub description: String,
     pub default_role: String,
+    pub topology: PackTopology,
+    pub autoresearch: Option<AutoresearchPackCfg>,
     /// The shared text that starts every system prompt of this pack.
     pub preamble: String,
     /// The pack's text says the network is restricted: sessions of it are refused while the
@@ -307,6 +331,16 @@ const CORE_FILES: [(&str, &str); 5] = [
     ("roles/chat.md", include_str!("../../../packs/core/roles/chat.md")),
 ];
 
+const AUTORESEARCH_TOML: &str = include_str!("../../../packs/autoresearch/pack.toml");
+const AUTORESEARCH_PREAMBLE: &str = include_str!("../../../packs/autoresearch/harness.md");
+const AUTORESEARCH_FILES: [(&str, &str); 5] = [
+    ("harness.md", AUTORESEARCH_PREAMBLE),
+    ("roles/bootstrap.md", include_str!("../../../packs/autoresearch/roles/bootstrap.md")),
+    ("roles/researcher.md", include_str!("../../../packs/autoresearch/roles/researcher.md")),
+    ("roles/verifier.md", include_str!("../../../packs/autoresearch/roles/verifier.md")),
+    ("roles/chat.md", include_str!("../../../packs/autoresearch/roles/chat.md")),
+];
+
 const WEBAPP_TOML: &str = include_str!("../../../packs/webapp/pack.toml");
 const WEBAPP_PREAMBLE: &str = include_str!("../../../packs/webapp/harness.md");
 const WEBAPP_FILES: [(&str, &str); 6] = [
@@ -397,6 +431,19 @@ const REDTEAM_FILES: [(&str, &str); 7] = [
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
+struct RawAutoresearch {
+    islands: Option<u32>,
+    epoch_len: Option<u32>,
+    patience: Option<u32>,
+    default_max_experiments: Option<u32>,
+    episode_max_steps: Option<u32>,
+    bootstrap_role: Option<String>,
+    researcher_role: Option<String>,
+    verifier_role: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct RawPack {
     name: Option<String>,
     description: Option<String>,
@@ -410,6 +457,8 @@ struct RawPack {
     target_concurrency: Option<u32>,
     #[serde(default)]
     intercept: bool,
+    #[serde(default)]
+    autoresearch: Option<RawAutoresearch>,
     #[serde(default)]
     roles: BTreeMap<String, RawRole>,
 }
@@ -573,7 +622,117 @@ fn parse_pack(
             text.to_string()
         }
     };
-    let shared_playbooks = Arc::new(playbooks.clone());
+        let shared_playbooks = Arc::new(playbooks.clone());
+    let autoresearch = match &raw.autoresearch {
+        None => None,
+        Some(ar) => {
+            let islands = ar.islands.unwrap_or(4);
+            if islands == 0 || islands as usize > ferret_core::autoresearch_state::MAX_ISLANDS {
+                return Err(format!(
+                    "pack {label}: `autoresearch.islands` must be between 1 and {}",
+                    ferret_core::autoresearch_state::MAX_ISLANDS
+                ));
+            }
+            let epoch_len = ar.epoch_len.unwrap_or(3);
+            if epoch_len == 0 {
+                return Err(format!("pack {label}: `autoresearch.epoch_len` must be at least 1"));
+            }
+            let patience = ar.patience.unwrap_or(4);
+            if patience == 0 {
+                return Err(format!("pack {label}: `autoresearch.patience` must be at least 1"));
+            }
+            let default_max_experiments = ar.default_max_experiments.unwrap_or(32);
+            if default_max_experiments == 0
+                || default_max_experiments > ferret_core::autoresearch_state::MAX_EXPERIMENTS_CAP
+            {
+                return Err(format!(
+                    "pack {label}: `autoresearch.default_max_experiments` must be between 1 and {}",
+                    ferret_core::autoresearch_state::MAX_EXPERIMENTS_CAP
+                ));
+            }
+            let episode_max_steps = ar.episode_max_steps.unwrap_or(25);
+            if episode_max_steps == 0 {
+                return Err(format!("pack {label}: `autoresearch.episode_max_steps` must be at least 1"));
+            }
+            let bootstrap_role = ar.bootstrap_role.clone().unwrap_or_else(|| default_role.clone());
+            let Some(brole) = raw.roles.get(&bootstrap_role) else {
+                return Err(format!(
+                    "pack {label}: `autoresearch.bootstrap_role` = \"{bootstrap_role}\" is not a role of this pack (roles: {role_list})"
+                ));
+            };
+            if brole.read_only {
+                return Err(format!(
+                    "pack {label}: `autoresearch.bootstrap_role` = \"{bootstrap_role}\" cannot be read_only"
+                ));
+            }
+            let btools = brole.tools.as_deref().unwrap_or_default();
+            for req_tool in ["autoresearch_init", "autoresearch_run"] {
+                if !btools.iter().any(|t| t == req_tool) {
+                    return Err(format!(
+                        "pack {label}: `autoresearch.bootstrap_role` \"{bootstrap_role}\" must list `{req_tool}` in `tools`"
+                    ));
+                }
+            }
+            let researcher_role = ar.researcher_role.clone().unwrap_or_else(|| "researcher".to_string());
+            let Some(rrole) = raw.roles.get(&researcher_role) else {
+                return Err(format!(
+                    "pack {label}: `autoresearch.researcher_role` = \"{researcher_role}\" is not a role of this pack (roles: {role_list})"
+                ));
+            };
+            if rrole.read_only {
+                return Err(format!(
+                    "pack {label}: `autoresearch.researcher_role` = \"{researcher_role}\" cannot be read_only"
+                ));
+            }
+            if !rrole.tools.as_deref().unwrap_or_default().iter().any(|t| t == "eval_submit") {
+                return Err(format!(
+                    "pack {label}: `autoresearch.researcher_role` \"{researcher_role}\" must list `eval_submit` in `tools`"
+                ));
+            }
+            if !brole.may_spawn.iter().any(|m| m == &researcher_role) {
+                return Err(format!(
+                    "pack {label}: `autoresearch.bootstrap_role` \"{bootstrap_role}\" must include \"{researcher_role}\" in `may_spawn`"
+                ));
+            }
+            let verifier_role = match &ar.verifier_role {
+                Some(vname) => {
+                    let usable = raw.roles.get(vname).is_some_and(|v| {
+                        let has = |tool: &str| v.tools.iter().flatten().any(|t| t == tool);
+                        v.read_only && has("verdict") && (has("out_read") || has("out_grep"))
+                    });
+                    if !raw.roles.contains_key(vname) {
+                        return Err(format!(
+                            "pack {label}: `autoresearch.verifier_role` = \"{vname}\" is not a role of this pack (roles: {role_list})"
+                        ));
+                    }
+                    if !usable {
+                        return Err(format!(
+                            "pack {label}: `autoresearch.verifier_role` \"{vname}\" must be {VERIFIER_NEEDS}"
+                        ));
+                    }
+                    Some(vname.clone())
+                }
+                None => raw
+                    .roles
+                    .get("verifier")
+                    .filter(|v| {
+                        let has = |tool: &str| v.tools.iter().flatten().any(|t| t == tool);
+                        v.read_only && has("verdict") && (has("out_read") || has("out_grep"))
+                    })
+                    .map(|_| "verifier".to_string()),
+            };
+            Some(AutoresearchPackCfg {
+                islands,
+                epoch_len,
+                patience,
+                default_max_experiments,
+                episode_max_steps,
+                bootstrap_role,
+                researcher_role,
+                verifier_role,
+            })
+        }
+    };
     let mut roles = BTreeMap::new();
     for (rname, r) in &raw.roles {
         if !valid_role_name(rname) {
@@ -668,6 +827,7 @@ fn parse_pack(
                 model_compact: r.model_compact,
                 context_meter: r.context_meter,
                 playbooks: shared_playbooks.clone(),
+                autoresearch: autoresearch.clone(),
             },
         );
     }
@@ -680,10 +840,13 @@ fn parse_pack(
     if target_concurrency == 0 {
         return Err(format!("pack {label}: `target_concurrency` must be at least 1"));
     }
+    let topology = if autoresearch.is_some() { PackTopology::Autoresearch } else { PackTopology::Hierarchy };
     Ok(Pack {
         name,
         description: raw.description.unwrap_or_default(),
         default_role,
+        topology,
+        autoresearch,
         preamble,
         requires_restricted_network: raw.requires_restricted_network,
         solvable: raw.solvable,
@@ -718,6 +881,7 @@ impl Packs {
     pub fn builtin() -> Result<Packs, String> {
         let mut packs = BTreeMap::new();
         for (label, toml, preamble, files, pb_files) in [
+            ("<built-in autoresearch>", AUTORESEARCH_TOML, AUTORESEARCH_PREAMBLE, &AUTORESEARCH_FILES[..], &[][..]),
             ("<built-in core>", CORE_TOML, CORE_PREAMBLE, &CORE_FILES[..], &[][..]),
             ("<built-in ctf>", CTF_TOML, CTF_PREAMBLE, &CTF_FILES[..], &[][..]),
             (
@@ -921,6 +1085,7 @@ mod tests {
         assert_eq!(
             p.names(),
             vec![
+                "autoresearch".to_string(),
                 "core".to_string(),
                 "ctf".to_string(),
                 "ctf-generalist".to_string(),
@@ -929,6 +1094,18 @@ mod tests {
                 "webapp".to_string(),
             ]
         );
+        let ar = p.get("autoresearch").unwrap();
+        assert_eq!(ar.topology, PackTopology::Autoresearch);
+        assert_eq!(ar.default_role, "bootstrap");
+        assert!(ar.roles["bootstrap"].verify_finish);
+        assert_eq!(ar.roles["bootstrap"].verifier.as_deref(), Some("verifier"));
+        // Every tool of `researcher` is also on `bootstrap` so same-profile islands can fork Phase 0's prefix!
+        for t in &ar.roles["researcher"].tools {
+            assert!(
+                ar.roles["bootstrap"].tools.contains(t),
+                "autoresearch/bootstrap missing `{t}` needed to fork researcher"
+            );
+        }
         let core = p.get("core").unwrap();
         for r in ["lead", "worker", "verifier", "chat"] {
             assert!(!core.roles[r].prompt.is_empty());
@@ -980,6 +1157,7 @@ mod tests {
         assert_eq!(
             p.names(),
             vec![
+                "autoresearch".to_string(),
                 "core".to_string(),
                 "ctf".to_string(),
                 "ctf-generalist".to_string(),
@@ -1026,7 +1204,7 @@ mod tests {
         let d = tempfile::tempdir().unwrap();
         assert_eq!(
             Packs::load(&d.path().join("nope")).unwrap().names(),
-            vec!["core", "ctf", "ctf-generalist", "redteam", "vr", "webapp"]
+            vec!["autoresearch", "core", "ctf", "ctf-generalist", "redteam", "vr", "webapp"]
         );
         let c = d.path().join("c");
         fs::create_dir(&c).unwrap();
@@ -1284,7 +1462,7 @@ mod tests {
         known.retain(|t| t != "grep");
         known.push("grap".into());
         let e = p.check_tools(&known).unwrap_err();
-        assert!(e.contains("\"grep\"") && e.contains("\"grap\"") && e.contains("core"), "{e}");
+        assert!(e.contains("\"grep\"") && e.contains("\"grap\"") && e.contains("autoresearch"), "{e}");
         assert!(p.check_tools(&[]).is_err());
     }
 
@@ -2005,5 +2183,44 @@ mod tests {
         // Role that hides `playbook_read` gets no catalog (never mentions hidden tool).
         let sys_c = system_prompt(&pack.roles["c"], &pack.preamble, &env());
         assert!(!sys_c.contains("# Playbooks") && !sys_c.contains("`playbook_read`"));
+    }
+
+    #[test]
+    fn autoresearch_pack_prompts_name_only_granted_tools_and_invalid_configs_fail() {
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../packs");
+        let p = Packs::load(&dir).unwrap();
+        let known = crate::rtools::known_tools();
+        let ar = p.get("autoresearch").unwrap();
+        assert_eq!(ar.topology, PackTopology::Autoresearch);
+        let cfg = ar.autoresearch.as_ref().unwrap();
+        assert_eq!(cfg.islands, 4);
+        assert_eq!(cfg.bootstrap_role, "bootstrap");
+        assert_eq!(cfg.researcher_role, "researcher");
+        assert_eq!(cfg.verifier_role.as_deref(), Some("verifier"));
+
+        for tool in tools_named(&ar.preamble, &known) {
+            assert!(
+                ar.roles.values().any(|r| r.tools.contains(&tool)),
+                "packs/autoresearch/harness.md names `{tool}`, which no role of the pack has"
+            );
+        }
+        for role in ar.roles.values() {
+            for tool in tools_named(&role.prompt, &known) {
+                assert!(
+                    role.tools.contains(&tool),
+                    "autoresearch/{}: its prompt names `{tool}`, which it does not have",
+                    role.name
+                );
+            }
+        }
+        // Researcher must not be offered `finish` so episodes settle only via `eval_submit` or `report_blocker`.
+        assert!(!ar.roles["researcher"].tools.iter().any(|t| t == "finish"));
+
+        // Validation failures on `[autoresearch]`.
+        let bad_islands = format!("{GOOD}\n[autoresearch]\nislands = 0\n");
+        assert!(err(&bad_islands).contains("autoresearch.islands"));
+
+        let missing_tools = format!("{GOOD}\n[autoresearch]\nbootstrap_role = \"a\"\nresearcher_role = \"b\"\n");
+        assert!(err(&missing_tools).contains("autoresearch_init"));
     }
 }

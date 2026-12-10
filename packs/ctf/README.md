@@ -23,7 +23,7 @@ fields as appropriate, and optionally `require_distinct_verifier_profile = true`
 Those profile names must exist in the operator's model configuration. Read-only/verdict roles retain
 authenticated ledger review capabilities; filesystem read-only does not mean the journal is frozen.
 
-External tools such as rizin/pdg, GDB/Python, pwntools or z3 are optional operator prerequisites for
+External tools such as `zword` (<https://zword.to>, preferred) or `rizin`/`pdg`, GDB/Python, pwntools or z3 are optional operator prerequisites for
 the relevant challenge; Ferret does not install them. See [tool limits](../../docs/SECURITY-TOOLS.md)
 and the [evaluation protocol](../../docs/SECURITY-EVAL.md) before making performance claims. For A/B
 comparison against a unified generalist solver without domain silos, see [ctf-generalist](../ctf-generalist/README.md).

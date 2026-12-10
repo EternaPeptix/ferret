@@ -3582,6 +3582,7 @@ mod tests {
             mission: MissionId::from("m-1"),
             sessions: vec![scored("s-lead", "lead", None, &lead)],
             total: lead.clone(),
+            autoresearch: None,
         };
         let expected = "\
 SESSION  ROLE  STEPS  TO FINISH  CALLS  MALFORMED  FINISH REFUSED  QUOTE REFUSED  VERIFIER  FRESH STARTS  HAND OFFS  ASKS
@@ -3601,6 +3602,7 @@ s-lead   lead  10     10         12     3 (25%)    1 of 2          2            
                 scored("s-check-2", "verifier", Some("s-lead"), &verifier),
             ],
             total,
+            autoresearch: None,
         };
         let narrow = Style { color: false, width: 40 };
         let expected = "\
@@ -3618,6 +3620,7 @@ total                    14     10         16     3 (19%)    1 of 2          2  
             mission: MissionId::from("m-1"),
             sessions: vec![scored("s-\x1b[31mold", "lead", None, &old)],
             total: old,
+            autoresearch: None,
         };
         let text = score_table(&view, &MONO);
         let lines: Vec<&str> = text.lines().collect();

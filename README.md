@@ -37,7 +37,7 @@ Ferret inverts the usual cloud-agent assumptions:
 | **HMAC-Sealed Mission Ledger** | Goals, constraints, plans, decisions, claims, graded evidence, approvals, and standing rules live in a tamper-evident journal outside the workspace. Claims are mechanically verified against verbatim stored tool output. |
 | **Mechanical Finish &amp; Verifier Gates** | Working roles cannot wander off because context feels long; turns end only via explicit actions (`finish`, `ask_user`, `report_blocker`, `wait`), and `finish` can require sign-off from an independent read-only verifier/judge. |
 | **Four Operator Surfaces** | Control missions seamlessly from the **CLI** (`ferret`), the embedded strict-CSP **Web UI**, the native macOS **`ferret-desk.app`**, or **two-way Signal** alerts and quote-replies on your phone. |
-| **Defense-in-Depth Sandboxing** | Local OS confinement (**macOS Seatbelt** / **Linux Bubblewrap**), loopback egress proxy with per-session scope grants, cleared daemon environment, plus optional **remote Docker/Colima container sandboxes (`[box]`)** over SSH with per-mission `iptables`/`ip6tables` isolation. |
+| **Defense-in-Depth Sandboxing** | Local OS confinement (**macOS Seatbelt** with `-D` params / **Linux Bubblewrap** with loopback proxy relay / **Linux Landlock** + `seccomp_unotify`, plus opt-in `strict_reads` default-deny reads), loopback egress proxy with per-session scope grants, cleared daemon environment, plus optional **remote Docker/Colima container sandboxes (`[box]`)** over SSH with per-mission `iptables`/`ip6tables` isolation. |
 | **Prior-Mission Recall** | Seed new runs with `--prior <mission>` to carry forward sealed goals, operator rules, progress, and security findings without replaying raw transcripts. |
 | **Zero Telemetry** | Nothing leaves your network unless you explicitly configure a model endpoint, allowlist host, MCP server, email inbox, or Signal daemon. |
 
@@ -112,6 +112,7 @@ A **pack** defines roles, system prompts, allowed tools, and verification contra
 | Pack | Purpose | Highlights |
 |---|---|---|
 | **`core`** *(built-in)* | General-purpose engineering &amp; research | `lead`, `worker`, `verifier` (read-only), and `chat`. Full coding, debugging, web/CVE lookup, MCP, and `[box]` support. |
+| **`autoresearch`** ([README](packs/autoresearch/README.md)) | Autonomous 4-island research &amp; optimization | Phase-0 `bootstrap` + mechanical `BootstrapGate`, Rust-scheduled 4-island loop (`Explore` / `Recombine` / `Escape`), clean-room scoring, and anti-reward-hacking `verifier`. |
 | **`vr`** ([README](packs/vr/README.md)) | Vulnerability research | Scope gates, graded evidence tiers, adversarial `judge` on finish, and report-readiness checks. |
 | **`redteam`** ([README](packs/redteam/README.md)) | Bounded adversary emulation | `commander`, `recon_operator`, `tactical_operator`, `lateral_operator`, and independent `op_judge` verification. |
 | **`ctf`** ([README](packs/ctf/README.md)) | Specialist CTF solving | `dispatcher` fanning out to `web_solver`, `binary_solver`, `crypto_solver`, and `solver` with `flag_judge` verification. |
@@ -132,13 +133,14 @@ Opt-in cyber workflows layer directly onto Ferret's core daemon:
 ## Requirements
 
 - **Rust `1.88+`** (`rust-version` in [`Cargo.toml`](Cargo.toml))
-- **OS Sandbox:** macOS (`/usr/bin/sandbox-exec` Seatbelt) or Linux x86_64/aarch64 (`/usr/bin/bwrap` Bubblewrap); missing sandbox support fails closed unless `mode = "none"` is explicitly configured
+- **OS Sandbox:** macOS (`/usr/bin/sandbox-exec` Seatbelt) or Linux x86_64/aarch64 (`/usr/bin/bwrap` Bubblewrap with loopback proxy relay, or Linux 6.7+ Landlock ABI 4+ with `seccomp_unotify`); missing sandbox support fails closed unless `mode = "none"` is explicitly configured
 - **Model Server:** Any streaming OpenAI-compatible `/v1/chat/completions` endpoint
 - **Optional:**
   - macOS `14+` with Xcode Command Line Tools (`swiftc`) for **`ferret-desk.app`**
   - Remote or local Docker/Colima host over SSH for containerized **`[box]`** execution
   - **`signal-cli`** HTTP daemon (`daemon --http 127.0.0.1:1337`) for two-way **`[signal]`** alerts &amp; phone replies
   - OWASP **`depscan`** on `PATH` for the optional `dep_scan` tool
+  - **`zword`** (<https://zword.to>, preferred) or **`rizin`** (+ `pdg` plugin) on `PATH` for `bin_decompile` and `bin_xrefs`
 
 ---
 

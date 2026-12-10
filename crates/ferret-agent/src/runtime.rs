@@ -671,6 +671,7 @@
 
 use crate::pack::{self, Packs, PromptEnv, RoleDef};
 use crate::prior;
+mod autoresearch_api;
 mod creds_api;
 mod target_api;
 pub(crate) mod targets;
@@ -1300,6 +1301,21 @@ pub struct SessionScore {
     pub card: Scorecard,
 }
 
+/// Summary of autoresearch results attached to [`ScoreView`] when the mission ran autoresearch.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AutoresearchScoreSummary {
+    pub direction: ferret_core::autoresearch_state::MetricDirection,
+    pub experiments_completed: u32,
+    pub max_experiments: u32,
+    pub seed_score: ferret_core::autoresearch_state::FiniteF64,
+    pub best_variant: String,
+    pub best_train_score: ferret_core::autoresearch_state::FiniteF64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub best_holdout_score: Option<ferret_core::autoresearch_state::FiniteF64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub adopted_winner: Option<String>,
+}
+
 /// What a mission's work took (see [`Runtime::score`]).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ScoreView {
@@ -1308,6 +1324,9 @@ pub struct ScoreView {
     pub sessions: Vec<SessionScore>,
     /// The lead's card with every other session's added: the result is the lead's, the cost everyone's.
     pub total: Scorecard,
+    /// Populated when the mission initialized an autoresearch loop.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub autoresearch: Option<AutoresearchScoreSummary>,
 }
 
 /// One role of an installed pack, as the new-mission form offers it (descriptions only, no prompt text).
@@ -2312,6 +2331,8 @@ struct State {
     opsec_alerts_sent: HashMap<MissionId, HashSet<String>>,
     /// Per-child-session denied proxy connection counters `(count, distinct_hosts)` for OPSEC anomaly detection.
     child_net_denials: HashMap<SessionId, (usize, Vec<String>)>,
+    /// Per-mission clean-room evaluation locks so concurrent islands never contend on GPU/CPU benchmarks.
+    eval_locks: HashMap<MissionId, Arc<tokio::sync::Mutex<()>>>,
 }
 
 /// One model profile: its client, request slots and what discovery found. Made at start, and again for
@@ -2670,6 +2691,59 @@ impl Orchestrator for Orch {
         self.up()?.box_for(session)
     }
 
+    async fn spawn_island(
+        &self,
+        parent: &SessionId,
+        req: SpawnReq,
+        episode: crate::autoresearch::IslandEpisodeMeta,
+    ) -> Result<SessionId, String> {
+        let inner = self.up()?;
+        inner.spawn_child_with_island(parent, req, Some(episode)).await
+    }
+
+    async fn autoresearch_bootstrap(
+        &self,
+        session: &SessionId,
+        ctx: &ferret_tools::ToolCtx,
+        spec: ferret_core::autoresearch_state::AutoresearchSpec,
+        summary: String,
+    ) -> Result<rtools::autoresearch::BootstrapReceipt, String> {
+        self.up()?.autoresearch_bootstrap_impl(session, ctx, spec, summary).await
+    }
+
+    async fn autoresearch_eval_candidate(
+        &self,
+        session: &SessionId,
+        ctx: &ferret_tools::ToolCtx,
+        req: rtools::autoresearch::EvalSubmitReq,
+    ) -> Result<rtools::autoresearch::EvalSubmitOutcome, String> {
+        self.up()?.autoresearch_eval_candidate_impl(session, ctx, req).await
+    }
+
+    async fn autoresearch_inspect_variant(
+        &self,
+        session: &SessionId,
+        variant_id: &str,
+        path: Option<&str>,
+    ) -> Result<String, String> {
+        self.up()?.autoresearch_inspect_variant_impl(session, variant_id, path).await
+    }
+
+    async fn autoresearch_checkout_variant(&self, session: &SessionId, variant_id: &str) -> Result<String, String> {
+        self.up()?.autoresearch_checkout_variant_impl(session, variant_id).await
+    }
+
+    async fn autoresearch_holdout_or_adopt(
+        &self,
+        session: &SessionId,
+        ctx: &ferret_tools::ToolCtx,
+        variant_id: &str,
+        run_holdout: bool,
+        adopt: bool,
+    ) -> Result<rtools::autoresearch::HoldoutAdoptReceipt, String> {
+        self.up()?.autoresearch_holdout_or_adopt_impl(session, ctx, variant_id, run_holdout, adopt).await
+    }
+
     async fn child_copy(&self, parent: &SessionId, child: &SessionId) -> Result<Option<ChildCopy>, String> {
         let inner = self.0.upgrade().ok_or_else(|| SHUTTING.to_string())?;
         let child = inner.resolve_child_id(parent, child)?;
@@ -2713,8 +2787,7 @@ impl Orchestrator for Orch {
             // Commands the parent has the harness run in the copy: they write there and to the
             // parent's own scratch directory, under the rules the agent itself ran under.
             let cfg = with_copies(sandbox_cfg_for(&base, &role, &dir, &models), &copies, Some(&source));
-            let bubblewrap = cfg.mode == SandboxMode::Bubblewrap;
-            let sandbox = Sandbox::new(&cfg, &dir, &tmp, &home, if bubblewrap { None } else { port })
+            let sandbox = Sandbox::new(&cfg, &dir, &tmp, &home, port)
                 .and_then(|s| s.with_jobs_dir(&parent_jobs))
                 .map(|s| s.with_network_mode(network_mode))
                 .map_err(|e| format!("The sandbox for the copy of agent {} cannot be set up: {e}", child.as_str()))?;
@@ -3946,13 +4019,12 @@ impl Inner {
                     &copies,
                     meta.copy_of.as_deref(),
                 );
-                let bubblewrap = scfg_sb.mode == ferret_core::config::SandboxMode::Bubblewrap;
                 Sandbox::new(
                     &scfg_sb,
                     &deps.ctx.workspace,
                     &deps.ctx.tmp_dir,
                     &self.paths.home,
-                    (!bubblewrap).then_some(grant.port),
+                    Some(grant.port),
                 )
                 .and_then(|s| s.with_jobs_dir(&jobs_dir))
                 .map(|s| Arc::new(s.with_network_mode(self.config.network.mode)))
@@ -4070,18 +4142,21 @@ impl Inner {
         ferret_core::config::ensure_private_dir(&tmp).map_err(|e| format!("cannot create {}: {e}", tmp.display()))?;
         let tmp = std::fs::canonicalize(&tmp).map_err(|e| format!("cannot resolve {}: {e}", tmp.display()))?;
         let copies = self.paths.copies_dir();
-        let cfg = with_copies(
+        let mut cfg = with_copies(
             sandbox_cfg_for(&self.config.sandbox, &role, &workspace, &models.configs()),
             &copies,
             meta.copy_of.as_deref(),
         );
-        let bubblewrap = cfg.mode == ferret_core::config::SandboxMode::Bubblewrap;
-        if bubblewrap {
-            // Bubblewrap can keep a replay out of a directory only when the directory exists.
-            let _ = ensure_private_dir(&copies);
+        if meta.parent.is_some() {
+            for frozen in self.autoresearch_frozen_paths(&meta.mission, &workspace) {
+                if !cfg.protected_paths.contains(&frozen) {
+                    cfg.protected_paths.push(frozen);
+                }
+            }
         }
-        if bubblewrap && self.config.network.mode != ferret_core::config::NetworkMode::DenyAll {
-            return Err("Bubblewrap requires network.mode = deny_all. Explicit mission grants apply only to trusted in-process HTTP tools; subprocess proxy bridges are unsupported.".into());
+        if matches!(cfg.mode, ferret_core::config::SandboxMode::Bubblewrap | ferret_core::config::SandboxMode::Landlock) {
+            // Linux sandboxes can keep a replay out of a directory only when the directory exists.
+            let _ = ensure_private_dir(&copies);
         }
         let jobs_dir = self.paths.session_dir(id).join("jobs");
         let policy = self.session_policy(meta, explicit)?;
@@ -4120,7 +4195,7 @@ impl Inner {
         .map_err(|e| format!("The egress proxy cannot open a port for this session: {e}"))?;
         // From here a failure takes the grant, and with it the listener, back.
         let mut revoke = RevokeOnDrop { proxy: &self.proxy, session: id, armed: true };
-        let sandbox = Sandbox::new(&cfg, &workspace, &tmp, &self.paths.home, (!bubblewrap).then_some(grant.port))
+        let sandbox = Sandbox::new(&cfg, &workspace, &tmp, &self.paths.home, Some(grant.port))
             .and_then(|s| s.with_jobs_dir(&jobs_dir))
             .map(|s| s.with_network_mode(self.config.network.mode))
             .map_err(|e| format!("The sandbox for this session cannot be set up: {e}"))?;
@@ -4228,6 +4303,14 @@ impl Inner {
         );
         if self.config.mail.enabled {
             shared.set_mail(self.config.mail.clone());
+        }
+        if meta.parent.is_some() {
+            let ep_file = self.paths.session_dir(id).join(autoresearch_api::ISLAND_EPISODE_FILE);
+            if let Ok(raw) = std::fs::read_to_string(&ep_file) {
+                if let Ok(ep) = serde_json::from_str::<crate::autoresearch::IslandEpisodeMeta>(&raw) {
+                    shared.set_island_episode(ep);
+                }
+            }
         }
         let control = Arc::new(Control::new());
         let deps = Deps {
@@ -4707,7 +4790,16 @@ impl Inner {
         }
     }
 
-    async fn spawn_child(self: &Arc<Self>, parent: &SessionId, mut req: SpawnReq) -> Result<SessionId, String> {
+    async fn spawn_child(self: &Arc<Self>, parent: &SessionId, req: SpawnReq) -> Result<SessionId, String> {
+        self.spawn_child_with_island(parent, req, None).await
+    }
+
+    async fn spawn_child_with_island(
+        self: &Arc<Self>,
+        parent: &SessionId,
+        mut req: SpawnReq,
+        island_ep: Option<crate::autoresearch::IslandEpisodeMeta>,
+    ) -> Result<SessionId, String> {
         self.check_open()?;
         let (shared, requires_credential, max_steps) = {
             let st = self.st();
@@ -4943,7 +5035,7 @@ impl Inner {
         };
         // The child is known (and counted against `max_children`) while its copy is made.
         if let (Some(source), Some(dest)) = (meta.copy_of.clone(), copy_dir.clone()) {
-            let made = match self.make_copy(parent, &child_id, PathBuf::from(&source), dest).await {
+            let made = match self.make_copy(parent, &child_id, PathBuf::from(&source), dest.clone()).await {
                 // The daemon may have begun to stop while the files were copied.
                 Ok(made) => self.check_open().map(|()| made),
                 Err(e) => Err(e),
@@ -4955,6 +5047,12 @@ impl Inner {
                     return Err(e);
                 }
             };
+            if let Some(ep) = &island_ep {
+                if let Err(e) = self.materialize_variant_into_copy(&meta.mission, &dest, &ep.base_variant).await {
+                    forget(self);
+                    return Err(e);
+                }
+            }
             // As its commands will see it: `pwd` prints the path with every link resolved.
             let copy = std::fs::canonicalize(&meta.workspace).map(|p| p.display().to_string());
             let copy = copy.unwrap_or_else(|_| meta.workspace.clone());
@@ -4971,6 +5069,15 @@ impl Inner {
                 return Err(e);
             }
         };
+        if let Some(ep) = &island_ep {
+            deps.shared.set_island_episode(ep.clone());
+            if let Err(e) = write_json_atomic(
+                &self.paths.session_dir(&child_id).join(autoresearch_api::ISLAND_EPISODE_FILE),
+                ep,
+            ) {
+                tracing::warn!("cannot write {} of {}: {e}", autoresearch_api::ISLAND_EPISODE_FILE, child_id.as_str());
+            }
+        }
         let mcp = self.mcp_attach_new(&meta, &deps).await;
         let created = match fork_point {
             Some(upto) => {
@@ -8105,7 +8212,7 @@ impl Runtime {
         let journal_key = self.inner.key.clone();
         let mission = mission.clone();
         let mission_for_blocking = mission.clone();
-        let (scored, verified_findings) = tokio::task::spawn_blocking(move || {
+        let (scored, verified_findings, autoresearch) = tokio::task::spawn_blocking(move || {
             let mut scored = Vec::with_capacity(sessions.len());
             for meta in sessions {
                 let records = read_records(&paths.session_log(&meta.id)).map_err(|e| e.to_string())?.records;
@@ -8117,15 +8224,32 @@ impl Runtime {
                 });
             }
             let journal_path = paths.journal(&mission_for_blocking);
-            let verified_findings = if journal_path.is_file() {
-                Journal::new(journal_path, journal_key)
-                    .state()
-                    .map(|s| s.security.verified_findings().len() as u64)
-                    .unwrap_or(0)
+            let (verified_findings, autoresearch) = if journal_path.is_file() {
+                match Journal::new(journal_path, journal_key).state() {
+                    Ok(s) => {
+                        let vf = s.security.verified_findings().len() as u64;
+                        let ar = s.autoresearch.spec.as_ref().and_then(|spec| {
+                            let seed = s.autoresearch.seed_variant()?;
+                            let best = s.autoresearch.best_variant().unwrap_or(seed);
+                            Some(AutoresearchScoreSummary {
+                                direction: spec.direction,
+                                experiments_completed: s.autoresearch.experiments_completed(),
+                                max_experiments: spec.max_experiments,
+                                seed_score: seed.train_score,
+                                best_variant: best.id.clone(),
+                                best_train_score: best.train_score,
+                                best_holdout_score: best.holdout.as_ref().map(|h| h.score),
+                                adopted_winner: s.autoresearch.adopted_winner.clone(),
+                            })
+                        });
+                        (vf, ar)
+                    }
+                    Err(_) => (0, None),
+                }
             } else {
-                0
+                (0, None)
             };
-            Ok::<_, String>((scored, verified_findings))
+            Ok::<_, String>((scored, verified_findings, autoresearch))
         })
         .await
         .map_err(|e| format!("The logs of mission {} could not be read: {e}", mission.as_str()))??;
@@ -8134,7 +8258,7 @@ impl Runtime {
             total.add(&other.card);
         }
         total.verified_findings = verified_findings;
-        Ok(ScoreView { mission, sessions: scored, total })
+        Ok(ScoreView { mission, sessions: scored, total, autoresearch })
     }
 
     /// The MCP servers of a session: its tools from each, the state of its connection (CONTRACTS-MCP M7).
@@ -8227,10 +8351,6 @@ impl Runtime {
     ) -> Result<(Result<ferret_core::event::McpListing, String>, Vec<String>), String> {
         let cfg = &self.inner.config;
         let sandbox_cfg = sandbox_cfg_for(&cfg.sandbox, role, workspace, &models.configs());
-        let bubblewrap = sandbox_cfg.mode == ferret_core::config::SandboxMode::Bubblewrap;
-        if bubblewrap && cfg.network.mode != ferret_core::config::NetworkMode::DenyAll {
-            return Err("Bubblewrap requires network.mode = deny_all. Explicit mission grants apply only to trusted in-process HTTP tools; subprocess proxy bridges are unsupported.".into());
-        }
         let hosts: Vec<String> = scfg.hosts.clone();
         let policy = match Policy::with_hosts(&cfg.network, &hosts) {
             Ok(p) => p,
@@ -8245,7 +8365,7 @@ impl Runtime {
             .grant(id, policy)
             .map_err(|e| format!("The egress proxy cannot open a port for this check: {e}"))?;
         let sandbox =
-            Sandbox::new(&sandbox_cfg, workspace, tmp, &self.inner.paths.home, (!bubblewrap).then_some(grant.port))
+            Sandbox::new(&sandbox_cfg, workspace, tmp, &self.inner.paths.home, Some(grant.port))
                 .map(|s| s.with_network_mode(cfg.network.mode))
                 .map_err(|e| format!("The sandbox for this check cannot be set up: {e}"))?;
         let jobs_dir = tmp.join("jobs");
@@ -9379,7 +9499,7 @@ mod tests {
         let packs = e.rt.packs();
         assert_eq!(
             packs.iter().map(|p| p.name.as_str()).collect::<Vec<_>>(),
-            ["core", "aaa", "ctf", "ctf-generalist", "redteam", "vr", "webapp"]
+            ["core", "aaa", "autoresearch", "ctf", "ctf-generalist", "redteam", "vr", "webapp"]
         );
         let aaa = &packs[1];
         assert_eq!((aaa.description.as_str(), aaa.default_role.as_str(), aaa.intercept), ("Test pack.", "mid", true));

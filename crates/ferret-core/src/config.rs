@@ -546,6 +546,23 @@ pub struct ToolsCfg {
     /// The argument names the file and shell tools are shown with (`docs/TOOL-SHAPES.md`). Calls in
     /// either shape, and in other widely trained shapes, are accepted whichever is shown.
     pub dialect: Dialect,
+    /// Which external CLI backend `bin_decompile` and `bin_xrefs` invoke: `auto` prefers `zword`
+    /// (`https://zword.to`) when installed on `PATH` and falls back to `rizin`; `zword` or `rizin`
+    /// pins one backend explicitly.
+    pub binary_backend: BinaryBackend,
+}
+
+/// See `ToolsCfg::binary_backend`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum BinaryBackend {
+    /// Prefer `zword` when installed on `PATH`, falling back to `rizin`.
+    #[default]
+    Auto,
+    /// Require `zword` (`https://zword.to`).
+    Zword,
+    /// Require `rizin` (and a compatible `pdg` plugin for `bin_decompile`).
+    Rizin,
 }
 
 /// See `ToolsCfg::dialect`.
@@ -576,6 +593,7 @@ impl Default for ToolsCfg {
             job_wake_max: 20,
             speculate: true,
             dialect: Dialect::Trained,
+            binary_backend: BinaryBackend::Auto,
         }
     }
 }
@@ -585,8 +603,10 @@ impl Default for ToolsCfg {
 pub enum SandboxMode {
     /// macOS `sandbox-exec` profile.
     Seatbelt,
-    /// Linux bubblewrap with isolated namespaces and no command network access.
+    /// Linux bubblewrap with isolated namespaces and an optional loopback proxy relay.
     Bubblewrap,
+    /// Linux Landlock (ABI 1-6) with `SECCOMP_RET_USER_NOTIF` loopback network supervision.
+    Landlock,
     /// No OS sandbox: commands are unconfined. The daemon logs a warning at start when this is set, and the
     /// system prompt of every session says so.
     None,
@@ -610,6 +630,7 @@ impl SandboxMode {
         match self {
             SandboxMode::Seatbelt => "seatbelt",
             SandboxMode::Bubblewrap => "bubblewrap",
+            SandboxMode::Landlock => "landlock",
             SandboxMode::None => "none",
         }
     }
@@ -621,6 +642,13 @@ pub struct SandboxCfg {
     pub mode: SandboxMode,
     /// Extra directories commands may write to (absolute paths).
     pub extra_writable: Vec<String>,
+    /// Default-deny filesystem reads: commands and file tools may read only system/runtime
+    /// directories, writable roots, `extra_readable`, and session staging paths (credentials and
+    /// `~/.ferret` stay denied even inside those roots). Opt-in; default `false`.
+    pub strict_reads: bool,
+    /// Extra directories or files commands and file tools may read when `strict_reads = true`
+    /// (absolute paths, `~` expanded, or relative to the workspace).
+    pub extra_readable: Vec<String>,
     /// Paths that are never writable, even inside the workspace (absolute, or relative to it).
     pub protected_paths: Vec<String>,
     /// Paths that are not readable (absolute; `~` is expanded).
@@ -659,6 +687,8 @@ impl Default for SandboxCfg {
         Self {
             mode: SandboxMode::default(),
             extra_writable: Vec::new(),
+            strict_reads: false,
+            extra_readable: Vec::new(),
             protected_paths: Vec::new(),
             unreadable_paths: Vec::new(),
             protect_credentials: true,
@@ -1914,7 +1944,7 @@ impl Config {
         }
         if self.boxed.enabled && self.sandbox.mode == SandboxMode::None {
             return Err(ConfigError::Invalid(
-                "box.enabled cannot be combined with sandbox.mode = \"none\": without a sandbox the agent's own commands could connect to the Docker socket and the ssh forward that the box uses, and would then control the Docker host. Use the seatbelt or bubblewrap sandbox, or leave the box off.".into(),
+                "box.enabled cannot be combined with sandbox.mode = \"none\": without a sandbox the agent's own commands could connect to the Docker socket and the ssh forward that the box uses, and would then control the Docker host. Use the seatbelt, bubblewrap, or landlock sandbox, or leave the box off.".into(),
             ));
         }
         for (name, profile) in &self.models {
@@ -2334,6 +2364,15 @@ impl Paths {
     pub fn journal(&self, id: &MissionId) -> PathBuf {
         self.mission_dir(id).join("journal.jsonl")
     }
+    /// Frozen Phase-0 seed workspace snapshot for an autoresearch mission (inside the ferret home so
+    /// sandboxed commands cannot read or modify it).
+    pub fn autoresearch_seed_dir(&self, id: &MissionId) -> PathBuf {
+        self.mission_dir(id).join("autoresearch-seed")
+    }
+    /// Manifest of the frozen Phase-0 seed workspace snapshot.
+    pub fn autoresearch_seed_manifest(&self, id: &MissionId) -> PathBuf {
+        self.mission_dir(id).join("autoresearch-manifest.json")
+    }
     pub fn logs_dir(&self) -> PathBuf {
         self.home.join("logs")
     }
@@ -2372,6 +2411,14 @@ mod tests {
         assert_eq!(c.network.reference_hosts, ["docs.example.test:443"]);
         assert!(Config::parse("").unwrap().network.reference_hosts.is_empty());
         assert_eq!(Config::parse("[sandbox]\nmode = 'none'\n").unwrap().sandbox.mode, SandboxMode::None);
+        let ll = Config::parse("[sandbox]\nmode = 'landlock'\nstrict_reads = true\nextra_readable = ['~/.cargo/bin']\n")
+            .unwrap();
+        assert_eq!(ll.sandbox.mode, SandboxMode::Landlock);
+        assert_eq!(ll.sandbox.mode.as_str(), "landlock");
+        assert!(ll.sandbox.strict_reads);
+        assert_eq!(ll.sandbox.extra_readable, ["~/.cargo/bin"]);
+        assert!(!Config::default().sandbox.strict_reads);
+        assert!(Config::default().sandbox.extra_readable.is_empty());
         assert!(Config::parse("[sandbox]\nreplay_untrusted_paths = ['/actor']\n").is_err());
         let cfg = SandboxCfg { replay_untrusted_paths: vec!["/actor".into()], ..SandboxCfg::default() };
         assert!(serde_json::to_value(cfg).unwrap().get("replay_untrusted_paths").is_none());
@@ -3523,5 +3570,22 @@ cost_input_per_1m = -1.0
         )
         .unwrap();
         assert!(bad.check().unwrap_err().to_string().contains("cost_input_per_1m"));
+    }
+
+    #[test]
+    fn tools_binary_backend_parses_and_defaults_to_auto() {
+        let default_cfg = Config::parse("").unwrap();
+        assert_eq!(default_cfg.tools.binary_backend, BinaryBackend::Auto);
+
+        for (raw, expected) in [
+            ("auto", BinaryBackend::Auto),
+            ("zword", BinaryBackend::Zword),
+            ("rizin", BinaryBackend::Rizin),
+        ] {
+            let cfg = Config::parse(&format!("[tools]\nbinary_backend = \"{raw}\"\n")).unwrap();
+            assert_eq!(cfg.tools.binary_backend, expected);
+        }
+
+        assert!(Config::parse("[tools]\nbinary_backend = \"ghidra\"\n").is_err());
     }
 }

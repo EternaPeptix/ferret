@@ -168,6 +168,8 @@ pub enum LedgerOp {
     },
     /// Additive typed security observations; no change to existing op shapes.
     Security(crate::security_state::SecurityOp),
+    /// Additive typed autoresearch specification, island experiments, holdouts, and winner adoption.
+    Autoresearch(crate::autoresearch_state::AutoresearchOp),
 }
 
 /// Where the goal-met claim stands. There is deliberately no `Withdrawn`: once concluded, the agent can
@@ -459,6 +461,9 @@ pub struct LedgerState {
     /// Security observations. Absent in older snapshots.
     #[serde(default)]
     pub security: crate::security_state::SecurityState,
+    /// Autoresearch experiment board and island lineage. Omitted when empty so legacy snapshots stay byte-identical.
+    #[serde(default, skip_serializing_if = "crate::autoresearch_state::AutoresearchState::is_empty")]
+    pub autoresearch: crate::autoresearch_state::AutoresearchState,
     pub goal: Option<String>,
     pub constraints: Vec<Constraint>,
     pub plan: Vec<PlanStep>,
@@ -854,6 +859,7 @@ impl LedgerState {
         let n = entry.n;
         match &entry.op {
             LedgerOp::Security(op) => self.security.apply(op, n, &entry.session),
+            LedgerOp::Autoresearch(op) => self.autoresearch.apply(op, n, &entry.session),
             LedgerOp::GoalSet { text } => {
                 self.goal = Some(text.clone());
                 if self.goal_met.is_none() {
@@ -1075,6 +1081,7 @@ impl LedgerState {
     pub fn validate(&self, op: &LedgerOp, from_user: bool) -> Result<(), String> {
         match op {
             LedgerOp::Security(op) => self.security.validate(op, self)?,
+            LedgerOp::Autoresearch(op) => self.autoresearch.validate(op)?,
             LedgerOp::GoalSet { text } => {
                 if !from_user {
                     return Err(user_only("The goal"));
@@ -1712,6 +1719,10 @@ impl LedgerState {
             sections.push(s);
         }
 
+        if let Some(ar) = self.autoresearch.brief_section(max) {
+            sections.push(ar);
+        }
+
         sections.join("\n\n")
     }
 
@@ -1965,6 +1976,9 @@ impl LedgerState {
         if self.security != crate::security_state::SecurityState::default() {
             render_security_section(&self.security, &mut o);
         }
+        if !self.autoresearch.is_empty() {
+            self.autoresearch.render_markdown(&mut o);
+        }
         o
     }
 
@@ -1972,6 +1986,7 @@ impl LedgerState {
     pub fn summarize(op: &LedgerOp) -> String {
         let s = match op {
             LedgerOp::Security(_) => "security state updated (use security_query for typed records)".to_string(),
+            LedgerOp::Autoresearch(ar) => crate::autoresearch_state::AutoresearchState::summarize_op(ar),
             LedgerOp::GoalSet { text } => format!("goal set: {text}"),
             LedgerOp::ConstraintAdd { text } => format!("constraint added: {text}"),
             LedgerOp::ConstraintRetire { id, reason } => format!("constraint {id} retired: {reason}"),

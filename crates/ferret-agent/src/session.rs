@@ -2202,6 +2202,7 @@ fn is_boundary_ledger_op(op: &LedgerOp) -> bool {
             ..
         } => true,
         LedgerOp::Security(sec) => is_boundary_security_op(sec),
+        LedgerOp::Autoresearch(_) => true,
         _ => false,
     }
 }

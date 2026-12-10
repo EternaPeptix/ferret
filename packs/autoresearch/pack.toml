@@ -1,0 +1,77 @@
+name = "autoresearch"
+description = "Autonomous 4-island autoresearch loop: a Phase-0 bootstrap agent builds and verifies the evaluation harness and seed baseline, then a Rust controller drives four parallel researcher islands with clean-room scoring, stagnation escapes, and cross-island recombination."
+default_role = "bootstrap"
+preamble = "harness.md"
+
+[autoresearch]
+islands = 4
+epoch_len = 3
+patience = 4
+default_max_experiments = 32
+episode_max_steps = 25
+bootstrap_role = "bootstrap"
+researcher_role = "researcher"
+verifier_role = "verifier"
+
+# Phase-0 infrastructure architect: stands up the benchmark/repro environment, verifies seed
+# baseline `v0` through `autoresearch_init`, triggers the 4-island Rust loop via `autoresearch_run`,
+# and concludes through the independent `verifier` gate. Includes all `researcher` tools (with
+# episode-only tools hidden) so same-profile islands fork directly from Phase 0's cached prefix.
+[roles.bootstrap]
+description = "Sets up and verifies the frozen evaluation harness and seed baseline (`v0`), defines four distinct island priors, runs the Rust-orchestrated island loop, and delivers the verified winner."
+prompt = "roles/bootstrap.md"
+termination = "explicit"
+may_spawn = ["researcher", "verifier"]
+verify_finish = true
+verifier = "verifier"
+tools = [
+  "bash", "job_wait", "job_kill", "job_list", "read", "write", "edit", "glob", "grep", "out_read", "out_grep", "web_fetch", "dep_scan",
+  "box_exec", "box_get", "box_reset",
+  "plan", "step", "note", "claim", "claim_update", "evidence", "ledger", "pin", "log_search", "reflect",
+  "autoresearch_init", "autoresearch_run", "variant_inspect", "variant_checkout", "eval_submit",
+  "verify", "request_scope", "conclude", "finish", "ask_user", "report_blocker", "wait", "ask_for",
+]
+hidden_tools = ["out_read", "out_grep", "claim_update", "step", "wait", "conclude", "job_list", "pin", "reflect", "ask_for", "variant_checkout", "eval_submit"]
+
+# Autonomous island researcher: runs one bounded experiment episode in an isolated working copy,
+# probes intermediate ideas fast in `$TMPDIR`, and ends only by scoring a candidate via `eval_submit`
+# (or `report_blocker` if an external prerequisite is missing).
+[roles.researcher]
+description = "Designs, smoke-tests, and submits one candidate variant in an isolated island working copy; concludes automatically when `eval_submit` records a valid score."
+prompt = "roles/researcher.md"
+termination = "explicit"
+max_steps = 25
+tools = [
+  "bash", "job_wait", "job_kill", "job_list", "read", "write", "edit", "glob", "grep", "out_read", "out_grep", "web_fetch",
+  "box_exec", "box_get", "box_reset",
+  "note", "ledger", "log_search", "reflect",
+  "variant_inspect", "variant_checkout", "eval_submit", "report_blocker",
+]
+hidden_tools = ["out_read", "out_grep", "job_list", "reflect"]
+
+# Independent read-only verifier: audits the frozen benchmark, checks the winning variant against
+# reward-hacking (hardcoded targets, seed-pinning, budget bypasses, holdout regressions), and issues a verdict.
+[roles.verifier]
+description = "Independently audits the evaluation harness, held-out generalization, and winning variant for reward-hacking or unverified claims. Cannot modify the workspace."
+prompt = "roles/verifier.md"
+termination = "explicit"
+read_only = true
+max_steps = 15
+tools = [
+  "bash", "job_wait", "job_kill", "job_list", "read", "glob", "grep", "out_read", "out_grep", "web_fetch", "dep_scan",
+  "ledger", "log_search", "variant_inspect",
+  "verdict", "report_blocker",
+]
+hidden_tools = ["out_read", "out_grep", "job_list"]
+
+# Interactive assistant for ad-hoc inspection or discussion alongside the operator.
+[roles.chat]
+description = "Interactive assistant: answers and inspects turn by turn; a reply without a tool call ends the turn."
+prompt = "roles/chat.md"
+termination = "free"
+tools = [
+  "bash", "job_wait", "job_kill", "job_list", "read", "write", "edit", "glob", "grep", "out_read", "out_grep", "web_fetch", "dep_scan",
+  "box_exec", "box_get", "box_reset",
+  "pin", "log_search", "request_scope",
+]
+hidden_tools = ["out_read", "out_grep", "job_list", "pin"]

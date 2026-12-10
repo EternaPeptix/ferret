@@ -256,6 +256,8 @@ pub struct PackDetailView {
     pub name: String,
     pub description: String,
     pub default_role: String,
+    #[serde(default)]
+    pub topology: ferret_agent::pack::PackTopology,
     pub intercept: bool,
     pub requires_restricted_network: bool,
     pub roles: Vec<PackRoleDetailView>,

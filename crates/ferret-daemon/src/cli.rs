@@ -1377,6 +1377,24 @@ fn format_score_text(view: &ferret_agent::runtime::ScoreView, style: &Style) -> 
     }
     text.push_str(&format!("Harness tax: {}\n", view.total.harness_tax_summary()));
     text.push_str(&format!("Efficiency: {}\n", render::score_efficiency_summary(&view.total)));
+    if let Some(ar) = &view.autoresearch {
+        let holdout = ar
+            .best_holdout_score
+            .map_or_else(String::new, |h| format!(", holdout {h}"));
+        let adopted = ar
+            .adopted_winner
+            .as_deref()
+            .map_or_else(String::new, |w| format!(", adopted {w}"));
+        text.push_str(&format!(
+            "Autoresearch: {}/{} experiments ({}) | seed v0={} -> best {}={}{holdout}{adopted}\n",
+            ar.experiments_completed,
+            ar.max_experiments,
+            ar.direction.as_str(),
+            ar.seed_score,
+            ar.best_variant,
+            ar.best_train_score
+        ));
+    }
     text
 }
 
@@ -4811,6 +4829,7 @@ mod tests {
                 card: card.clone(),
             }],
             total: card.clone(),
+            autoresearch: None,
         };
         let style = Style { color: false, width: 100 };
         let rendered = format_score_text(&view, &style);

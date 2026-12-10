@@ -276,6 +276,8 @@ fn closing(ctx: &YieldCtx<'_>) -> String {
         Some("To deliver your verdict, call verdict")
     } else if has(ctx.tools, "finish") {
         Some("To deliver your result, call finish")
+    } else if has(ctx.tools, "eval_submit") {
+        Some("To evaluate and submit your variant, call eval_submit")
     } else {
         None
     };

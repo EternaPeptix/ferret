@@ -28,6 +28,7 @@
 //! This file is complete; the sub-modules carry their own contracts.
 
 pub mod agents;
+pub mod autoresearch;
 pub mod boxtools;
 pub mod continuation;
 pub mod ledger;
@@ -385,6 +386,58 @@ pub trait Orchestrator: Send + Sync {
     async fn child_copy(&self, _parent: &SessionId, _child: &SessionId) -> Result<Option<ChildCopy>, String> {
         Ok(None)
     }
+    /// Spawn an autoresearch island episode with its base variant materialized and `IslandEpisodeMeta` bound.
+    async fn spawn_island(
+        &self,
+        parent: &SessionId,
+        req: SpawnReq,
+        _episode: crate::autoresearch::IslandEpisodeMeta,
+    ) -> Result<SessionId, String> {
+        self.spawn(parent, req).await
+    }
+    /// Freeze Phase-0 workspace snapshot and run `eval_train_cmd` in a clean copy (`BootstrapGate`).
+    async fn autoresearch_bootstrap(
+        &self,
+        _session: &SessionId,
+        _ctx: &ferret_tools::ToolCtx,
+        _spec: ferret_core::autoresearch_state::AutoresearchSpec,
+        _summary: String,
+    ) -> Result<autoresearch::BootstrapReceipt, String> {
+        Err("Autoresearch runtime support is not enabled in this orchestrator.".to_string())
+    }
+    /// Extract an island's `mutable_globs` delta and evaluate it in a clean copy of the frozen seed.
+    async fn autoresearch_eval_candidate(
+        &self,
+        _session: &SessionId,
+        _ctx: &ferret_tools::ToolCtx,
+        _req: autoresearch::EvalSubmitReq,
+    ) -> Result<autoresearch::EvalSubmitOutcome, String> {
+        Err("Autoresearch runtime support is not enabled in this orchestrator.".to_string())
+    }
+    /// Read metadata, diff, or a specific file of a stored variant from `BlobStore`.
+    async fn autoresearch_inspect_variant(
+        &self,
+        _session: &SessionId,
+        _variant_id: &str,
+        _path: Option<&str>,
+    ) -> Result<String, String> {
+        Err("Autoresearch runtime support is not enabled in this orchestrator.".to_string())
+    }
+    /// Materialize a stored variant's `mutable_globs` files into the calling island's working copy.
+    async fn autoresearch_checkout_variant(&self, _session: &SessionId, _variant_id: &str) -> Result<String, String> {
+        Err("Autoresearch runtime support is not enabled in this orchestrator.".to_string())
+    }
+    /// Run `eval_holdout_cmd` on an existing variant and/or adopt its files into the root workspace.
+    async fn autoresearch_holdout_or_adopt(
+        &self,
+        _session: &SessionId,
+        _ctx: &ferret_tools::ToolCtx,
+        _variant_id: &str,
+        _run_holdout: bool,
+        _adopt: bool,
+    ) -> Result<autoresearch::HoldoutAdoptReceipt, String> {
+        Err("Autoresearch runtime support is not enabled in this orchestrator.".to_string())
+    }
 }
 
 #[derive(Default)]
@@ -421,6 +474,10 @@ pub struct Shared {
     mail: std::sync::OnceLock<Arc<ferret_core::config::MailCfg>>,
     /// Whether the opt-in `compact` tool is enabled for this session (profile or role opt-in).
     model_compact_enabled: std::sync::atomic::AtomicBool,
+    /// Authoritative autoresearch episode metadata when this child session is an island episode.
+    island_episode: std::sync::OnceLock<crate::autoresearch::IslandEpisodeMeta>,
+    /// Crash-retry count for `eval_submit` within this island episode.
+    eval_crash_retries: std::sync::atomic::AtomicU32,
 }
 
 impl Shared {
@@ -449,7 +506,24 @@ impl Shared {
             mcp: std::sync::OnceLock::new(),
             mail: std::sync::OnceLock::new(),
             model_compact_enabled: std::sync::atomic::AtomicBool::new(false),
+            island_episode: std::sync::OnceLock::new(),
+            eval_crash_retries: std::sync::atomic::AtomicU32::new(0),
         }
+    }
+
+    /// Bind authoritative autoresearch island episode metadata to this child session.
+    pub fn set_island_episode(&self, meta: crate::autoresearch::IslandEpisodeMeta) {
+        let _ = self.island_episode.set(meta);
+    }
+
+    /// Authoritative autoresearch island episode metadata, if this session is an island episode.
+    pub fn island_episode(&self) -> Option<&crate::autoresearch::IslandEpisodeMeta> {
+        self.island_episode.get()
+    }
+
+    /// Increment and return the 1-based count of failed `eval_submit` runs in this episode.
+    pub fn inc_eval_crash_retries(&self) -> u32 {
+        self.eval_crash_retries.fetch_add(1, std::sync::atomic::Ordering::SeqCst).saturating_add(1)
     }
 
     /// Enable or disable model-initiated compaction (`compact` tool) for this session.
@@ -611,7 +685,10 @@ impl Shared {
                 | LedgerOp::DeadEnd { .. }
                 | LedgerOp::Reflection { .. }
                 | LedgerOp::ClaimAdd { .. }
-                | LedgerOp::Security(_) => return Ok(()),
+                | LedgerOp::Security(_)
+                | LedgerOp::Autoresearch(ferret_core::autoresearch_state::AutoresearchOp::ExperimentAdd { .. }) => {
+                    return Ok(());
+                }
                 LedgerOp::EvidenceAdd(input) if judge_evidence && input.attested => return Ok(()),
                 LedgerOp::ClaimUpdate { id, .. } => id,
                 LedgerOp::EvidenceAdd(input) => &input.claim,
@@ -718,6 +795,11 @@ pub fn tool(name: &str, shared: &Arc<Shared>) -> Option<Arc<dyn ferret_tools::To
         "agent_stop" => Arc::new(agents::AgentStop(s)),
         "decide" => Arc::new(agents::Decide(s)),
         "verify" => Arc::new(agents::Verify(s)),
+        "autoresearch_init" => Arc::new(autoresearch::AutoresearchInit(s)),
+        "autoresearch_run" => Arc::new(autoresearch::AutoresearchRun(s)),
+        "eval_submit" => Arc::new(autoresearch::EvalSubmit(s)),
+        "variant_inspect" => Arc::new(autoresearch::VariantInspect(s)),
+        "variant_checkout" => Arc::new(autoresearch::VariantCheckout(s)),
         _ => return None,
     })
 }
@@ -781,8 +863,13 @@ pub fn known_tools() -> Vec<String> {
     names.extend(BOX_NAMES.iter().map(|n| n.to_string()));
     names.extend(MAIL_NAMES.iter().map(|n| n.to_string()));
     names.extend(TRAFFIC_NAMES.iter().map(|n| n.to_string()));
+    names.extend(AUTORESEARCH_EXEC_NAMES.iter().map(|n| n.to_string()));
     names
 }
+
+/// Daemon-executed autoresearch benchmark tools. Not in [`NAMES`]: their outputs are clean-room
+/// command runs (`ToolClass::Exec`) and may be quoted as `Run` execution evidence.
+pub const AUTORESEARCH_EXEC_NAMES: &[&str] = &["autoresearch_init", "autoresearch_run", "eval_submit"];
 
 /// The box tools [`tool`] knows. They are not in [`NAMES`]: what `box_exec` prints is an observation of a
 /// command that ran, and may be quoted as evidence like the output of `bash`.
@@ -829,6 +916,8 @@ pub const NAMES: &[&str] = &[
     "decide",
     "verify",
     "request_scope",
+    "variant_inspect",
+    "variant_checkout",
 ];
 
 #[cfg(test)]

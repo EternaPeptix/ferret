@@ -403,19 +403,158 @@
 //! background URL session started from `osascript -l JavaScript` gets no request to a local listener the
 //! profile does not allow (skipped when it does not reach it without them); `describe` says what is said above.
 
+mod landlock;
 mod linux;
+mod relay;
 
 use ferret_core::config::{SandboxCfg, SandboxMode};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::io;
 use std::path::{Component, Path, PathBuf};
+use std::sync::Arc;
 
 const SANDBOX_EXEC: &str = "/usr/bin/sandbox-exec";
 
 /// Device files commands may write to (redirections and pipes need these).
 const DEVICE_LITERALS: [&str; 3] = ["/dev/null", "/dev/tty", "/dev/dtracehelper"];
 
+/// macOS system/runtime read-only paths allowed under `strict_reads = true`.
+const DARWIN_STRICT_READ_SYSTEM: &[&str] = &[
+    "/usr",
+    "/bin",
+    "/sbin",
+    "/System",
+    "/Library/Frameworks",
+    "/Library/Apple",
+    "/Library/Developer/CommandLineTools",
+    "/Library/Preferences/com.apple.dt.Xcode.plist",
+    "/Library/Preferences/.GlobalPreferences.plist",
+    "/Applications/Xcode.app",
+    "/opt/homebrew",
+    "/usr/local",
+    "/private/var/select",
+    "/private/var/db/timezone",
+    "/private/var/db/xcode_select_link",
+    "/private/var/db/dyld",
+    "/private/etc/ssl",
+    "/private/etc/resolv.conf",
+    "/private/etc/hosts",
+    "/private/etc/services",
+    "/private/etc/protocols",
+    "/private/etc/passwd",
+    "/private/etc/group",
+    "/private/etc/shells",
+    "/private/etc/localtime",
+    "/private/etc/paths",
+    "/private/etc/paths.d",
+    "/private/etc/bashrc",
+    "/private/etc/profile",
+    "/private/etc/zshrc",
+    "/private/etc/zprofile",
+    "/private/etc/gitconfig",
+    "/private/etc/man.conf",
+];
+
+/// Safe device literals readable under macOS `strict_reads = true`.
+const DARWIN_STRICT_READ_DEVICES: &[&str] = &[
+    "/dev/null",
+    "/dev/zero",
+    "/dev/random",
+    "/dev/urandom",
+    "/dev/tty",
+    "/dev/ptmx",
+    "/dev/dtracehelper",
+    "/dev/stdin",
+    "/dev/stdout",
+    "/dev/stderr",
+];
+
+/// Pseudo-terminal slaves readable/writable under macOS `strict_reads = true`.
+const DARWIN_PTY_REGEX: &str = r"^/dev/ttys[0-9]+$";
+
+#[cfg(target_os = "macos")]
+fn darwin_user_cache_mds() -> Option<PathBuf> {
+    const DARWIN_USER_CACHE_DIR: libc::c_int = 65538;
+    // SAFETY: querying buffer length with null pointer and zero size.
+    let size = unsafe { libc::confstr(DARWIN_USER_CACHE_DIR, std::ptr::null_mut(), 0) };
+    if size == 0 {
+        return None;
+    }
+    let mut buf = vec![0u8; size];
+    // SAFETY: `buf` has length `size`, matching the argument passed to `confstr`.
+    let written = unsafe { libc::confstr(DARWIN_USER_CACHE_DIR, buf.as_mut_ptr().cast(), size) };
+    if written == 0 || written > size {
+        return None;
+    }
+    let end = buf.iter().position(|&b| b == 0).unwrap_or(buf.len());
+    let base = std::str::from_utf8(&buf[..end]).ok()?;
+    if base.is_empty() {
+        return None;
+    }
+    let mds = Path::new(base).join("mds");
+    if mds.is_symlink() {
+        return None;
+    }
+    resolve_path(&mds, true).ok()
+}
+
+#[cfg(not(target_os = "macos"))]
+fn darwin_user_cache_mds() -> Option<PathBuf> {
+    None
+}
+
 const BWRAP: &str = "/usr/bin/bwrap";
+
+/// Dispatch hidden internal sandbox helper subcommands (`ferret __ferret-sandbox <kind> ...`)
+/// invoked inside `bwrap` (for loopback relay) or for Linux Landlock confinement.
+///
+/// Must be called early in `main()` before starting a multi-threaded async runtime so `fork()` in
+/// the Landlock wrapper executes single-threaded.
+pub fn run_helper() -> i32 {
+    let args: Vec<std::ffi::OsString> = std::env::args_os().collect();
+    // Expected shapes:
+    //   ferret __ferret-sandbox bwrap-relay --dir <dir> -- <prog> <args...>
+    //   ferret __ferret-sandbox landlock --spec <file> -- <prog> <args...>
+    let Some(kind) = args.get(2).and_then(|s| s.to_str()) else {
+        eprintln!("ferret __ferret-sandbox: missing subcommand (expected `bwrap-relay` or `landlock`)");
+        return 126;
+    };
+    let flag_want = match kind {
+        "bwrap-relay" => "--dir",
+        "landlock" => "--spec",
+        other => {
+            eprintln!("ferret __ferret-sandbox: unknown subcommand `{other}`");
+            return 126;
+        }
+    };
+    let Some(flag) = args.get(3).and_then(|s| s.to_str()) else {
+        eprintln!("ferret __ferret-sandbox {kind}: expected `{flag_want} <path> -- <cmd...>`");
+        return 126;
+    };
+    if flag != flag_want {
+        eprintln!("ferret __ferret-sandbox {kind}: expected `{flag_want}`, got `{flag}`");
+        return 126;
+    }
+    let Some(path_arg) = args.get(4) else {
+        eprintln!("ferret __ferret-sandbox {kind}: missing path after `{flag_want}`");
+        return 126;
+    };
+    let Some(sep) = args.get(5).and_then(|s| s.to_str()) else {
+        eprintln!("ferret __ferret-sandbox {kind}: missing `--` separator");
+        return 126;
+    };
+    if sep != "--" {
+        eprintln!("ferret __ferret-sandbox {kind}: expected `--`, got `{sep}`");
+        return 126;
+    }
+    let target_argv = &args[6..];
+    let path = PathBuf::from(path_arg);
+    match kind {
+        "bwrap-relay" => relay::run_inside(&path, target_argv),
+        "landlock" => landlock::run_helper(&path, target_argv),
+        _ => 126,
+    }
+}
 
 const SECRET_WORDS: [&str; 10] =
     ["KEY", "TOKEN", "SECRET", "PASSWORD", "PASSWD", "PASSPHRASE", "CREDENTIAL", "AUTH_TOKEN", "COOKIE", "SESSION_KEY"];
@@ -513,8 +652,12 @@ const CREDENTIAL_PATHS: &[&str] = &[
 pub struct Sandbox {
     mode: SandboxMode,
     linux_filter: Option<PathBuf>,
+    linux_relay_filter: Option<PathBuf>,
+    linux_relay: Option<Arc<relay::Relay>>,
     linux_pins: Vec<linux::PinnedPath>,
-    /// Every repository found at construction (read-only to Bubblewrap as a whole).
+    landlock_spec: Option<Arc<landlock::SpecFile>>,
+    helper_exe: Option<PathBuf>,
+    /// Every repository found at construction (read-only to Bubblewrap/Landlock as a whole).
     git_dirs: Vec<PathBuf>,
     /// The repositories found below a `modules` directory: what the third Git rule leaves out.
     git_modules: Vec<PathBuf>,
@@ -532,6 +675,12 @@ pub struct Sandbox {
     jobs_dir: Option<PathBuf>,
     home: Option<PathBuf>,
     writable: Vec<PathBuf>,
+    strict_reads: bool,
+    extra_readable: Vec<PathBuf>,
+    /// Literal ancestor directories given `file-read-data` under `strict_reads = true` so macOS
+    /// static-analysis backends (e.g. `zword` path-trust validation) can inspect an ephemeral
+    /// scratch root's ancestry without opening files in those ancestors.
+    strict_read_dir_literals: Vec<PathBuf>,
     replay_untrusted: Vec<PathBuf>,
     protected: Vec<PathBuf>,
     unreadable: Vec<PathBuf>,
@@ -1500,10 +1649,11 @@ fn preflight_at(mode: SandboxMode, exec: &Path, macos: bool) -> Result<(), Strin
 
 /// Checks that the configured sandbox mode can work on this host; the daemon refuses to start otherwise.
 pub fn preflight(cfg: &SandboxCfg) -> Result<(), String> {
-    if cfg.mode == SandboxMode::Bubblewrap {
-        return linux::preflight(cfg, Path::new(BWRAP), cfg!(target_os = "linux"));
+    match cfg.mode {
+        SandboxMode::Bubblewrap => linux::preflight(cfg, Path::new(BWRAP), cfg!(target_os = "linux")),
+        SandboxMode::Landlock => landlock::preflight(cfg!(target_os = "linux")),
+        SandboxMode::Seatbelt | SandboxMode::None => preflight_at(cfg.mode, Path::new(SANDBOX_EXEC), cfg!(target_os = "macos")),
     }
-    preflight_at(cfg.mode, Path::new(SANDBOX_EXEC), cfg!(target_os = "macos"))
 }
 
 /// Whether a command is not given the variable `name` with `value`, by its name or by a password in a URL
@@ -1625,6 +1775,10 @@ impl Sandbox {
         for p in &cfg.extra_writable {
             push_unique(&mut writable, anchored(p)?);
         }
+        let mut extra_readable = Vec::new();
+        for p in &cfg.extra_readable {
+            push_unique(&mut extra_readable, anchored(p)?);
+        }
         let oracle_staging_root = canon(&ferret_home.join("oracle-runs"))?;
         let mut replay_untrusted = Vec::new();
         for path in cfg.replay_untrusted_paths.iter().chain(&cfg.extra_writable) {
@@ -1728,10 +1882,12 @@ impl Sandbox {
             push_unique(&mut unix_sockets, anchored(p)?);
         }
 
+        let relay_ports = relay::effective_ports(&loopback_ports, cfg.daemon_port);
+        let mut linux_relay_filter = None;
+        let mut linux_relay = None;
+        let mut helper_exe = None;
+
         let linux_filter = if cfg.mode == SandboxMode::Bubblewrap {
-            if proxy_port.is_some() {
-                return Err(invalid("Bubblewrap does not support a host proxy bridge. Pass no proxy port and use deny_all command networking.".to_string()));
-            }
             linux::preflight(cfg, Path::new(BWRAP), cfg!(target_os = "linux")).map_err(invalid)?;
             if !workspace.join(".ferret").is_dir() {
                 return Err(invalid("Bubblewrap requires an existing workspace .ferret directory so its contents, including future oracle secrets, can be hidden. Create the reserved directory before starting the session.".to_string()));
@@ -1754,20 +1910,36 @@ impl Sandbox {
                     )));
                 }
             }
-            Some(linux::prepare(&ferret_home)?)
+            let deny_bpf = linux::prepare(&ferret_home)?;
+            if !relay_ports.is_empty() {
+                let exe = resolve_path(&std::env::current_exe()?, true).map_err(invalid)?;
+                linux_relay_filter = Some(linux::prepare_relay(&ferret_home)?);
+                linux_relay = Some(Arc::new(relay::Relay::start(&ferret_home, &relay_ports, cfg.daemon_port)?));
+                helper_exe = Some(exe);
+            }
+            Some(deny_bpf)
         } else {
             None
         };
-        let linux_pins = if cfg.mode == SandboxMode::Bubblewrap {
+        let mut linux_pins = if cfg.mode == SandboxMode::Bubblewrap {
             let holders = holders_for(&writable, &protected, &unreadable, &credentials, &tmp_dir);
             linux::pin(&writable, &protected, &unreadable, &credentials, &git_dirs, &holders)?
         } else {
             Vec::new()
         };
+        if let (Some(r), Some(exe)) = (linux_relay.as_ref(), helper_exe.as_ref()) {
+            linux::pin_one(&mut linux_pins, r.dir())?;
+            linux::pin_one(&mut linux_pins, exe)?;
+        }
+        if cfg.mode == SandboxMode::Landlock {
+            landlock::preflight(cfg!(target_os = "linux")).map_err(invalid)?;
+            helper_exe = Some(resolve_path(&std::env::current_exe()?, true).map_err(invalid)?);
+        }
         // Every path that can reach a profile must be writable as a literal, whatever the mode.
         let git_paths = git_dirs.iter().chain(&git_modules);
         for p in writable
             .iter()
+            .chain(&extra_readable)
             .chain(&protected)
             .chain(&unreadable)
             .chain(&credentials)
@@ -1778,10 +1950,14 @@ impl Sandbox {
         }
         let _ = std::fs::create_dir_all(&tmp_dir);
         let analysis_dir = tmp_dir.parent().map(|p| p.join("analysis")).unwrap_or_default();
-        Ok(Sandbox {
+        let mut sb = Sandbox {
             mode: cfg.mode,
             linux_filter,
+            linux_relay_filter,
+            linux_relay,
             linux_pins,
+            landlock_spec: None,
+            helper_exe,
             git_dirs,
             git_modules,
             workspace,
@@ -1793,6 +1969,9 @@ impl Sandbox {
             jobs_dir: None,
             home,
             writable,
+            strict_reads: cfg.strict_reads,
+            extra_readable,
+            strict_read_dir_literals: Vec::new(),
             replay_untrusted,
             protected,
             unreadable,
@@ -1806,7 +1985,12 @@ impl Sandbox {
             unix_sockets,
             env_pass: cfg.env_pass.clone(),
             secret_env: cfg.secret_env.clone(),
-        })
+        };
+        if sb.mode == SandboxMode::Landlock {
+            let spec = sb.build_landlock_spec();
+            sb.landlock_spec = Some(Arc::new(landlock::SpecFile::write(&sb.ferret_home, &spec)?));
+        }
+        Ok(sb)
     }
 
     pub fn mode(&self) -> SandboxMode {
@@ -1858,7 +2042,7 @@ impl Sandbox {
     pub fn offline(&self) -> Result<Sandbox, String> {
         if self.mode == SandboxMode::None {
             return Err(
-                "Offline mode (`offline: true`) requires an active OS sandbox (`seatbelt` or `bubblewrap`), but `[sandbox] mode` is `\"none\"`. Enable an OS sandbox to isolate commands with zero network access; nothing was executed."
+                "Offline mode (`offline: true`) requires an active OS sandbox (`seatbelt`, `bubblewrap`, or `landlock`), but `[sandbox] mode` is `\"none\"`. Enable an OS sandbox to isolate commands with zero network access; nothing was executed."
                     .to_string(),
             );
         }
@@ -1868,12 +2052,80 @@ impl Sandbox {
         s.loopback_all = false;
         s.unix_sockets.clear();
         s.network_deny_all = true;
+        s.linux_relay = None;
+        if s.mode == SandboxMode::Landlock {
+            let spec = s.build_landlock_spec();
+            let file = landlock::SpecFile::write(&s.ferret_home, &spec)
+                .map_err(|e| format!("Cannot prepare offline Landlock specification: {e}"))?;
+            s.landlock_spec = Some(Arc::new(file));
+        }
         Ok(s)
     }
 
     /// Whether this sandbox was derived with [`Sandbox::offline`] (strictly zero-network).
     pub fn is_offline(&self) -> bool {
         self.offline
+    }
+
+    /// Derive a strictly zero-network sandbox for a static binary-analysis backend whose scratch
+    /// directory (`store`, `state`, `tmp`) lives at `scratch`.
+    ///
+    /// On macOS Seatbelt, `scratch` must be an existing private directory outside `ferret_home`,
+    /// `workspace`, `unreadable`, `credentials`, and `protected` so backends that validate every
+    /// ancestor of their store with `O_RDONLY | O_DIRECTORY` (such as `zword`) succeed without
+    /// weakening `<ferret_home>` hiding or allowing actor `bash` jobs to tamper with the store.
+    /// Write grants are narrowed exclusively to `scratch`; `<session>/analysis` remains read-only.
+    ///
+    /// On Linux (`Bubblewrap` / `Landlock`), `scratch` must lie under `self.tmp_dir` and this
+    /// delegates directly to [`Sandbox::offline`]. Fails closed in `SandboxMode::None`.
+    pub fn offline_analysis_scratch(&self, scratch: &Path) -> Result<Sandbox, String> {
+        if self.mode == SandboxMode::None {
+            return Err("An offline analysis sandbox requires an active OS sandbox.".to_string());
+        }
+        if !scratch.is_dir() {
+            return Err(format!("Analysis scratch directory {} does not exist.", scratch.display()));
+        }
+        let scratch = resolve_path(scratch, true)
+            .map_err(|e| format!("Analysis scratch directory {} cannot be resolved: {e}.", scratch.display()))?;
+        sbpl(&scratch).map_err(|e| format!("Analysis scratch path is invalid: {e}."))?;
+        if self.mode != SandboxMode::Seatbelt {
+            if !under(&scratch, &self.tmp_dir) {
+                return Err(format!(
+                    "Analysis scratch directory {} must lie under the session temp dir.",
+                    scratch.display()
+                ));
+            }
+            return self.offline();
+        }
+        let overlaps = |p: &Path| under(&scratch, p) || under(p, &scratch);
+        if overlaps(&self.ferret_home)
+            || overlaps(&self.workspace)
+            || self.unreadable.iter().chain(&self.credentials).chain(&self.protected).any(|p| overlaps(p))
+        {
+            return Err(format!(
+                "Analysis scratch directory {} overlaps a restricted or workspace root.",
+                scratch.display()
+            ));
+        }
+        let mut s = self.offline()?;
+        s.writable = vec![scratch.clone()];
+        s.tmp_dir = scratch.clone();
+        if s.strict_reads {
+            let mut ancestors = Vec::new();
+            for anc in scratch.ancestors().skip(1) {
+                if anc == Path::new("/") {
+                    continue;
+                }
+                if under(anc, &s.ferret_home)
+                    || s.unreadable.iter().chain(&s.credentials).any(|p| under(anc, p))
+                {
+                    continue;
+                }
+                push_unique(&mut ancestors, anc.to_path_buf());
+            }
+            s.strict_read_dir_literals = ancestors;
+        }
+        Ok(s)
     }
 
     /// Harness-owned staging lives outside all sessions, whose mutable temp trees are excluded from
@@ -1888,7 +2140,7 @@ impl Sandbox {
     /// workspace is read-only and only the disjoint new temp is writable. `none` is refused.
     pub fn isolated_replay(&self, workspace: &Path, tmp: &Path) -> Result<Sandbox, String> {
         if self.mode == SandboxMode::None {
-            return Err("An isolated replay needs an OS sandbox. Use seatbelt or bubblewrap; mode = \"none\" cannot enforce a read-only replay.".to_string());
+            return Err("An isolated replay needs an OS sandbox. Use seatbelt, bubblewrap, or landlock; mode = \"none\" cannot enforce a read-only replay.".to_string());
         }
         let canonical = |path: &Path| -> Result<PathBuf, String> {
             if !path.is_dir() {
@@ -1953,6 +2205,7 @@ impl Sandbox {
         // `read_only` verifiers, `actor_workspace` itself) so OS mount rules never re-expose them after
         // `$HOME` masking.
         replay.protected.retain(|p| !untrusted.iter().any(|u| under(p, u)));
+        replay.extra_readable.retain(|p| !untrusted.iter().any(|u| under(p, u)));
         for path in &untrusted {
             push_unique(&mut replay.unreadable, path.clone());
         }
@@ -1973,7 +2226,7 @@ impl Sandbox {
         replay.git_modules = found.modules;
         if replay.mode == SandboxMode::Bubblewrap {
             let holders = replay.holders();
-            replay.linux_pins = linux::pin(
+            let mut pins = linux::pin(
                 &replay.writable,
                 &replay.protected,
                 &replay.unreadable,
@@ -1982,50 +2235,197 @@ impl Sandbox {
                 &holders,
             )
             .map_err(|e| format!("Replay mounts cannot be pinned: {e}. Inspect the staged directories."))?;
+            if let (Some(r), Some(exe)) = (replay.linux_relay.as_ref(), replay.helper_exe.as_ref()) {
+                linux::pin_one(&mut pins, r.dir())
+                    .map_err(|e| format!("Replay relay directory cannot be pinned: {e}"))?;
+                linux::pin_one(&mut pins, exe)
+                    .map_err(|e| format!("Replay helper binary cannot be pinned: {e}"))?;
+            }
+            replay.linux_pins = pins;
+        }
+        if replay.mode == SandboxMode::Landlock {
+            let spec = replay.build_landlock_spec();
+            let file = landlock::SpecFile::write(&replay.ferret_home, &spec)
+                .map_err(|e| format!("Replay Landlock specification cannot be written: {e}"))?;
+            replay.landlock_spec = Some(Arc::new(file));
         }
         Ok(replay)
     }
 
+    fn build_landlock_spec(&self) -> landlock::LandlockSpec {
+        let mut read_roots = Vec::new();
+        if self.strict_reads {
+            for sys in landlock::LINUX_STRICT_READ_SYSTEM {
+                push_unique(&mut read_roots, PathBuf::from(sys));
+            }
+            for p in &self.extra_readable {
+                push_unique(&mut read_roots, p.clone());
+            }
+        } else {
+            read_roots.push(PathBuf::from("/"));
+        }
+        let mut write_roots: Vec<PathBuf> = self
+            .writable
+            .iter()
+            .filter(|w| **w != self.tmp_dir)
+            .cloned()
+            .collect();
+        for dev in landlock::LINUX_DEVICE_WRITES {
+            push_unique(&mut write_roots, PathBuf::from(dev));
+        }
+        let mut keep_readonly = Vec::new();
+        for p in self.protected.iter().chain(&self.git_dirs) {
+            if *p != self.ferret_home {
+                push_unique(&mut keep_readonly, p.clone());
+            }
+        }
+        let mut deny_paths = vec![self.ferret_home.clone(), self.workspace.join(".ferret")];
+        for p in self.unreadable.iter().chain(&self.credentials) {
+            push_unique(&mut deny_paths, p.clone());
+        }
+        let mut reopen_read = Vec::new();
+        let mut reopen_write = Vec::new();
+        if !self.inside_tmp_protected().iter().any(|p| under(&self.tmp_dir, p)) {
+            push_unique(&mut reopen_write, self.tmp_dir.clone());
+        }
+        if self.replay {
+            push_unique(&mut reopen_read, self.workspace.clone());
+        } else if under(&self.analysis_dir, &self.ferret_home) {
+            push_unique(&mut reopen_read, self.analysis_dir.clone());
+        }
+        let uploads = self.workspace.join(".ferret/uploads");
+        if uploads.is_dir() {
+            push_unique(&mut reopen_read, uploads);
+        }
+        landlock::LandlockSpec {
+            read_roots,
+            write_roots,
+            keep_readonly,
+            deny_paths,
+            reopen_read,
+            reopen_write,
+            offline: self.offline,
+            loopback_all: self.loopback_all,
+            loopback_ports: relay::effective_ports(&self.loopback_ports, self.daemon_port),
+            daemon_port: self.daemon_port,
+            unix_sockets: self.unix_sockets.clone(),
+        }
+    }
+
     pub fn profile(&self) -> Option<String> {
+        self.build_seatbelt_profile(false).map(|(p, _)| p)
+    }
+
+    /// Build the macOS Seatbelt profile and `-DNAME=VALUE` parameter table used by `command()`.
+    ///
+    /// Every dynamic path (`subpath`, `literal`, `path-literal`) is referenced via `(param "P<n>")`
+    /// and passed as `-DP<n>=<path>` to `/usr/bin/sandbox-exec`, eliminating SBPL string-escaping
+    /// edge cases for paths containing quotes, backslashes, or `=`.
+    pub fn seatbelt_spec(&self) -> Option<(String, Vec<(String, String)>)> {
+        self.build_seatbelt_profile(true)
+    }
+
+    fn build_seatbelt_profile(&self, parameterized: bool) -> Option<(String, Vec<(String, String)>)> {
         if self.mode != SandboxMode::Seatbelt {
             return None;
         }
-        // Paths were validated in `new`; one that fails here is left out rather than half written.
-        let subpaths = |v: &[PathBuf]| {
-            v.iter().filter_map(|p| sbpl(p).ok()).map(|s| format!(" (subpath \"{s}\")")).collect::<String>()
-        };
+        struct SbplParams {
+            parameterized: bool,
+            params: Vec<(String, String)>,
+            seen: HashMap<String, String>,
+        }
+        impl SbplParams {
+            fn path(&mut self, p: &Path) -> Option<String> {
+                let escaped = sbpl(p).ok()?;
+                if !self.parameterized {
+                    return Some(format!("\"{escaped}\""));
+                }
+                let raw = p.to_str()?.to_string();
+                let name = if let Some(existing) = self.seen.get(&raw) {
+                    existing.clone()
+                } else {
+                    let name = format!("P{}", self.params.len());
+                    self.params.push((name.clone(), raw.clone()));
+                    self.seen.insert(raw, name.clone());
+                    name
+                };
+                Some(format!("(param \"{name}\")"))
+            }
+            fn subpaths(&mut self, v: &[PathBuf]) -> String {
+                v.iter().filter_map(|p| self.path(p)).map(|expr| format!(" (subpath {expr})")).collect()
+            }
+            fn literals(&mut self, v: &[PathBuf]) -> String {
+                v.iter().filter_map(|p| self.path(p)).map(|expr| format!(" (literal {expr})")).collect()
+            }
+        }
+        let mut p = SbplParams { parameterized, params: Vec::new(), seen: HashMap::new() };
+
         let mut out = String::from(
-            "(version 1)\n(allow default)\n(deny signal)\n(allow signal (target same-sandbox))\n(deny file-write*)\n",
+            "(version 1)\n(allow default)\n(deny signal)\n(allow signal (target same-sandbox))\n",
         );
+        if self.strict_reads {
+            out.push_str(
+                "(deny file-read* file-write* process-exec)\n\
+                 (allow file-read-metadata)\n\
+                 (allow file-read-data (literal \"/\"))\n",
+            );
+            let sys_subpaths: String =
+                DARWIN_STRICT_READ_SYSTEM.iter().map(|s| format!(" (subpath \"{s}\")")).collect();
+            let dev_literals: String =
+                DARWIN_STRICT_READ_DEVICES.iter().map(|d| format!(" (literal \"{d}\")")).collect();
+            let dyn_read = self.strict_read_dynamic_roots();
+            let dyn_subpaths = p.subpaths(&dyn_read);
+            out.push_str(&format!(
+                "(allow file-read* process-exec{sys_subpaths}{dyn_subpaths} (subpath \"/dev/fd\"){dev_literals})\n\
+                 (allow file-read* file-write* (regex #\"{DARWIN_PTY_REGEX}\"))\n"
+            ));
+            if !self.strict_read_dir_literals.is_empty() {
+                let dir_literals = p.literals(&self.strict_read_dir_literals);
+                if !dir_literals.is_empty() {
+                    out.push_str(&format!("(allow file-read-data{dir_literals})\n"));
+                }
+            }
+            if !self.network_deny_all && !self.offline && !self.protect_credentials {
+                if let Some(mds) = darwin_user_cache_mds() {
+                    if let Some(expr) = p.path(&mds) {
+                        out.push_str(&format!("(allow file-read* file-write* (subpath {expr}))\n"));
+                    }
+                }
+            }
+        }
+        out.push_str("(deny file-write*)\n");
         let literals: String = DEVICE_LITERALS.iter().map(|d| format!(" (literal \"{d}\")")).collect();
-        out.push_str(&format!("(allow file-write*{}{literals})\n", subpaths(&self.writable)));
+        let writable_subpaths = p.subpaths(&self.writable);
+        out.push_str(&format!("(allow file-write*{writable_subpaths}{literals})\n"));
         if !self.protected.is_empty() {
-            out.push_str(&format!("(deny file-write*{})\n", subpaths(&self.protected)));
+            let prot = p.subpaths(&self.protected);
+            out.push_str(&format!("(deny file-write*{prot})\n"));
         }
         // The session temp dir may lie inside a protected directory; this later rule wins. The directory
         // entry itself cannot be removed, renamed, replaced, or made anew once gone, so the next activation
         // of the session follows no link put there; a write deny would also make it test as unwritable.
-        if let Ok(t) = sbpl(&self.tmp_dir) {
+        if let Some(t_expr) = p.path(&self.tmp_dir) {
             out.push_str(&format!(
-                "(allow file-write* (subpath \"{t}\"))\n(deny file-write-unlink file-write-create (literal \"{t}\"))\n"
+                "(allow file-write* (subpath {t_expr}))\n(deny file-write-unlink file-write-create (literal {t_expr}))\n"
             ));
         }
         let inside_tmp = self.inside_tmp_protected();
         if !inside_tmp.is_empty() {
-            out.push_str(&format!("(deny file-write*{})\n", subpaths(&inside_tmp)));
+            let in_tmp = p.subpaths(&inside_tmp);
+            out.push_str(&format!("(deny file-write*{in_tmp})\n"));
         }
-        out.push_str(&self.git_rules(&subpaths));
+        out.push_str(&self.git_rules_with(&mut |path| p.path(path)));
         // What cannot be read cannot be written, renamed or removed either: moved, it could be read
         // under another name.
         let unreadable: Vec<PathBuf> = self.unreadable.iter().chain(&self.credentials).cloned().collect();
         if !unreadable.is_empty() {
-            let denied = subpaths(&unreadable);
+            let denied = p.subpaths(&unreadable);
             out.push_str(&format!("(deny file-write*{denied})\n(deny file-read* file-test-existence{denied})\n"));
         }
         // The whole ferret home is unreadable but for what a session or replay works in: the home entry and the
         // directories down to it can be looked up (stat, `cd`, `pwd -P`), not listed. A not-readable path at,
         // inside or around what was opened again is denied once more, as the rule above would otherwise lose.
-        if let Ok(h) = sbpl(&self.ferret_home) {
+        if let Some(h_expr) = p.path(&self.ferret_home) {
             let open = self.open_in_home();
             let mut lookup = vec![self.ferret_home.clone()];
             for dir in &open {
@@ -2036,29 +2436,20 @@ impl Sandbox {
                 }
             }
             lookup.sort();
-            let literals: String =
-                lookup.iter().filter_map(|p| sbpl(p).ok()).map(|s| format!(" (literal \"{s}\")")).collect();
+            let literals = p.literals(&lookup);
             // `file-read*` does not cover `file-test-existence`: without it a command could still ask the kernel
             // for the name of every file under the home by its id (`fsgetpath`), so the names are denied too.
-            // A name that is missing from one of those directories must answer "no such file", not EPERM: tools
-            // that look for `package.json`, `node_modules/.bin/sh` or `pyproject.toml` above the temp dir treat
-            // anything but ENOENT as fatal (Node, libuv's PATH search, Python before 3.14). So the direct children
-            // of each lookup directory can be tested for existence (the answer for one that exists is still
-            // EPERM: its metadata and content stay unreadable), and so can what lies below a `node_modules` there:
-            // npm puts `<each ancestor>/node_modules/.bin` on `PATH` and libuv ends its search at the first EPERM,
-            // so `<ancestor>/node_modules/.bin/sh` must be ENOENT too. Ferret never makes such a directory, so that
-            // names nothing. Nothing else deeper can be tested, so `fsgetpath` of what the home holds still fails.
             let children: String = lookup
                 .iter()
-                .filter_map(|p| regex_literal(p))
+                .filter_map(|dir| regex_literal(dir))
                 .map(|r| format!(" (regex #\"^{r}/[^/]+$\") (regex #\"^{r}/node_modules/\")"))
                 .collect();
+            let open_subpaths = p.subpaths(&open);
             out.push_str(&format!(
-                "(deny file-read* file-test-existence (subpath \"{h}\"))\n\
+                "(deny file-read* file-test-existence (subpath {h_expr}))\n\
                  (allow file-read-metadata file-test-existence{literals})\n\
                  (allow file-test-existence{children})\n\
-                 (allow file-read* file-test-existence{})\n",
-                subpaths(&open)
+                 (allow file-read* file-test-existence{open_subpaths})\n"
             ));
             // What is not readable stays so wherever it lies in the home, a direct child of a lookup directory
             // (`token`, `keys`) included: the rule above would otherwise let its name be tested.
@@ -2068,19 +2459,20 @@ impl Sandbox {
                 .cloned()
                 .collect();
             if !again.is_empty() {
-                out.push_str(&format!("(deny file-read* file-test-existence{})\n", subpaths(&again)));
+                let again_sub = p.subpaths(&again);
+                out.push_str(&format!("(deny file-read* file-test-existence{again_sub})\n"));
             }
             // The job output files are the commands' own stdout and stderr: their metadata can be read (Python
             // and `cat` take it of the inherited descriptors), their content and the directory cannot.
             if let Some(jobs) = self.jobs_dir.as_ref().filter(|j| under(j, &self.ferret_home)) {
-                out.push_str(&format!("(allow file-read-metadata{})\n", subpaths(std::slice::from_ref(jobs))));
+                let jobs_sub = p.subpaths(std::slice::from_ref(jobs));
+                out.push_str(&format!("(allow file-read-metadata{jobs_sub})\n"));
             }
         }
         // Nor can a directory that holds one be moved, or made as a link where it is missing.
         let holders = self.holders();
         if !holders.is_empty() {
-            let literals: String =
-                holders.iter().filter_map(|p| sbpl(p).ok()).map(|s| format!(" (literal \"{s}\")")).collect();
+            let literals = p.literals(&holders);
             out.push_str(&format!(
                 "(deny file-write-unlink{literals})\n\
                  (deny file-write-create (require-all (vnode-type SYMLINK) (require-any{literals})))\n"
@@ -2118,12 +2510,14 @@ impl Sandbox {
             } else if self.loopback_all {
                 out.push_str("(allow network-outbound (remote ip \"localhost:*\"))\n");
             } else {
-                for p in &self.loopback_ports {
-                    out.push_str(&format!("(allow network-outbound (remote ip \"localhost:{p}\"))\n"));
+                for port in &self.loopback_ports {
+                    out.push_str(&format!("(allow network-outbound (remote ip \"localhost:{port}\"))\n"));
                 }
             }
-            for s in self.unix_sockets.iter().filter_map(|p| sbpl(p).ok()) {
-                out.push_str(&format!("(allow network-outbound (remote unix-socket (path-literal \"{s}\")))\n"));
+            for s in &self.unix_sockets {
+                if let Some(expr) = p.path(s) {
+                    out.push_str(&format!("(allow network-outbound (remote unix-socket (path-literal {expr})))\n"));
+                }
             }
             // After the allows, and written `*:<port>`: Seatbelt counts the host's own addresses as loopback, so the
             // deny names every address.
@@ -2143,17 +2537,42 @@ impl Sandbox {
                  (xpc-service-name-prefix \"com.apple.WebKit.\"))\n",
             );
         }
-        Some(out)
+        Some((out, p.params))
+    }
+
+    /// Dynamic (non-system) readable roots allowed when `strict_reads = true`.
+    fn strict_read_dynamic_roots(&self) -> Vec<PathBuf> {
+        let mut roots = Vec::new();
+        for p in self.writable.iter().chain(&self.open_in_home()).chain(&self.extra_readable) {
+            push_unique(&mut roots, p.clone());
+        }
+        roots
+    }
+
+    /// Whether canonical path `r` is allowed to be read when `strict_reads = true`.
+    fn allowed_under_strict_reads(&self, r: &Path) -> bool {
+        if self.strict_read_dynamic_roots().iter().any(|root| r.starts_with(root)) {
+            return true;
+        }
+        if cfg!(target_os = "macos") {
+            DARWIN_STRICT_READ_SYSTEM.iter().any(|s| r.starts_with(Path::new(s)))
+                || DARWIN_STRICT_READ_DEVICES.iter().any(|d| r == Path::new(d))
+                || r.starts_with(Path::new("/dev/fd"))
+        } else {
+            landlock::LINUX_STRICT_READ_SYSTEM.iter().any(|s| r.starts_with(Path::new(s)))
+                || landlock::LINUX_DEVICE_WRITES.iter().any(|d| r.starts_with(Path::new(d)))
+        }
     }
 
     /// The Git rules of the profile, which must come after every allow and deny that concerns the session temp
     /// dir (the last matching rule wins): they hold in every writable root, the temp dir included. Every letter
-    /// of a name is a class of both cases and of what the volume folds to it (`fold_regex`); `subpaths` writes
-    /// ` (subpath "<path>")` for each of a list.
-    fn git_rules(&self, subpaths: &dyn Fn(&[PathBuf]) -> String) -> String {
+    /// of a name is a class of both cases and of what the volume folds to it (`fold_regex`).
+    fn git_rules_with(&self, fmt_path: &mut dyn FnMut(&Path) -> Option<String>) -> String {
         let (git, worktrees, modules) = (fold_regex(".git"), fold_regex("worktrees"), fold_regex("modules"));
         let names = GIT_PRIVATE.map(fold_regex).join("|");
-        let roots = format!("(require-any{})", subpaths(&self.writable));
+        let writable_subpaths: String =
+            self.writable.iter().filter_map(|p| fmt_path(p)).map(|expr| format!(" (subpath {expr})")).collect();
+        let roots = format!("(require-any{writable_subpaths})");
         let mut out = format!(
             "(deny file-write* (require-all {roots} (regex #\"^.*/{git}(/(({worktrees}/[^/]+|{modules}/(.+/)?[^/]+)/)?({names})(/.*)?)?$\")))\n\
              (deny file-write-create file-write-unlink (require-all {roots} (regex #\"^.*/{git}/({modules}/.+/)?({modules}|{worktrees})(/[^/]+)?$\")))\n"
@@ -2161,17 +2580,16 @@ impl Sandbox {
         // What a directory moved below `.git/modules/<name>/` holds is judged by no rule: nothing can be made or
         // removed there but inside the repositories found below a `modules` directory (and in those only outside
         // their own `modules` and `worktrees`, which the rules above and this one cover in turn).
-        let inside: String = self
-            .git_modules
-            .iter()
-            .filter_map(|r| sbpl(r).ok())
-            .map(|r| {
-                format!(
-                    " (require-not (require-all (subpath \"{r}\") (require-not (subpath \"{r}/modules\")) \
-                     (require-not (subpath \"{r}/worktrees\"))))"
-                )
-            })
-            .collect();
+        let mut inside = String::new();
+        for r in &self.git_modules {
+            let Some(r_expr) = fmt_path(r) else { continue };
+            let Some(m_expr) = fmt_path(&r.join("modules")) else { continue };
+            let Some(w_expr) = fmt_path(&r.join("worktrees")) else { continue };
+            inside.push_str(&format!(
+                " (require-not (require-all (subpath {r_expr}) (require-not (subpath {m_expr})) \
+                 (require-not (subpath {w_expr}))))"
+            ));
+        }
         out.push_str(&format!(
             "(deny file-write-create file-write-unlink (require-all {roots} \
              (regex #\"^.*/{git}/({modules}/.+/)?{modules}/[^/]+/.+$\"){inside}))\n"
@@ -2226,14 +2644,27 @@ impl Sandbox {
         if self.mode == SandboxMode::Bubblewrap {
             return linux::command(self, script);
         }
+        if self.mode == SandboxMode::Landlock {
+            return match (self.landlock_spec.as_ref(), self.helper_exe.as_ref()) {
+                (Some(spec), Some(exe)) => landlock::command(spec.path(), exe, script),
+                _ => ("/bin/false".to_string(), Vec::new()),
+            };
+        }
         let bash = if self.mode == SandboxMode::Seatbelt && script.contains("<<") {
             Self::modern_bash().unwrap_or("/bin/bash")
         } else {
             "/bin/bash"
         };
-        match self.profile() {
-            Some(profile) => {
-                (SANDBOX_EXEC.to_string(), vec!["-p".into(), profile, bash.into(), "-c".into(), script.to_string()])
+        match self.seatbelt_spec() {
+            Some((profile, params)) => {
+                let mut args: Vec<String> = params.into_iter().map(|(k, v)| format!("-D{k}={v}")).collect();
+                args.push("-p".into());
+                args.push(profile);
+                args.push("--".into());
+                args.push(bash.into());
+                args.push("-c".into());
+                args.push(script.to_string());
+                (SANDBOX_EXEC.to_string(), args)
             }
             None => (bash.to_string(), vec!["-c".into(), script.to_string()]),
         }
@@ -2304,6 +2735,13 @@ impl Sandbox {
                 self.ferret_home.display(),
             ));
         }
+        if self.strict_reads && self.mode != SandboxMode::None && !self.allowed_under_strict_reads(&r) {
+            return Err(format!(
+                "{} is not readable: `sandbox.strict_reads` is enabled, restricting reads to system paths, writable areas, and `sandbox.extra_readable` ({}). Ask the operator to add the path to `sandbox.extra_readable` if needed.",
+                r.display(),
+                join_list(&self.strict_read_dynamic_roots())
+            ));
+        }
         Ok(r)
     }
 
@@ -2336,9 +2774,12 @@ impl Sandbox {
                 path.display()
             ));
         }
-        if self.mode == SandboxMode::Bubblewrap && self.git_dirs.iter().any(|dir| under(&r, dir)) {
+        if matches!(self.mode, SandboxMode::Bubblewrap | SandboxMode::Landlock)
+            && self.git_dirs.iter().any(|dir| under(&r, dir))
+        {
+            let which = if self.mode == SandboxMode::Landlock { "Landlock" } else { "Bubblewrap" };
             return Err(format!(
-                "{} is in Git metadata mounted read-only by Bubblewrap. Ask the operator to update Git metadata outside the session.",
+                "{} is in Git metadata held read-only by {which}. Ask the operator to update Git metadata outside the session.",
                 r.display()
             ));
         }
@@ -2400,9 +2841,9 @@ impl Sandbox {
         let mut out: BTreeMap<String, String> = parent
             .iter()
             .filter(|(name, value)| {
-                // These would execute agent-writable files in the trusted host launcher before bwrap.
+                // These would execute agent-writable files in the trusted host launcher before bwrap/landlock.
                 let upper = name.to_uppercase();
-                if self.mode == SandboxMode::Bubblewrap
+                if matches!(self.mode, SandboxMode::Bubblewrap | SandboxMode::Landlock)
                     && (upper.starts_with("LD_")
                         || upper.starts_with("DYLD_")
                         || upper.starts_with("BASH_FUNC_")
@@ -2446,7 +2887,7 @@ impl Sandbox {
             (false, SandboxMode::None) => {
                 format!(" They also refuse to read or write credential directories ({stores}).")
             }
-            (false, SandboxMode::Seatbelt | SandboxMode::Bubblewrap) => {
+            (false, SandboxMode::Seatbelt | SandboxMode::Bubblewrap | SandboxMode::Landlock) => {
                 format!(" Credential directories ({stores}) are off limits to read and to write.")
             }
         };
@@ -2496,11 +2937,58 @@ impl Sandbox {
             );
         }
         if self.mode == SandboxMode::Bubblewrap {
+            let net = if let Some(relay) = self.linux_relay.as_ref().filter(|_| !self.offline) {
+                let ports = relay.ports().iter().map(u16::to_string).collect::<Vec<_>>().join(", ");
+                format!("isolated network namespace bridged via loopback relay to ports {ports} only")
+            } else {
+                "all socket creation/connections denied".to_string()
+            };
+            let reads = if self.strict_reads {
+                "a minimal read-only system filesystem (strict_reads enabled)"
+            } else {
+                "a read-only host filesystem"
+            };
             return format!(
-                "Commands run in Linux bubblewrap with a read-only host filesystem, writable roots {}, a private /tmp, and all socket creation/connections denied. Protected paths {protected} and discovered Git metadata remain read-only; credential paths are hidden. {own}{exception} New Git repositories must be created by the operator outside the session. File tools additionally refuse Git config and hook writes.",
+                "Commands run in Linux bubblewrap with {reads}, writable roots {}, a private /tmp, and {net}. Protected paths {protected} and discovered Git metadata remain read-only; credential paths are hidden. {own}{exception} New Git repositories must be created by the operator outside the session. File tools additionally refuse Git config and hook writes.",
                 join_list(&self.writable)
             );
         }
+        if self.mode == SandboxMode::Landlock {
+            let net = if self.offline {
+                "zero network access".to_string()
+            } else if self.loopback_all {
+                "loopback-only TCP via seccomp_unotify (excluding the daemon port)".to_string()
+            } else if self.loopback_ports.is_empty() {
+                "no outbound TCP connections (loopback listeners only)".to_string()
+            } else {
+                let ports = relay::effective_ports(&self.loopback_ports, self.daemon_port)
+                    .iter()
+                    .map(u16::to_string)
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                format!("loopback-only TCP ports {ports} via Landlock + seccomp_unotify")
+            };
+            let reads = if self.strict_reads {
+                format!(
+                    "Reads are default-denied (`strict_reads`) outside system paths and {}.",
+                    join_list(&self.strict_read_dynamic_roots())
+                )
+            } else {
+                format!("{unreadable} cannot be read or written.")
+            };
+            return format!(
+                "Commands run under Linux Landlock with writable roots {} (carved around protected paths {protected} and Git metadata) and {net}. {reads} {own}{exception}{credentials} New entries directly inside a carved parent directory cannot be created under Landlock; use subdirectories or `$TMPDIR`.",
+                join_list(&self.writable)
+            );
+        }
+        let strict_reads_note = if self.strict_reads {
+            format!(
+                " Default-deny reads (`strict_reads`) are enabled: only system/toolchain paths and {} are readable.",
+                join_list(&self.strict_read_dynamic_roots())
+            )
+        } else {
+            String::new()
+        };
         let git = " No Git repository can be made where commands write, and no Git configuration, hooks, worktree or \
                    submodule repository can be written or moved into place: ask the operator to run `git worktree add` \
                    or `git submodule update --init`. A bare clone works (`git clone --bare <url> <dir>.git`, used with \
@@ -2530,7 +3018,7 @@ impl Sandbox {
         };
         format!(
             "Commands and file tools may write only under {}; writes under {protected} are refused even there.{exception} \
-             {unreadable} cannot be read or written. {own}{credentials}{git} \
+             {unreadable} cannot be read or written.{strict_reads_note} {own}{credentials}{git} \
              Direct network access is blocked except connections to {ports}{sockets}; reach other hosts through the proxy named in the environment, if there is one.{certificates}",
             join_list(&self.writable)
         )
@@ -2681,9 +3169,13 @@ mod tests {
         assert!(!actual.contains(FETCH_SERVICES) && !actual.contains("network-outbound (remote ip \"*:"));
         let (prog, args) = sb.command("echo hi");
         assert_eq!(prog, "/usr/bin/sandbox-exec");
-        assert_eq!(args[0], "-p");
-        assert_eq!(args[1], actual);
-        assert_eq!(&args[2..], ["/bin/bash", "-c", "echo hi"]);
+        let p_idx = args.iter().position(|a| a == "-p").expect("-p flag");
+        assert!(p_idx > 0, "expected -D parameters before -p: {args:?}");
+        assert!(args[..p_idx].iter().all(|a| a.starts_with("-DP") && a.contains('=')));
+        let (param_profile, params) = sb.seatbelt_spec().expect("seatbelt_spec");
+        assert_eq!(args[p_idx + 1], param_profile);
+        assert_eq!(params.len(), p_idx);
+        assert_eq!(&args[p_idx + 2..], ["--", "/bin/bash", "-c", "echo hi"]);
     }
 
     #[test]
@@ -6623,7 +7115,8 @@ mod tests {
         let writable = build(&f, &cfg(SandboxMode::Seatbelt), None);
         // Non-heredoc commands must keep using `/bin/bash` so shape guarantees stay exact.
         let (_, plain_args) = writable.command("echo hi");
-        assert_eq!(plain_args.get(2).map(String::as_str), Some("/bin/bash"));
+        let sep = plain_args.iter().position(|a| a == "--").expect("-- separator");
+        assert_eq!(plain_args.get(sep + 1).map(String::as_str), Some("/bin/bash"));
 
         if Sandbox::modern_bash().is_none() {
             return;
@@ -6742,5 +7235,141 @@ mod tests {
         let env = sb.env(&parent);
         assert_eq!(env.get("PYTHONSAFEPATH").map(String::as_str), Some("1"));
         assert_eq!(env.get("PYTHONDONTWRITEBYTECODE").map(String::as_str), Some("1"));
+    }
+
+    #[test]
+    fn seatbelt_spec_parameterizes_every_dynamic_path_and_deduplicates_params() {
+        let f = fx();
+        let weird = f.root.join("dir=with\"quote");
+        std::fs::create_dir_all(&weird).expect("mkdir");
+        let c = SandboxCfg {
+            extra_writable: vec![weird.display().to_string()],
+            extra_readable: vec![f.root.join("ro_extra").display().to_string()],
+            strict_reads: true,
+            ..cfg(SandboxMode::Seatbelt)
+        };
+        let sb = build(&f, &c, Some(18080));
+        let (param_profile, params) = sb.seatbelt_spec().expect("seatbelt_spec");
+        assert!(param_profile.contains("(deny file-read* file-write* process-exec)\n"), "{param_profile}");
+        assert!(param_profile.contains("(subpath (param \"P0\"))"), "{param_profile}");
+        // Dynamic workspace and weird path must appear in `-D` params, never raw-interpolated in subpath literals.
+        assert!(params.iter().any(|(_, v)| v == &weird.display().to_string()), "{params:?}");
+        assert!(params.iter().any(|(_, v)| v == &f.ws.display().to_string()), "{params:?}");
+        assert!(!param_profile.contains("dir=with"), "{param_profile}");
+        // Deduplication: every value in `params` is unique.
+        let unique: std::collections::HashSet<&str> = params.iter().map(|(_, v)| v.as_str()).collect();
+        assert_eq!(unique.len(), params.len(), "duplicate -D params: {params:?}");
+    }
+
+    #[test]
+    fn strict_reads_check_read_allows_workspace_tmp_extra_readable_and_blocks_outside_and_creds() {
+        let f = fx_prod();
+        let fake_home = f.root.join("userhome");
+        let extra = fake_home.join("toolchain");
+        let cred = extra.join("secret_cred");
+        let outside = fake_home.join("Documents/diary.txt");
+        std::fs::create_dir_all(outside.parent().unwrap()).expect("mkdir");
+        std::fs::create_dir_all(&extra).expect("mkdir");
+        std::fs::write(&outside, "private").expect("write");
+        std::fs::write(&cred, "tok").expect("write");
+        std::fs::write(f.ws.join("ok.txt"), "ok").expect("write");
+        std::fs::write(f.tmp.join("scratch.txt"), "tmp").expect("write");
+
+        let c = SandboxCfg {
+            strict_reads: true,
+            extra_readable: vec![extra.display().to_string()],
+            unreadable_paths: vec![cred.display().to_string()],
+            ..cfg(SandboxMode::Seatbelt)
+        };
+        let sb = build_home(&f, &c, &fake_home);
+        assert!(sb.check_read(&f.ws.join("ok.txt")).is_ok());
+        assert!(sb.check_read(&f.tmp.join("scratch.txt")).is_ok());
+        assert!(sb.check_read(&extra.join("tool")).is_ok());
+        // Outside path is refused under strict_reads.
+        let err = sb.check_read(&outside).expect_err("outside path must be refused");
+        assert!(err.contains("strict_reads"), "{err}");
+        // Unreadable inside extra_readable is still refused.
+        assert!(sb.check_read(&cred).is_err());
+        // Ferret home outside tmp is still refused.
+        assert!(sb.check_read(&f.home.join("token")).is_err());
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn strict_reads_and_param_paths_enforced_by_live_sandbox_exec() {
+        if !Path::new(SANDBOX_EXEC).exists() {
+            return;
+        }
+        let f = fx_prod();
+        let outside_file = f.root.join("outside_secret.txt");
+        let extra_dir = f.root.join("extra=read \"dir\"");
+        let extra_file = extra_dir.join("allowed.txt");
+        let cred_in_extra = extra_dir.join("denied.txt");
+        std::fs::create_dir_all(&extra_dir).expect("mkdir");
+        std::fs::write(&outside_file, "TOP_SECRET_OUTSIDE").expect("write");
+        std::fs::write(&extra_file, "EXTRA_OK").expect("write");
+        std::fs::write(&cred_in_extra, "EXTRA_DENIED").expect("write");
+        std::fs::write(f.ws.join("ws.txt"), "WS_OK").expect("write");
+
+        let c = SandboxCfg {
+            strict_reads: true,
+            extra_readable: vec![extra_dir.display().to_string()],
+            unreadable_paths: vec![cred_in_extra.display().to_string()],
+            ..cfg(SandboxMode::Seatbelt)
+        };
+        let sb = build(&f, &c, None);
+
+        // Workspace and extra_readable (even with `=` and `"` in path via -D param!) are readable.
+        let (ok_ws, out_ws) = run(&sb, &f.ws, "cat ws.txt");
+        assert!(ok_ws && out_ws.trim() == "WS_OK", "{out_ws}");
+
+        let (ok_extra, out_extra) = run(&sb, &f.ws, &format!("cat '{}'", extra_file.display()));
+        assert!(ok_extra && out_extra.trim() == "EXTRA_OK", "{out_extra}");
+
+        // Arbitrary file outside workspace/extra_readable/system is denied under strict_reads.
+        let (ok_out, out_out) = run(&sb, &f.ws, &format!("cat '{}'", outside_file.display()));
+        assert!(!ok_out && !out_out.contains("TOP_SECRET_OUTSIDE"), "strict_reads must block outside read: {out_out}");
+
+        // Unreadable carve-out inside extra_readable stays denied.
+        let (ok_cred, out_cred) = run(&sb, &f.ws, &format!("cat '{}'", cred_in_extra.display()));
+        assert!(!ok_cred && !out_cred.contains("EXTRA_DENIED"), "unreadable carve-out must override extra_readable: {out_cred}");
+
+        // Ferret home token stays denied.
+        let (ok_tok, out_tok) = run(&sb, &f.ws, &format!("cat '{}'", f.home.join("token").display()));
+        assert!(!ok_tok && !out_tok.contains("t0ken"), "ferret home must remain hidden: {out_tok}");
+
+        // Python & $TMPDIR still work under strict_reads.
+        let (ok_tmp, out_tmp) = run(&sb, &f.ws, "printf 'TMP_OK' > \"$TMPDIR/t\" && cat \"$TMPDIR/t\"");
+        assert!(ok_tmp && out_tmp.trim() == "TMP_OK", "{out_tmp}");
+        if Path::new("/usr/bin/python3").exists() {
+            let (ok_py, out_py) = run(&sb, &f.ws, "/usr/bin/python3 -c 'print(\"PY_STRICT_\" + str(40 + 2))'");
+            assert!(ok_py && out_py.contains("PY_STRICT_42"), "python3 should run under strict_reads: {out_py}");
+        }
+    }
+
+    #[test]
+    fn landlock_spec_and_preflight_behavior() {
+        let f = fx_prod();
+        let mut c = cfg(SandboxMode::None);
+        c.strict_reads = true;
+        c.daemon_port = Some(7878);
+        c.loopback_ports = vec![5432, 7878];
+        let mut sb = build(&f, &c, Some(18080));
+        sb.mode = SandboxMode::Landlock;
+        let spec = sb.build_landlock_spec();
+        assert_eq!(spec.loopback_ports, vec![18080, 5432]);
+        assert_eq!(spec.daemon_port, Some(7878));
+        assert!(spec.deny_paths.contains(&f.home));
+        assert!(spec.reopen_write.contains(&f.tmp));
+        assert!(spec.read_roots.contains(&PathBuf::from("/usr")));
+        assert!(sb.describe().contains("Landlock"));
+        assert!(sb.describe().contains("strict_reads"));
+
+        #[cfg(not(target_os = "linux"))]
+        {
+            let err = preflight(&SandboxCfg { mode: SandboxMode::Landlock, ..SandboxCfg::default() })
+                .expect_err("landlock preflight must fail on non-linux");
+            assert!(err.contains("Linux"), "{err}");
+        }
     }
 }

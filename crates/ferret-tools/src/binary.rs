@@ -3,14 +3,17 @@
 //! CONTRACT: survey reads a descriptor-checked regular file (<=64 MiB), reports static ELF/PE/Mach
 //! metadata indicators (including bounded ELF allocatable sections, dynamic relocations and defined
 //! symbols) separately from unverified runtime mitigations, and identifies universal Mach containers.
-//! Unknown facts remain unknown; no guessed mitigation. Optional rizin decompilation/xrefs are bounded, content-hash
-//! cached per query, sandboxed, and fail with installation guidance when the backend is absent.
+//! Unknown facts remain unknown; no guessed mitigation. Optional decompilation/xrefs prefer an
+//! installed `zword` CLI (`https://zword.to`) and fall back to `rizin` (+ `pdg` for decompilation),
+//! selectable via `[tools] binary_backend` (`auto` | `zword` | `rizin`). Both backends are bounded,
+//! content-hash cached per query, sandboxed (offline with private per-call scratch for `zword`), and
+//! fail with installation guidance when absent.
 //! They do not install/launch a daemon or modify targets. gdb_probe disables startup/auto-load files,
 //! runs under the same sandbox with timeout/output/memory/cancellation limits, and labels its observation as
 //! debugger output rather than an independent privilege/success oracle. Subprocess environments strip
-//! interpreter/loader hooks and ambient `{ASAN,UBSAN,MSAN,TSAN,LSAN}_OPTIONS` (`command_bounded`);
-//! callers such as `oracle::replay` may supply explicit clean-room sanitizer variables afterwards.
-//! Backends use descriptor-hashed
+//! interpreter/loader hooks, ambient `ZWORD_*` variables, and ambient `{ASAN,UBSAN,MSAN,TSAN,LSAN}_OPTIONS`
+//! (`command_bounded`); callers such as `oracle::replay` may supply explicit clean-room sanitizer variables
+//! afterwards. Backends use descriptor-hashed
 //! staging outside actor write grants: `<session dir>/analysis/<random>/target`, the sandbox's
 //! `analysis_dir()`, which the session's commands can read (the backends open their input) and never write.
 //! Unconfined mode is explicitly labelled and never cached.
@@ -30,8 +33,9 @@ use crate::{
     Body, Tool, ToolCtx, ToolOutput,
 };
 use async_trait::async_trait;
-use goblin::Object;
+use ferret_core::config::{BinaryBackend, SandboxMode};
 use ferret_core::event::{ToolClass, ToolSpec, ToolStatus, META_EVIDENCE_GRADE};
+use goblin::Object;
 use serde_json::{json, Map, Value};
 use sha2::{Digest, Sha256};
 use std::{
@@ -181,7 +185,7 @@ fn survey(bytes: &[u8]) -> Result<Value, String> {
                 "entry_strategy":if shared{"exports and init_array before main"}else{"entrypoint and functions"},"nx_stack":stack,"position_independent":elf.header.e_type==header::ET_DYN,
                 "gnu_relro_segment":relro,"relro_binding":"unknown; segment presence alone does not establish full RELRO","stack_canary_import":imports.iter().any(|s|s.contains("__stack_chk_fail")),"seccomp":"unknown (requires runtime verification)",
                 "sections":sections,"relocations":relocations,"symbols":symbols,
-                "exports":exports,"constructors":constructors,"functions_by_size":functions.into_iter().take(15).map(|(_,v)|v).collect::<Vec<_>>(),"imports":grouped,"xref_ranking":"not inferred by the static survey; use bin_xrefs with rizin"})
+                "exports":exports,"constructors":constructors,"functions_by_size":functions.into_iter().take(15).map(|(_,v)|v).collect::<Vec<_>>(),"imports":grouped,"xref_ranking":"not inferred by the static survey; use bin_xrefs"})
         }
         Object::PE(pe) => {
             use goblin::pe::dll_characteristic as flags;
@@ -314,13 +318,25 @@ pub(crate) async fn command_bounded_with_env(
     ceiling: u64,
     trusted_env: &[(&str, &str)],
 ) -> Result<CommandOutcome, String> {
+    command_bounded_in(ctx, &ctx.sandbox, &ctx.workspace, script, seconds, ceiling, trusted_env).await
+}
+
+async fn command_bounded_in(
+    ctx: &ToolCtx,
+    sandbox: &crate::sandbox::Sandbox,
+    cwd: &Path,
+    script: String,
+    seconds: u64,
+    ceiling: u64,
+    trusted_env: &[(&str, &str)],
+) -> Result<CommandOutcome, String> {
     use crate::proc::{self, Spawn, WaitEnd};
     let (_, out_path, exit_path) = ctx.jobs.allocate().await.map_err(|e| e.to_string())?;
     let parent = std::env::vars().collect();
-    let mut env = ctx.sandbox.env(&parent);
+    let mut env = sandbox.env(&parent);
     env.extend(ctx.env.iter().map(|(k, v)| (k.clone(), v.clone())));
     // Trusted analysis/oracle launchers must not source actor-controlled interpreter hooks or
-    // ambient sanitizer flags, even when the operator's shell environment forwards them.
+    // ambient sanitizer/zword flags, even when the operator's shell environment forwards them.
     env.retain(|key, _| {
         let key = key.to_ascii_uppercase();
         ![
@@ -353,13 +369,14 @@ pub(crate) async fn command_bounded_with_env(
             && !key.starts_with("BASH_FUNC_")
             && !key.starts_with("LD_")
             && !key.starts_with("DYLD_")
+            && !key.starts_with("ZWORD_")
     });
     for (k, v) in trusted_env {
         env.insert((*k).to_string(), (*v).to_string());
     }
-    let spec = Spawn { script, cwd: ctx.workspace.clone(), env, out_path, exit_path };
+    let spec = Spawn { script, cwd: cwd.to_path_buf(), env, out_path, exit_path };
     let mut running =
-        proc::spawn(&ctx.sandbox, &spec).map_err(|e| format!("The analysis command did not start: {e}."))?;
+        proc::spawn(sandbox, &spec).map_err(|e| format!("The analysis command did not start: {e}."))?;
     running.set_max_memory_bytes(ctx.jobs.max_memory_bytes());
     let limit = ctx.cfg.max_output_bytes.min(2_000_000);
     let wait = running.wait(&ctx.cancel, Some(Duration::from_secs(seconds.clamp(1, ceiling.max(1)))), limit).await;
@@ -449,8 +466,668 @@ fn selector(s: &str) -> Result<(), String> {
     }
 }
 
-async fn rizin(ctx: &ToolCtx, input: &BackendInput, hash: &str, query: &str) -> Result<CommandOutcome, String> {
-    let key = format!("{hash}:{query}");
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum ResolvedBackend {
+    Zword(PathBuf),
+    Rizin(PathBuf),
+}
+
+const ZWORD_INSTALL_GUIDANCE: &str = "Install `zword` (https://zword.to — prebuilt archive or `cargo install --locked --path . --bin zword`) on PATH, or set `[tools] binary_backend = \"rizin\"` if using rizin; no analysis was invented.";
+const RIZIN_INSTALL_GUIDANCE: &str = "Install `rizin` and a compatible `pdg` plugin for decompilation (or install `zword` from https://zword.to and use `[tools] binary_backend = \"auto\"`); no analysis was invented.";
+const AUTO_INSTALL_GUIDANCE: &str = "Neither `zword` nor `rizin` is installed on the PATH the daemon gives its commands. Install `zword` (recommended, https://zword.to) or `rizin` with a compatible `pdg` plugin; no analysis was invented.";
+
+/// Maximum Zword index-preparation budget per call, in milliseconds. Leaves margin inside the 60s
+/// subprocess deadline while allowing whole-binary discovery on targets up to the 64 MiB cap.
+const ZWORD_BUDGET_MS: u64 = 55_000;
+/// Maximum pseudocode payload requested from `zword decompile` (1 MiB, Zword's documented cap).
+const ZWORD_MAX_DECOMPILE_BYTES: usize = 1024 * 1024;
+/// Maximum xrefs requested per `zword xrefs` BFS node (matching the 32-reference bound used for rizin).
+const ZWORD_XREFS_LIMIT: usize = 32;
+/// Maximum captured stderr bytes from a `zword` invocation.
+const ZWORD_STDERR_CAP: u64 = 64 * 1024;
+
+fn effective_path(ctx: &ToolCtx) -> String {
+    if let Some(p) = ctx.env.get("PATH") {
+        return p.clone();
+    }
+    std::env::var("PATH").unwrap_or_default()
+}
+
+fn find_executable_on_path(path_var: &str, name: &str) -> Option<PathBuf> {
+    use std::os::unix::fs::PermissionsExt;
+    for dir in std::env::split_paths(path_var) {
+        if dir.as_os_str().is_empty() {
+            continue;
+        }
+        let candidate = dir.join(name);
+        if let Ok(meta) = std::fs::metadata(&candidate) {
+            if meta.is_file() && (meta.permissions().mode() & 0o111 != 0) {
+                return Some(candidate);
+            }
+        }
+    }
+    None
+}
+
+fn resolve_backend(ctx: &ToolCtx) -> Result<ResolvedBackend, String> {
+    let path_var = effective_path(ctx);
+    match ctx.cfg.binary_backend {
+        BinaryBackend::Zword => {
+            if let Some(bin) = find_executable_on_path(&path_var, "zword") {
+                Ok(ResolvedBackend::Zword(bin))
+            } else {
+                Err(format!(
+                    "`zword` is not installed or not on PATH (`[tools] binary_backend = \"zword\"`). {ZWORD_INSTALL_GUIDANCE}"
+                ))
+            }
+        }
+        BinaryBackend::Rizin => {
+            if let Some(bin) = find_executable_on_path(&path_var, "rizin") {
+                Ok(ResolvedBackend::Rizin(bin))
+            } else {
+                Err(format!(
+                    "`rizin` is not installed or not on PATH (`[tools] binary_backend = \"rizin\"`). {RIZIN_INSTALL_GUIDANCE}"
+                ))
+            }
+        }
+        BinaryBackend::Auto => {
+            if let Some(bin) = find_executable_on_path(&path_var, "zword") {
+                Ok(ResolvedBackend::Zword(bin))
+            } else if let Some(bin) = find_executable_on_path(&path_var, "rizin") {
+                Ok(ResolvedBackend::Rizin(bin))
+            } else {
+                Err(AUTO_INSTALL_GUIDANCE.to_string())
+            }
+        }
+    }
+}
+
+fn make_private_dir(path: &Path) -> Result<(), String> {
+    use std::os::unix::fs::DirBuilderExt;
+    std::fs::DirBuilder::new()
+        .mode(0o700)
+        .create(path)
+        .map_err(|e| format!("Could not create private analysis directory {}: {e}.", path.display()))
+}
+
+/// Ephemeral per-call scratch root (`store`, `state`, `home`, `tmp`) and offline sandbox for `zword`.
+///
+/// On macOS Seatbelt, `zword` verifies every ancestor of `--store` and `ZWORD_STATE_DIR` with
+/// `open(O_RDONLY | O_DIRECTORY)`, which fails on `<ferret_home>` (whose metadata is visible but
+/// whose directory listing is denied). Placing the ephemeral root in the OS temp directory outside
+/// `<ferret_home>` and narrowing a derived offline Seatbelt sandbox exclusively to that directory
+/// satisfies Zword's path-trust checks while keeping `<ferret_home>` hidden and preventing actor
+/// `bash` commands from tampering with the store.
+struct ZwordWorkspace {
+    root: PathBuf,
+    store: PathBuf,
+    state: PathBuf,
+    home: PathBuf,
+    tmp: PathBuf,
+    sandbox: Option<crate::sandbox::Sandbox>,
+}
+
+impl ZwordWorkspace {
+    fn create(ctx: &ToolCtx) -> Result<Self, String> {
+        let mode = ctx.sandbox.mode();
+        let (root, sandbox) = if mode == SandboxMode::Seatbelt {
+            let mut candidates = Vec::new();
+            let env_tmp = std::env::temp_dir();
+            if let Ok(c) = std::fs::canonicalize(&env_tmp) {
+                candidates.push(c);
+            }
+            if let Ok(c) = std::fs::canonicalize("/private/tmp") {
+                if !candidates.contains(&c) {
+                    candidates.push(c);
+                }
+            }
+            let mut chosen = None;
+            let mut last_err = "no suitable macOS temp directory found".to_string();
+            for base in candidates {
+                let candidate = base.join(format!("ferret-zword-{:032x}", rand::random::<u128>()));
+                if let Err(e) = make_private_dir(&candidate) {
+                    last_err = e;
+                    continue;
+                }
+                let canonical = std::fs::canonicalize(&candidate).unwrap_or_else(|_| candidate.clone());
+                match ctx.sandbox.offline_analysis_scratch(&canonical) {
+                    Ok(sb) => {
+                        chosen = Some((canonical, Some(sb)));
+                        break;
+                    }
+                    Err(e) => {
+                        let _ = std::fs::remove_dir_all(&canonical);
+                        last_err = e;
+                    }
+                }
+            }
+            chosen.ok_or_else(|| format!("Could not prepare offline zword scratch directory: {last_err}"))?
+        } else {
+            let root = ctx.tmp_dir.join(format!("zword-{:032x}", rand::random::<u128>()));
+            make_private_dir(&root)?;
+            let canonical = std::fs::canonicalize(&root).unwrap_or(root);
+            let sb = if mode == SandboxMode::None {
+                None
+            } else {
+                Some(ctx.sandbox.offline_analysis_scratch(&canonical)?)
+            };
+            (canonical, sb)
+        };
+        let store = root.join("store");
+        let state = root.join("state");
+        let home = root.join("home");
+        let tmp = root.join("tmp");
+        for dir in [&store, &state, &home, &tmp] {
+            if let Err(e) = make_private_dir(dir) {
+                let _ = std::fs::remove_dir_all(&root);
+                return Err(e);
+            }
+        }
+        Ok(Self { root, store, state, home, tmp, sandbox })
+    }
+
+    fn sandbox<'a>(&'a self, ctx: &'a ToolCtx) -> &'a crate::sandbox::Sandbox {
+        self.sandbox.as_ref().unwrap_or(&ctx.sandbox)
+    }
+}
+
+impl Drop for ZwordWorkspace {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.root);
+    }
+}
+
+struct ZwordRun {
+    outcome: CommandOutcome,
+    stderr: Vec<u8>,
+}
+
+fn read_bounded_stderr(path: &Path) -> Vec<u8> {
+    use std::os::unix::fs::OpenOptionsExt;
+    let mut opts = std::fs::OpenOptions::new();
+    opts.read(true).custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    let Ok(mut file) = opts.open(path) else {
+        return Vec::new();
+    };
+    let Ok(meta) = file.metadata() else {
+        return Vec::new();
+    };
+    if !meta.file_type().is_file() {
+        return Vec::new();
+    }
+    let mut buf = Vec::new();
+    let _ = file.by_ref().take(ZWORD_STDERR_CAP).read_to_end(&mut buf);
+    buf
+}
+
+async fn run_zword(
+    ctx: &ToolCtx,
+    zword_bin: &Path,
+    ws: &ZwordWorkspace,
+    input: &BackendInput,
+    args: &[String],
+) -> Result<ZwordRun, String> {
+    let stderr_path = ws.tmp.join(format!("stderr-{:016x}.log", rand::random::<u64>()));
+    let quoted_args = args.iter().map(|a| quote(a)).collect::<Vec<_>>().join(" ");
+    let script = format!(
+        "{} {quoted_args} 2>{}",
+        quote(&zword_bin.to_string_lossy()),
+        quote(&stderr_path.to_string_lossy())
+    );
+    let state_s = ws.state.to_string_lossy().into_owned();
+    let home_s = ws.home.to_string_lossy().into_owned();
+    let tmp_s = ws.tmp.to_string_lossy().into_owned();
+    let trusted_env = [
+        ("ZWORD_STATE_DIR", state_s.as_str()),
+        ("HOME", home_s.as_str()),
+        ("XDG_STATE_HOME", state_s.as_str()),
+        ("XDG_CACHE_HOME", tmp_s.as_str()),
+        ("TMPDIR", tmp_s.as_str()),
+    ];
+    let mut outcome =
+        command_bounded_in(ctx, ws.sandbox(ctx), &ws.root, script, 60, 120, &trusted_env).await?;
+    let stderr = read_bounded_stderr(&stderr_path);
+    let _ = std::fs::remove_file(&stderr_path);
+    if !input.unchanged() {
+        outcome.completed = false;
+        outcome.stop_reason = Some("analysis input changed; result unknown");
+    }
+    Ok(ZwordRun { outcome, stderr })
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ZwordFallback<'a> {
+    Symbol(&'a str),
+    Entry,
+}
+
+/// Map legacy rizin-style selectors (`sym.imp.puts`, `sym.main`, `entry0`) only after an exact
+/// lookup returns `not_found`.
+fn zword_fallback_selector(target: &str, allow_entry: bool) -> Option<ZwordFallback<'_>> {
+    if allow_entry && target == "entry0" {
+        return Some(ZwordFallback::Entry);
+    }
+    if let Some(rest) = target.strip_prefix("sym.imp.") {
+        if !rest.is_empty() {
+            return Some(ZwordFallback::Symbol(rest));
+        }
+    }
+    if let Some(rest) = target.strip_prefix("sym.") {
+        if !rest.is_empty() {
+            return Some(ZwordFallback::Symbol(rest));
+        }
+    }
+    None
+}
+
+fn zword_decompile_args(staged: &Path, store: &Path, target: Option<&str>, entry: bool) -> Vec<String> {
+    let mut args = vec!["decompile".to_string(), staged.to_string_lossy().into_owned()];
+    if entry {
+        args.push("--entry".to_string());
+    } else if let Some(sym) = target {
+        args.push(sym.to_string());
+    }
+    args.extend([
+        "--store".to_string(),
+        store.to_string_lossy().into_owned(),
+        "--budget-ms".to_string(),
+        ZWORD_BUDGET_MS.to_string(),
+        "--max-bytes".to_string(),
+        ZWORD_MAX_DECOMPILE_BYTES.to_string(),
+        "--no-annotations".to_string(),
+        "--no-types".to_string(),
+        "--no-pdb".to_string(),
+        "--detail".to_string(),
+        "brief".to_string(),
+    ]);
+    args
+}
+
+fn zword_xrefs_args(staged: &Path, store: &Path, target: &str) -> Vec<String> {
+    vec![
+        "xrefs".to_string(),
+        staged.to_string_lossy().into_owned(),
+        target.to_string(),
+        "--store".to_string(),
+        store.to_string_lossy().into_owned(),
+        "--budget-ms".to_string(),
+        ZWORD_BUDGET_MS.to_string(),
+        "--limit".to_string(),
+        ZWORD_XREFS_LIMIT.to_string(),
+        "--no-annotations".to_string(),
+        "--no-types".to_string(),
+        "--no-pdb".to_string(),
+        "--detail".to_string(),
+        "brief".to_string(),
+    ]
+}
+
+fn combine_with_stderr(stdout: &[u8], stderr: &[u8]) -> Vec<u8> {
+    let trimmed = stderr.trim_ascii();
+    if trimmed.is_empty() {
+        return stdout.to_vec();
+    }
+    let mut combined = stdout.to_vec();
+    if !combined.is_empty() && !combined.ends_with(b"\n") {
+        combined.push(b'\n');
+    }
+    combined.extend_from_slice(b"=== zword stderr ===\n");
+    combined.extend_from_slice(trimmed);
+    combined.push(b'\n');
+    combined
+}
+
+fn zword_status_message(v: &Value) -> String {
+    v.get("message")
+        .and_then(Value::as_str)
+        .or_else(|| v.get("note").and_then(Value::as_str))
+        .unwrap_or("inspect the stored zword response for details")
+        .to_string()
+}
+
+fn zword_decompile_from_json(
+    ctx: &ToolCtx,
+    outcome: CommandOutcome,
+    stderr: &[u8],
+    hash: &str,
+    enforced: bool,
+    fallback_note: Option<String>,
+) -> ToolOutput {
+    let parsed = serde_json::from_slice::<Value>(&outcome.bytes);
+    match parsed {
+        Ok(v) => {
+            let status = v.get("status").and_then(Value::as_str).unwrap_or("");
+            let pseudocode = v.get("pseudocode").and_then(Value::as_str);
+            if outcome.success()
+                && matches!(status, "complete" | "partial")
+                && pseudocode.is_some_and(|c| !c.trim().is_empty())
+            {
+                let code = pseudocode.unwrap_or_default();
+                let mut output = outcome.into_tool_output("decompiler output");
+                output.meta.insert("analysis_backend".into(), json!("zword"));
+                output.meta.insert("zword_status".into(), json!(status));
+                if let Some(bid) = v.get("binary_id").and_then(Value::as_str) {
+                    output.meta.insert("zword_binary_id".into(), json!(bid));
+                }
+                let func_name = v.pointer("/function/name").and_then(Value::as_str);
+                let func_addr = v
+                    .get("address")
+                    .and_then(Value::as_str)
+                    .or_else(|| v.pointer("/function/address").and_then(Value::as_str));
+                let mut summary = format!("backend: zword; status: {status}");
+                match (func_name, func_addr) {
+                    (Some(n), Some(a)) => summary.push_str(&format!("; function: {n} @ {a}")),
+                    (Some(n), None) => summary.push_str(&format!("; function: {n}")),
+                    (None, Some(a)) => summary.push_str(&format!("; address: {a}")),
+                    (None, None) => {}
+                }
+                output.more.push(summary);
+                if let Some(note) = fallback_note {
+                    output.more.push(note);
+                }
+                if status == "partial" {
+                    let unmodeled = v
+                        .pointer("/decompilation/unmodeled_instruction_count")
+                        .and_then(Value::as_u64)
+                        .unwrap_or(0);
+                    if unmodeled > 0 {
+                        output.more.push(format!(
+                            "zword reported partial decompilation ({unmodeled} unmodeled instruction(s)); treat gaps with caution"
+                        ));
+                    } else if let Some(partial) = v.get("partial").filter(|p| !p.is_null()) {
+                        output.more.push(format!("zword reported partial status: {partial}"));
+                    }
+                }
+                if v.get("complete_text").and_then(Value::as_bool) == Some(false) {
+                    output.more.push(
+                        "zword paged this function at its 1 MiB byte budget; the full function is larger than this response"
+                            .into(),
+                    );
+                }
+                if v.get("main_inference").is_some_and(Value::is_object) {
+                    output.more.push(
+                        "zword inferred `main` from the entry point's `__libc_start_main` call (stripped binary)"
+                            .into(),
+                    );
+                }
+                output.more.push(format!(
+                    "target sha256 {hash}; content-hash per-query cache; OS input isolation {}",
+                    if enforced { "enforced (offline)" } else { "not enforced; uncached observation only" }
+                ));
+                limited_backend_view(ctx, output, code.as_bytes())
+            } else {
+                let raw = combine_with_stderr(&outcome.bytes, stderr);
+                let mut output = outcome.into_tool_output("zword decompile did not produce pseudocode");
+                output.meta.insert("analysis_backend".into(), json!("zword"));
+                if !status.is_empty() {
+                    output.meta.insert("zword_status".into(), json!(status));
+                }
+                if output.status == ToolStatus::Ok {
+                    output.status = ToolStatus::Error;
+                }
+                let msg = zword_status_message(&v);
+                let detail = match status {
+                    "not_found" => format!("zword could not find the requested function or address: {msg}"),
+                    "ambiguous" => {
+                        format!("zword found multiple matching symbols; retry with an exact 0x address from the stored output: {msg}")
+                    }
+                    "preparing" => {
+                        format!("zword reached its {ZWORD_BUDGET_MS}ms index-preparation budget before finishing: {msg}")
+                    }
+                    "" => format!("zword returned no pseudocode: {msg}"),
+                    other => format!("zword returned status `{other}`: {msg}"),
+                };
+                output.more.push(detail);
+                output.more.push(format!(
+                    "target sha256 {hash}; OS input isolation {}",
+                    if enforced { "enforced (offline)" } else { "not enforced" }
+                ));
+                limited_backend_view(ctx, output, &raw)
+            }
+        }
+        Err(e) => {
+            let raw = combine_with_stderr(&outcome.bytes, stderr);
+            let mut output = outcome.into_tool_output("zword backend did not produce a usable JSON result");
+            output.meta.insert("analysis_backend".into(), json!("zword"));
+            if output.status == ToolStatus::Ok {
+                output.status = ToolStatus::Error;
+            }
+            output.more.push(format!(
+                "zword output could not be parsed as JSON ({e}); inspect the stored output. {ZWORD_INSTALL_GUIDANCE}"
+            ));
+            limited_backend_view(ctx, output, &raw)
+        }
+    }
+}
+
+async fn run_zword_decompile(
+    ctx: &ToolCtx,
+    zword_bin: &Path,
+    input: &BackendInput,
+    hash: &str,
+    target: &str,
+) -> ToolOutput {
+    let cache_key = format!("zword:decompile:{hash}:{target}");
+    if input.enforced {
+        if let Some(bytes) =
+            ctx.capabilities.binary_cache.lock().unwrap_or_else(|p| p.into_inner()).get(&cache_key).cloned()
+        {
+            let outcome = CommandOutcome {
+                written: bytes.len() as u64,
+                bytes,
+                ended: crate::proc::Ended::Exit(0),
+                completed: true,
+                stop_reason: None,
+                memory_limit_fact: None,
+            };
+            return zword_decompile_from_json(ctx, outcome, &[], hash, true, None);
+        }
+    }
+    let ws = match ZwordWorkspace::create(ctx) {
+        Ok(w) => w,
+        Err(e) => return ToolOutput::error(e),
+    };
+    let args = zword_decompile_args(&input.path, &ws.store, Some(target), false);
+    let mut run = match run_zword(ctx, zword_bin, &ws, input, &args).await {
+        Ok(r) => r,
+        Err(e) => return ToolOutput::error(e),
+    };
+    let mut fallback_note = None;
+    let is_not_found = serde_json::from_slice::<Value>(&run.outcome.bytes)
+        .ok()
+        .is_some_and(|v| v.get("status").and_then(Value::as_str) == Some("not_found"));
+    if is_not_found {
+        if let Some(fb) = zword_fallback_selector(target, true) {
+            let (fb_args, note) = match fb {
+                ZwordFallback::Entry => (
+                    zword_decompile_args(&input.path, &ws.store, None, true),
+                    format!("resolved rizin-style selector `{target}` via `zword decompile --entry`"),
+                ),
+                ZwordFallback::Symbol(sym) => (
+                    zword_decompile_args(&input.path, &ws.store, Some(sym), false),
+                    format!("resolved rizin-style selector `{target}` as `{sym}`"),
+                ),
+            };
+            if let Ok(retry) = run_zword(ctx, zword_bin, &ws, input, &fb_args).await {
+                run = retry;
+                fallback_note = Some(note);
+            }
+        }
+    }
+    let cacheable = input.enforced
+        && run.outcome.success()
+        && serde_json::from_slice::<Value>(&run.outcome.bytes).ok().is_some_and(|v| {
+            matches!(v.get("status").and_then(Value::as_str), Some("complete" | "partial"))
+                && v.get("pseudocode").and_then(Value::as_str).is_some_and(|c| !c.trim().is_empty())
+        });
+    if cacheable {
+        let mut cache = ctx.capabilities.binary_cache.lock().unwrap_or_else(|p| p.into_inner());
+        if cache.len() >= 256 {
+            cache.clear();
+        }
+        cache.insert(cache_key, run.outcome.bytes.clone());
+    }
+    zword_decompile_from_json(ctx, run.outcome, &run.stderr, hash, input.enforced, fallback_note)
+}
+
+fn zword_xref_next_hops(references: &[Value]) -> Vec<String> {
+    let mut next = Vec::new();
+    for x in references.iter().take(ZWORD_XREFS_LIMIT) {
+        let addr = x
+            .pointer("/function/address")
+            .and_then(Value::as_str)
+            .or_else(|| x.get("source").and_then(Value::as_str));
+        if let Some(addr) = addr {
+            if selector(addr).is_ok() {
+                next.push(addr.to_string());
+            }
+        }
+    }
+    next
+}
+
+async fn run_zword_xrefs(
+    ctx: &ToolCtx,
+    zword_bin: &Path,
+    input: &BackendInput,
+    hash: &str,
+    target: &str,
+    depth: u64,
+) -> ToolOutput {
+    let mut ws: Option<ZwordWorkspace> = None;
+    let mut frontier = vec![target.to_string()];
+    let mut seen = BTreeSet::new();
+    let mut rows = Vec::new();
+    for d in 0..depth {
+        let mut next = Vec::new();
+        for t in frontier {
+            if seen.len() >= 12 {
+                break;
+            }
+            if !seen.insert(t.clone()) {
+                continue;
+            }
+            let cache_key = format!("zword:xrefs:{hash}:{t}");
+            let cached = if input.enforced {
+                ctx.capabilities.binary_cache.lock().unwrap_or_else(|p| p.into_inner()).get(&cache_key).cloned()
+            } else {
+                None
+            };
+            let (outcome, stderr) = if let Some(bytes) = cached {
+                (
+                    CommandOutcome {
+                        written: bytes.len() as u64,
+                        bytes,
+                        ended: crate::proc::Ended::Exit(0),
+                        completed: true,
+                        stop_reason: None,
+                        memory_limit_fact: None,
+                    },
+                    Vec::new(),
+                )
+            } else {
+                if ws.is_none() {
+                    match ZwordWorkspace::create(ctx) {
+                        Ok(w) => ws = Some(w),
+                        Err(e) => return xref_failure(rows, &t, None, e),
+                    }
+                }
+                let ws_ref = ws.as_ref().expect("initialized above");
+                let args = zword_xrefs_args(&input.path, &ws_ref.store, &t);
+                let mut run = match run_zword(ctx, zword_bin, ws_ref, input, &args).await {
+                    Ok(r) => r,
+                    Err(e) => return xref_failure(rows, &t, None, e),
+                };
+                let is_not_found = serde_json::from_slice::<Value>(&run.outcome.bytes)
+                    .ok()
+                    .is_some_and(|v| v.get("status").and_then(Value::as_str) == Some("not_found"));
+                if is_not_found {
+                    if let Some(ZwordFallback::Symbol(sym)) = zword_fallback_selector(&t, false) {
+                        let fb_args = zword_xrefs_args(&input.path, &ws_ref.store, sym);
+                        if let Ok(retry) = run_zword(ctx, zword_bin, ws_ref, input, &fb_args).await {
+                            run = retry;
+                        }
+                    }
+                }
+                (run.outcome, run.stderr)
+            };
+            let v: Value = match serde_json::from_slice(&outcome.bytes) {
+                Ok(v) => v,
+                Err(e) => {
+                    let mut failed = outcome;
+                    failed.bytes = combine_with_stderr(&failed.bytes, &stderr);
+                    let msg = if failed.success() {
+                        format!("The zword xref backend did not return pure JSON: {e}. Its output is retained, not discarded.")
+                    } else {
+                        format!("The zword xref backend did not complete a successful xref query (non-JSON output: {e}); inspect its stored output before retrying.")
+                    };
+                    return xref_failure(rows, &t, Some(failed), msg);
+                }
+            };
+            let status = v.get("status").and_then(Value::as_str).unwrap_or("");
+            if !outcome.success() || !matches!(status, "complete" | "partial") {
+                let mut failed = outcome;
+                failed.bytes = combine_with_stderr(&failed.bytes, &stderr);
+                let msg = zword_status_message(&v);
+                return xref_failure(
+                    rows,
+                    &t,
+                    Some(failed),
+                    format!("zword xrefs returned status `{status}`: {msg}"),
+                );
+            }
+            if input.enforced {
+                let mut cache = ctx.capabilities.binary_cache.lock().unwrap_or_else(|p| p.into_inner());
+                if cache.len() >= 256 {
+                    cache.clear();
+                }
+                cache.insert(cache_key, outcome.bytes.clone());
+            }
+            let refs_val = v.get("references").cloned().unwrap_or_else(|| json!([]));
+            if let Some(arr) = refs_val.as_array() {
+                next.extend(zword_xref_next_hops(arr));
+            }
+            rows.push(json!({
+                "target": t,
+                "depth": d + 1,
+                "backend": "zword",
+                "status": status,
+                "total": v.get("total"),
+                "subject": v.get("subject"),
+                "by_kind": v.get("by_kind"),
+                "references": refs_val,
+                "note": v.get("note"),
+                "backend_output_base64": base64::Engine::encode(&base64::engine::general_purpose::STANDARD, &outcome.bytes),
+            }));
+        }
+        frontier = next;
+    }
+    let mut out = ToolOutput::ok(
+        "xref query",
+        Body::Raw(
+            json!({
+                "sha256": hash,
+                "backend": "zword",
+                "queries": rows,
+                "bounded": seen.len() >= 12,
+                "input_isolation_enforced": input.enforced,
+            })
+            .to_string()
+            .into_bytes(),
+        ),
+    );
+    out.meta.insert("analysis_backend".into(), json!("zword"));
+    out
+}
+
+async fn rizin(
+    ctx: &ToolCtx,
+    rizin_bin: &Path,
+    input: &BackendInput,
+    hash: &str,
+    query: &str,
+) -> Result<CommandOutcome, String> {
+    let key = format!("rizin:{hash}:{query}");
     if input.enforced {
         if let Some(bytes) = ctx.capabilities.binary_cache.lock().unwrap_or_else(|p| p.into_inner()).get(&key).cloned()
         {
@@ -465,7 +1142,8 @@ async fn rizin(ctx: &ToolCtx, input: &BackendInput, hash: &str, query: &str) -> 
         }
     }
     let script = format!(
-        "rizin -N -q -e scr.color=false -e scr.interactive=false -A -c {} {}",
+        "{} -N -q -e scr.color=false -e scr.interactive=false -A -c {} {}",
+        quote(&rizin_bin.to_string_lossy()),
         quote(query),
         quote(&input.path.to_string_lossy())
     );
@@ -487,7 +1165,7 @@ async fn rizin(ctx: &ToolCtx, input: &BackendInput, hash: &str, query: &str) -> 
 fn backend_failure(outcome: CommandOutcome) -> ToolOutput {
     outcome
         .into_tool_output("rizin backend did not produce a usable result")
-        .with_more("Install rizin and a compatible pdg plugin for decompilation; no analysis was invented.")
+        .with_more(RIZIN_INSTALL_GUIDANCE)
 }
 
 fn xref_failure(rows: Vec<Value>, target: &str, result: Option<CommandOutcome>, message: String) -> ToolOutput {
@@ -565,7 +1243,7 @@ impl Tool for BinSurvey {
 #[async_trait]
 impl Tool for BinDecompile {
     fn spec(&self) -> ToolSpec {
-        spec("bin_decompile","Ask an installed rizin/pdg backend for one function. Content-hash cached, max 120 displayed lines; missing backend is an explicit error. Output is analysis, not execution proof.",ToolClass::Exec,&[req("path","string","Binary path."),req("symbol_or_addr","string","Symbol or 0x address.")])
+        spec("bin_decompile","Decompile one function using an installed zword (preferred) or rizin/pdg backend. Content-hash cached, max 120 displayed lines; missing backend is an explicit error. Output is analysis, not execution proof.",ToolClass::Exec,&[req("path","string","Binary path."),req("symbol_or_addr","string","Symbol or 0x address.")])
     }
     async fn run(&self, ctx: &ToolCtx, args: &Map<String, Value>) -> ToolOutput {
         async {
@@ -577,32 +1255,42 @@ impl Tool for BinDecompile {
             Ok(v) => v,
             Err(e) => return ToolOutput::error(e),
         };
+        let backend = match resolve_backend(ctx) {
+            Ok(b) => b,
+            Err(e) => return ToolOutput::error(e),
+        };
         let input = match BackendInput::create(ctx, &bytes, &hash) {
             Ok(v) => v,
             Err(e) => return ToolOutput::error(e),
         };
-        let result = match rizin(ctx, &input, &hash, &format!("pdg @ {target}")).await {
-            Ok(v) => v,
-            Err(e) => return ToolOutput::error(e),
-        };
-        if !result.success() {
-            return backend_failure(result);
+        match backend {
+            ResolvedBackend::Zword(bin) => run_zword_decompile(ctx, &bin, &input, &hash, target).await,
+            ResolvedBackend::Rizin(bin) => {
+                let result = match rizin(ctx, &bin, &input, &hash, &format!("pdg @ {target}")).await {
+                    Ok(v) => v,
+                    Err(e) => return ToolOutput::error(e),
+                };
+                if !result.success() {
+                    return backend_failure(result);
+                }
+                let invalid = {
+                    let text = String::from_utf8_lossy(&result.bytes);
+                    text.trim().is_empty() || text.contains("Cannot find") || text.contains("Unknown command")
+                };
+                let bytes = result.bytes.clone();
+                let mut output = result.into_tool_output("decompiler output");
+                output.meta.insert("analysis_backend".into(), json!("rizin"));
+                if invalid {
+                    output.status = ToolStatus::Error;
+                    output.more.push("The backend returned no pseudocode or rejected the command; inspect the stored output and install a compatible pdg plugin.".into());
+                }
+                output.more.push(format!(
+                    "target sha256 {hash}; content-hash per-query cache; OS input isolation {}",
+                    if input.enforced { "enforced" } else { "not enforced; uncached observation only" }
+                ));
+                limited_backend_view(ctx, output, &bytes)
+            }
         }
-        let invalid = {
-            let text = String::from_utf8_lossy(&result.bytes);
-            text.trim().is_empty() || text.contains("Cannot find") || text.contains("Unknown command")
-        };
-        let bytes = result.bytes.clone();
-        let mut output = result.into_tool_output("decompiler output");
-        if invalid {
-            output.status = ToolStatus::Error;
-            output.more.push("The backend returned no pseudocode or rejected the command; inspect the stored output and install a compatible pdg plugin.".into());
-        }
-        output.more.push(format!(
-            "target sha256 {hash}; content-hash per-query cache; OS input isolation {}",
-            if input.enforced { "enforced" } else { "not enforced; uncached observation only" }
-        ));
-        limited_backend_view(ctx, output, &bytes)
         }
         .await
         .with_meta(META_EVIDENCE_GRADE, json!("analysis"))
@@ -611,7 +1299,7 @@ impl Tool for BinDecompile {
 #[async_trait]
 impl Tool for BinXrefs {
     fn spec(&self) -> ToolSpec {
-        spec("bin_xrefs","Bounded incoming-reference BFS using an installed rizin backend. Depth 1..4, at most 12 expanded nodes; cache keys include binary content hash.",ToolClass::Exec,&[req("path","string","Binary path."),req("target","string","Symbol or 0x address."),opt("depth","integer","BFS depth, default 1.").min(1).max(4)])
+        spec("bin_xrefs","Bounded incoming-reference BFS using an installed zword (preferred) or rizin backend. Depth 1..4, at most 12 expanded nodes; cache keys include binary content hash.",ToolClass::Exec,&[req("path","string","Binary path."),req("target","string","Symbol or 0x address."),opt("depth","integer","BFS depth, default 1.").min(1).max(4)])
     }
     async fn run(&self, ctx: &ToolCtx, args: &Map<String, Value>) -> ToolOutput {
         async {
@@ -623,46 +1311,57 @@ impl Tool for BinXrefs {
             Ok(v) => v,
             Err(e) => return ToolOutput::error(e),
         };
+        let backend = match resolve_backend(ctx) {
+            Ok(b) => b,
+            Err(e) => return ToolOutput::error(e),
+        };
         let input = match BackendInput::create(ctx, &bytes, &hash) {
             Ok(v) => v,
             Err(e) => return ToolOutput::error(e),
         };
-        let mut frontier = vec![target.to_string()];
-        let mut seen = BTreeSet::new();
-        let mut rows = Vec::new();
         let depth = args.get("depth").and_then(Value::as_u64).unwrap_or(1).clamp(1, 4);
-        for d in 0..depth {
-            let mut next = Vec::new();
-            for t in frontier {
-                if seen.len() >= 12 {
-                    break;
-                }
-                if !seen.insert(t.clone()) {
-                    continue;
-                }
-                let result = match rizin(ctx, &input, &hash, &format!("axtj @ {t}")).await {
-                    Ok(v) => v,
-                    Err(e) => return xref_failure(rows, &t, None, e),
-                };
-                if !result.success() {
-                    return xref_failure(rows,&t,Some(result),"The backend did not complete a successful xref query; inspect its stored output before retrying.".into());
-                }
-                let v:Value=match serde_json::from_slice(&result.bytes){Ok(v)=>v,Err(e)=>return xref_failure(rows,&t,Some(result),format!("The xref backend did not return pure JSON: {e}. Its warnings/output are retained, not discarded."))};
-                if let Some(a) = v.as_array() {
-                    for x in a.iter().take(32) {
-                        if let Some(from) = x.get("from").and_then(Value::as_u64) {
-                            next.push(format!("0x{from:x}"));
+        match backend {
+            ResolvedBackend::Zword(bin) => run_zword_xrefs(ctx, &bin, &input, &hash, target, depth).await,
+            ResolvedBackend::Rizin(bin) => {
+                let mut frontier = vec![target.to_string()];
+                let mut seen = BTreeSet::new();
+                let mut rows = Vec::new();
+                for d in 0..depth {
+                    let mut next = Vec::new();
+                    for t in frontier {
+                        if seen.len() >= 12 {
+                            break;
                         }
+                        if !seen.insert(t.clone()) {
+                            continue;
+                        }
+                        let result = match rizin(ctx, &bin, &input, &hash, &format!("axtj @ {t}")).await {
+                            Ok(v) => v,
+                            Err(e) => return xref_failure(rows, &t, None, e),
+                        };
+                        if !result.success() {
+                            return xref_failure(rows,&t,Some(result),"The backend did not complete a successful xref query; inspect its stored output before retrying.".into());
+                        }
+                        let v:Value=match serde_json::from_slice(&result.bytes){Ok(v)=>v,Err(e)=>return xref_failure(rows,&t,Some(result),format!("The xref backend did not return pure JSON: {e}. Its warnings/output are retained, not discarded."))};
+                        if let Some(a) = v.as_array() {
+                            for x in a.iter().take(32) {
+                                if let Some(from) = x.get("from").and_then(Value::as_u64) {
+                                    next.push(format!("0x{from:x}"));
+                                }
+                            }
+                        }
+                        rows.push(json!({"target":t,"depth":d+1,"references":v,"backend_output_base64":base64::Engine::encode(&base64::engine::general_purpose::STANDARD,&result.bytes)}));
                     }
+                    frontier = next;
                 }
-                rows.push(json!({"target":t,"depth":d+1,"references":v,"backend_output_base64":base64::Engine::encode(&base64::engine::general_purpose::STANDARD,&result.bytes)}));
+                let mut out = ToolOutput::ok(
+                    "xref query",
+                    Body::Raw(json!({"sha256":hash,"backend":"rizin","queries":rows,"bounded":seen.len()>=12,"input_isolation_enforced":input.enforced}).to_string().into_bytes()),
+                );
+                out.meta.insert("analysis_backend".into(), json!("rizin"));
+                out
             }
-            frontier = next;
         }
-        ToolOutput::ok(
-            "xref query",
-            Body::Raw(json!({"sha256":hash,"queries":rows,"bounded":seen.len()>=12,"input_isolation_enforced":input.enforced}).to_string().into_bytes()),
-        )
         }
         .await
         .with_meta(META_EVIDENCE_GRADE, json!("analysis"))
@@ -1236,16 +1935,432 @@ mod tests {
         for k in ["ASAN_OPTIONS", "UBSAN_OPTIONS", "MSAN_OPTIONS", "TSAN_OPTIONS", "LSAN_OPTIONS"] {
             vars.insert(k.to_string(), "halt_on_error=0:log_path=/tmp/bad".to_string());
         }
+        vars.insert("ZWORD_SYMBOL_PATH".to_string(), "/untrusted/pdb".to_string());
         env.ctx.env = std::sync::Arc::new(vars);
         let out = command_bounded(
             &env.ctx,
-            "printf 'A=%s|U=%s|M=%s|T=%s|L=%s\\n' \"$ASAN_OPTIONS\" \"$UBSAN_OPTIONS\" \"$MSAN_OPTIONS\" \"$TSAN_OPTIONS\" \"$LSAN_OPTIONS\"".into(),
+            "printf 'A=%s|U=%s|M=%s|T=%s|L=%s|Z=%s\\n' \"$ASAN_OPTIONS\" \"$UBSAN_OPTIONS\" \"$MSAN_OPTIONS\" \"$TSAN_OPTIONS\" \"$LSAN_OPTIONS\" \"$ZWORD_SYMBOL_PATH\"".into(),
             5,
             5,
         )
         .await
         .unwrap();
         assert!(out.success());
-        assert_eq!(String::from_utf8_lossy(&out.bytes), "A=|U=|M=|T=|L=\n");
+        assert_eq!(String::from_utf8_lossy(&out.bytes), "A=|U=|M=|T=|L=|Z=\n");
+    }
+
+    fn write_exe(dir: &Path, name: &str, body: &str) -> PathBuf {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::create_dir_all(dir).unwrap();
+        let p = dir.join(name);
+        std::fs::write(&p, body).unwrap();
+        std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
+        p
+    }
+
+    fn set_path(env: &mut crate::testutil::TestEnv, dirs: &[&Path]) {
+        let joined = std::env::join_paths(dirs).unwrap().to_string_lossy().into_owned();
+        let mut vars = (*env.ctx.env).clone();
+        vars.insert("PATH".to_string(), joined);
+        env.ctx.env = std::sync::Arc::new(vars);
+    }
+
+    #[test]
+    fn backend_resolution_prefers_zword_in_auto_and_honors_explicit_overrides() {
+        let mut env = crate::testutil::env();
+        let bin_dir = env.ctx.workspace.join("fakebin");
+        let empty_dir = env.ctx.workspace.join("emptybin");
+        std::fs::create_dir_all(&empty_dir).unwrap();
+
+        // Neither installed -> explicit error with guidance.
+        set_path(&mut env, &[&empty_dir]);
+        let err = resolve_backend(&env.ctx).unwrap_err();
+        assert!(err.contains("zword") && err.contains("rizin"), "{err}");
+
+        // Only rizin installed -> Auto selects rizin; Zword errors.
+        let rizin_bin = write_exe(&bin_dir, "rizin", "#!/bin/sh\nexit 0\n");
+        set_path(&mut env, &[&bin_dir]);
+        assert_eq!(resolve_backend(&env.ctx).unwrap(), ResolvedBackend::Rizin(rizin_bin.clone()));
+        env.ctx.cfg = std::sync::Arc::new(ferret_core::config::ToolsCfg {
+            binary_backend: BinaryBackend::Zword,
+            ..(*env.ctx.cfg).clone()
+        });
+        assert!(resolve_backend(&env.ctx).unwrap_err().contains("zword"));
+
+        // Both installed -> Auto prefers zword; Rizin override selects rizin.
+        let zword_bin = write_exe(&bin_dir, "zword", "#!/bin/sh\nexit 0\n");
+        env.ctx.cfg = std::sync::Arc::new(ferret_core::config::ToolsCfg {
+            binary_backend: BinaryBackend::Auto,
+            ..(*env.ctx.cfg).clone()
+        });
+        assert_eq!(resolve_backend(&env.ctx).unwrap(), ResolvedBackend::Zword(zword_bin));
+        env.ctx.cfg = std::sync::Arc::new(ferret_core::config::ToolsCfg {
+            binary_backend: BinaryBackend::Rizin,
+            ..(*env.ctx.cfg).clone()
+        });
+        assert_eq!(resolve_backend(&env.ctx).unwrap(), ResolvedBackend::Rizin(rizin_bin));
+    }
+
+    #[test]
+    fn zword_fallback_selector_maps_legacy_rizin_prefixes_only() {
+        assert_eq!(zword_fallback_selector("entry0", true), Some(ZwordFallback::Entry));
+        assert_eq!(zword_fallback_selector("entry0", false), None);
+        assert_eq!(zword_fallback_selector("sym.main", true), Some(ZwordFallback::Symbol("main")));
+        assert_eq!(zword_fallback_selector("sym.imp.puts", false), Some(ZwordFallback::Symbol("puts")));
+        assert_eq!(zword_fallback_selector("main", true), None);
+        assert_eq!(zword_fallback_selector("0x401000", true), None);
+        assert_eq!(zword_fallback_selector("sym.", true), None);
+    }
+
+    #[tokio::test]
+    async fn zword_decompile_renders_pseudocode_provenance_and_handles_legacy_fallbacks_and_errors() {
+        let mut env = crate::testutil::env();
+        let target_bin = env.ctx.workspace.join("sample.elf");
+        std::fs::write(&target_bin, b"\x7fELF fake binary payload").unwrap();
+        let fakebin = env.ctx.workspace.join("fakebin");
+        let log_file = env.ctx.workspace.join("zword-calls.log");
+        let script = format!(
+            r#"#!/bin/sh
+printf 'ARGS:%s|STATE:%s|HOME:%s|SYM:%s\n' "$*" "$ZWORD_STATE_DIR" "$HOME" "$ZWORD_SYMBOL_PATH" >> {}
+sub="$1"; shift
+target="$1"; shift
+sel="$1"
+printf 'diagnostic warning on stderr\n' >&2
+if [ "$sub" != "decompile" ]; then
+  printf '{{"status":"error","message":"unexpected subcommand"}}'
+  exit 1
+fi
+if [ "$sel" = "main" ]; then
+  printf '%s' '{{"status":"complete","binary_id":"deadbeef","address":"0x401136","function":{{"name":"main","address":"0x401136"}},"complete_text":true,"pseudocode":"int main(void) {{\n    return 42;\n}}\n"}}'
+  exit 0
+fi
+if [ "$sel" = "partial_fn" ]; then
+  printf '%s' '{{"status":"partial","binary_id":"deadbeef","address":"0x401200","function":{{"name":"partial_fn"}},"decompilation":{{"unmodeled_instruction_count":3}},"main_inference":{{"name":"main"}},"complete_text":false,"pseudocode":"void partial_fn(void) {{\n    /* gap */\n}}\n"}}'
+  exit 0
+fi
+if [ "$sel" = "--entry" ]; then
+  printf '%s' '{{"status":"complete","binary_id":"deadbeef","address":"0x401000","function":{{"name":"_start"}},"pseudocode":"void _start(void) {{\n    return;\n}}\n"}}'
+  exit 0
+fi
+if [ "$sel" = "ambig" ]; then
+  printf '%s' '{{"status":"ambiguous","message":"2 matches for ambig","matches":[{{"address":"0x401100"}},{{"address":"0x401200"}}]}}'
+  exit 0
+fi
+printf '{{"status":"not_found","message":"no symbol %s"}}' "$sel"
+exit 1
+"#,
+            quote(&log_file.to_string_lossy())
+        );
+        write_exe(&fakebin, "zword", &script);
+        set_path(&mut env, &[&fakebin, Path::new("/usr/bin"), Path::new("/bin")]);
+        let mut vars = (*env.ctx.env).clone();
+        vars.insert("ZWORD_SYMBOL_PATH".to_string(), "/ambient/evil".to_string());
+        env.ctx.env = std::sync::Arc::new(vars);
+
+        let path = target_bin.to_string_lossy().into_owned();
+
+        // 1. Standard complete decompile: stderr does not corrupt JSON, pseudocode is displayed cleanly.
+        let r = env.call("bin_decompile", json!({"path": path, "symbol_or_addr": "main"})).await;
+        assert_eq!(r.status, ToolStatus::Ok, "{}", r.text);
+        assert_eq!(grade(&r), Some("analysis"));
+        assert_eq!(r.meta["analysis_backend"], "zword");
+        assert_eq!(r.meta["zword_status"], "complete");
+        assert!(r.text.contains("int main(void)"), "{}", r.text);
+        assert!(r.text.contains("return 42;"), "{}", r.text);
+        assert!(r.text.contains("backend: zword; status: complete; function: main @ 0x401136"), "{}", r.text);
+        assert!(!r.text.contains("diagnostic warning on stderr"), "{}", r.text);
+
+        // 2. Partial decompile surfaces partial/unmodeled/paged/main_inference facts.
+        let r = env.call("bin_decompile", json!({"path": path, "symbol_or_addr": "partial_fn"})).await;
+        assert_eq!(r.status, ToolStatus::Ok, "{}", r.text);
+        assert_eq!(grade(&r), Some("analysis"));
+        assert_eq!(r.meta["zword_status"], "partial");
+        assert!(r.text.contains("3 unmodeled instruction"), "{}", r.text);
+        assert!(r.text.contains("paged this function"), "{}", r.text);
+        assert!(r.text.contains("inferred `main`"), "{}", r.text);
+
+        // 3. Legacy rizin selectors (`sym.main`, `entry0`) fall back after `not_found`.
+        let r = env.call("bin_decompile", json!({"path": path, "symbol_or_addr": "sym.main"})).await;
+        assert_eq!(r.status, ToolStatus::Ok, "{}", r.text);
+        assert!(r.text.contains("return 42;"), "{}", r.text);
+        assert!(r.text.contains("resolved rizin-style selector `sym.main` as `main`"), "{}", r.text);
+
+        let r = env.call("bin_decompile", json!({"path": path, "symbol_or_addr": "entry0"})).await;
+        assert_eq!(r.status, ToolStatus::Ok, "{}", r.text);
+        assert!(r.text.contains("void _start(void)"), "{}", r.text);
+        assert!(r.text.contains("resolved rizin-style selector `entry0` via `zword decompile --entry`"), "{}", r.text);
+
+        // 4. Ambiguous / not_found return Error with diagnostic payload + stderr and stay graded analysis.
+        let r = env.call("bin_decompile", json!({"path": path, "symbol_or_addr": "ambig"})).await;
+        assert_eq!(r.status, ToolStatus::Error, "{}", r.text);
+        assert_eq!(grade(&r), Some("analysis"));
+        assert!(r.text.contains("multiple matching symbols"), "{}", r.text);
+        assert!(env.stored(&r).contains("0x401200"));
+        assert!(env.stored(&r).contains("diagnostic warning on stderr"));
+
+        let r = env.call("bin_decompile", json!({"path": path, "symbol_or_addr": "missing_sym"})).await;
+        assert_eq!(r.status, ToolStatus::Error, "{}", r.text);
+        assert_eq!(grade(&r), Some("analysis"));
+        assert!(r.text.contains("could not find"), "{}", r.text);
+
+        // Verify ZWORD_SYMBOL_PATH was stripped and --no-annotations/--no-types/--no-pdb were passed.
+        let calls = std::fs::read_to_string(&log_file).unwrap();
+        assert!(calls.contains("--no-annotations --no-types --no-pdb --detail brief"), "{calls}");
+        assert!(calls.contains("|SYM:\n"), "ambient ZWORD_SYMBOL_PATH leaked: {calls}");
+    }
+
+    #[tokio::test]
+    async fn zword_xrefs_walks_caller_functions_reusing_one_store_and_preserves_partial_failures() {
+        let mut env = crate::testutil::env();
+        let target_bin = env.ctx.workspace.join("sample.elf");
+        std::fs::write(&target_bin, b"\x7fELF fake binary payload").unwrap();
+        let fakebin = env.ctx.workspace.join("fakebin");
+        let stores_log = env.ctx.workspace.join("xref-stores.log");
+        let script = format!(
+            r#"#!/bin/sh
+sub="$1"; shift
+target="$1"; shift
+sel="$1"; shift
+store=""
+while [ "$#" -gt 0 ]; do
+  if [ "$1" = "--store" ]; then
+    store="$2"; shift 2
+  else
+    shift
+  fi
+done
+printf '%s|%s\n' "$sel" "$store" >> {}
+if [ "$sub" != "xrefs" ]; then
+  exit 2
+fi
+case "$sel" in
+  puts)
+    printf '{{"status":"complete","total":2,"subject":{{"name":"puts"}},"by_kind":{{"call":2}},"references":[{{"kind":"call","source":"0x401152","target":"0x401040","function":{{"address":"0x401136","name":"helper"}}}},{{"kind":"data","source":"0x404010","target":"0x401040","function":null}}],"note":"linear decode"}}'
+    exit 0
+    ;;
+  0x401136)
+    printf '{{"status":"complete","total":1,"subject":{{"address":"0x401136","name":"helper"}},"by_kind":{{"call":1}},"references":[{{"kind":"call","source":"0x401208","target":"0x401136","function":{{"address":"0x4011f0","name":"main"}}}}]}}'
+    exit 0
+    ;;
+  0x404010)
+    printf '{{"status":"complete","total":0,"references":[]}}'
+    exit 0
+    ;;
+  fail_hop)
+    printf '{{"status":"complete","total":1,"references":[{{"kind":"call","source":"0x402010","target":"0x402000","function":{{"address":"0x402100","name":"broken"}}}}]}}'
+    exit 0
+    ;;
+  0x402100)
+    printf 'fatal parse failure\n' >&2
+    printf '{{"status":"failed","message":"corrupt index"}}'
+    exit 1
+    ;;
+  *)
+    printf '{{"status":"not_found","message":"unknown target"}}'
+    exit 1
+    ;;
+esac
+"#,
+            quote(&stores_log.to_string_lossy())
+        );
+        write_exe(&fakebin, "zword", &script);
+        set_path(&mut env, &[&fakebin, Path::new("/usr/bin"), Path::new("/bin")]);
+
+        let path = target_bin.to_string_lossy().into_owned();
+
+        // Depth-2 BFS resolves function.address (0x401136) AND falls back to source (0x404010) when function is null.
+        let r = env.call("bin_xrefs", json!({"path": path, "target": "sym.imp.puts", "depth": 2})).await;
+        assert_eq!(r.status, ToolStatus::Ok, "{}", r.text);
+        assert_eq!(grade(&r), Some("analysis"));
+        assert_eq!(r.meta["analysis_backend"], "zword");
+        let parsed: Value = serde_json::from_str(&env.stored(&r)).unwrap();
+        assert_eq!(parsed["backend"], "zword");
+        let queries = parsed["queries"].as_array().unwrap();
+        assert_eq!(queries.len(), 3, "{parsed}");
+        assert_eq!(queries[0]["target"], "sym.imp.puts");
+        assert_eq!(queries[0]["depth"], 1);
+        assert_eq!(queries[1]["target"], "0x401136");
+        assert_eq!(queries[1]["depth"], 2);
+        assert_eq!(queries[2]["target"], "0x404010");
+        assert_eq!(queries[2]["depth"], 2);
+
+        // Every hop in the single bin_xrefs call shared the exact same zword --store directory.
+        let lines: Vec<String> = std::fs::read_to_string(&stores_log).unwrap().lines().map(str::to_string).collect();
+        let stores: BTreeSet<&str> = lines.iter().filter_map(|l| l.split_once('|').map(|(_, s)| s)).collect();
+        assert_eq!(stores.len(), 1, "expected one shared store per BFS call: {lines:?}");
+
+        // Partial failure on hop 2 retains hop 1 and stderr, stays graded analysis.
+        let r = env.call("bin_xrefs", json!({"path": path, "target": "fail_hop", "depth": 2})).await;
+        assert_eq!(r.status, ToolStatus::Error, "{}", r.text);
+        assert_eq!(grade(&r), Some("analysis"));
+        let err_doc: Value = serde_json::from_str(&env.stored(&r)).unwrap();
+        assert_eq!(err_doc["completed_queries"].as_array().unwrap().len(), 1);
+        assert_eq!(err_doc["failed_target"], "0x402100");
+        assert!(err_doc["backend_output"].as_str().unwrap().contains("fatal parse failure"));
+    }
+
+    #[tokio::test]
+    async fn rizin_fallback_still_works_for_decompile_and_xrefs() {
+        let mut env = crate::testutil::env();
+        let target_bin = env.ctx.workspace.join("sample.elf");
+        std::fs::write(&target_bin, b"\x7fELF fake binary payload").unwrap();
+        let fakebin = env.ctx.workspace.join("fakebin");
+        write_exe(
+            &fakebin,
+            "rizin",
+            r#"#!/bin/sh
+cmd=""
+while [ "$#" -gt 0 ]; do
+  if [ "$1" = "-c" ]; then
+    cmd="$2"; shift 2
+  else
+    shift
+  fi
+done
+case "$cmd" in
+  "pdg @"*)
+    printf 'int rizin_main(void) { return 7; }\n'
+    ;;
+  "axtj @"*)
+    printf '[{"from":4198656,"type":"CALL"}]\n'
+    ;;
+  *)
+    exit 1
+    ;;
+esac
+"#,
+        );
+        set_path(&mut env, &[&fakebin, Path::new("/usr/bin"), Path::new("/bin")]);
+        let path = target_bin.to_string_lossy().into_owned();
+
+        let r = env.call("bin_decompile", json!({"path": path, "symbol_or_addr": "main"})).await;
+        assert_eq!(r.status, ToolStatus::Ok, "{}", r.text);
+        assert_eq!(grade(&r), Some("analysis"));
+        assert_eq!(r.meta["analysis_backend"], "rizin");
+        assert!(r.text.contains("rizin_main"), "{}", r.text);
+
+        let r = env.call("bin_xrefs", json!({"path": path, "target": "main", "depth": 1})).await;
+        assert_eq!(r.status, ToolStatus::Ok, "{}", r.text);
+        assert_eq!(grade(&r), Some("analysis"));
+        assert_eq!(r.meta["analysis_backend"], "rizin");
+        let parsed: Value = serde_json::from_str(&env.stored(&r)).unwrap();
+        assert_eq!(parsed["backend"], "rizin");
+        assert_eq!(parsed["queries"][0]["references"][0]["from"], 4198656);
+    }
+
+    /// Under production macOS Seatbelt (including `strict_reads = true`), `zword` must be able to:
+    /// - `open(O_RDONLY | O_DIRECTORY)` every ancestor of `--store` and `ZWORD_STATE_DIR` (matching
+    ///   `zword`'s `macos_path_trust::admit_original_path` check),
+    /// - read the staged input inside `<ferret_home>/sessions/<id>/analysis/`,
+    /// - write inside its ephemeral scratch dir — while `<ferret_home>` stays unlisted, `<workspace>`
+    ///   stays unwritable, outbound network stays denied, repeated calls hit `binary_cache`, and the
+    ///   ephemeral scratch dir is removed after the call.
+    #[tokio::test]
+    async fn zword_runs_in_offline_seatbelt_with_ancestor_readable_store_and_caches_results() {
+        use ferret_core::config::{SandboxCfg, SandboxMode, ToolsCfg};
+        if !Path::new("/usr/bin/sandbox-exec").exists() || !Path::new("/usr/bin/python3").exists() {
+            return;
+        }
+        for strict_reads in [false, true] {
+            let fakebin_dir = tempfile::tempdir().unwrap();
+            let fakebin = fakebin_dir.path().canonicalize().unwrap();
+            let mut env = crate::testutil::env_prod(
+                ToolsCfg::default(),
+                SandboxCfg {
+                    mode: SandboxMode::Seatbelt,
+                    strict_reads,
+                    extra_readable: if strict_reads {
+                        vec![fakebin.to_string_lossy().into_owned()]
+                    } else {
+                        Vec::new()
+                    },
+                    ..SandboxCfg::default()
+                },
+            );
+            let ferret_home = env.dir.path().canonicalize().unwrap().join("home");
+            let ws = env.ctx.workspace.clone();
+            let target_bin = ws.join("target.bin");
+            std::fs::write(&target_bin, b"STAGED-ELF-PAYLOAD").unwrap();
+            let calls_marker = ws.join("should-not-be-writable.txt");
+            let script = format!(
+                r#"#!/usr/bin/python3
+import json, os, socket, sys
+
+args = sys.argv[1:]
+assert args[0] == "decompile", args
+staged = args[1]
+store = args[args.index("--store") + 1]
+state = os.environ["ZWORD_STATE_DIR"]
+
+# 1. Every ancestor of --store and ZWORD_STATE_DIR must open O_RDONLY|O_DIRECTORY (macos_path_trust).
+for root in (store, state):
+    parts = os.path.abspath(root).split("/")[1:]
+    cur = ""
+    for p in [""] + parts:
+        cur = "/" if p == "" else os.path.join(cur, p)
+        fd = os.open(cur, os.O_RDONLY | os.O_DIRECTORY)
+        os.close(fd)
+
+# 2. Store and state are writable; workspace is NOT writable.
+with open(os.path.join(store, "ok"), "w") as f:
+    f.write("ok")
+with open(os.path.join(state, "key"), "w") as f:
+    f.write("ok")
+try:
+    with open({ws_marker:?}, "w") as f:
+        f.write("escape")
+    sys.exit("workspace was writable!")
+except PermissionError:
+    pass
+
+# 3. Staged input in <ferret_home>/sessions/<id>/analysis is readable; <ferret_home> itself is NOT.
+with open(staged, "rb") as f:
+    assert f.read() == b"STAGED-ELF-PAYLOAD"
+try:
+    fd = os.open({ferret_home:?}, os.O_RDONLY | os.O_DIRECTORY)
+    os.close(fd)
+    sys.exit("ferret_home was readable!")
+except PermissionError:
+    pass
+
+# 4. Network is strictly offline (even loopback bind/connect is denied).
+try:
+    s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    s.bind(("127.0.0.1", 0))
+    s.close()
+    sys.exit("network bind succeeded in offline analysis sandbox!")
+except PermissionError:
+    pass
+
+print(json.dumps({{
+    "status": "complete",
+    "address": "0x1000",
+    "function": {{"name": "main", "address": "0x1000"}},
+    "pseudocode": "int main(void) {{ /* store=" + store + " */ return 0; }}\n",
+}}))
+"#,
+                ws_marker = calls_marker.to_string_lossy(),
+                ferret_home = ferret_home.to_string_lossy(),
+            );
+            write_exe(&fakebin, "zword", &script);
+            set_path(&mut env, &[&fakebin, Path::new("/usr/bin"), Path::new("/bin")]);
+            let p = target_bin.to_string_lossy().into_owned();
+
+            let r1 = env.call("bin_decompile", json!({"path": p, "symbol_or_addr": "main"})).await;
+            assert_eq!(r1.status, ToolStatus::Ok, "strict_reads={strict_reads}: {}", r1.text);
+            assert_eq!(grade(&r1), Some("analysis"));
+            assert!(r1.text.contains("enforced (offline)"), "{}", r1.text);
+
+            // Verify ephemeral scratch root was cleaned up after the call.
+            let body1 = env.stored(&r1);
+            let store_path = body1.split("store=").nth(1).unwrap().split(" */").next().unwrap();
+            assert!(!Path::new(store_path).exists(), "scratch store leaked: {store_path}");
+
+            // Replace zword with a failing stub to prove the second call hits binary_cache.
+            write_exe(&fakebin, "zword", "#!/bin/sh\nexit 99\n");
+            let r2 = env.call("bin_decompile", json!({"path": p, "symbol_or_addr": "main"})).await;
+            assert_eq!(r2.status, ToolStatus::Ok, "cache hit expected (strict_reads={strict_reads}): {}", r2.text);
+            assert_eq!(env.stored(&r2), body1);
+        }
     }
 }

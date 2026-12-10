@@ -68,11 +68,16 @@ runtime seccomp enforcement. Shared objects are approached through exports/const
 `main` assumption. PE/Mach-O summaries report available header/import/export metadata; mitigation
 indicators remain separate from runtime protection and do not constitute a full mitigation audit.
 
-`bin_decompile` and `bin_xrefs` use an operator-installed rizin backend (a compatible `pdg` plugin is
-needed for decompilation). Queries are cached by content hash and selector. The stateless backend may
-reanalyze for a new query; this is not a daemon-wide once-per-binary index. Decompilation displays at
+`bin_decompile` and `bin_xrefs` prefer an operator-installed **`zword`** CLI (`https://zword.to`) and
+fall back to **`rizin`** (with a compatible `pdg` plugin for decompilation); `[tools] binary_backend`
+accepts `"auto"` (default), `"zword"`, or `"rizin"`. Queries are cached by backend, content hash, and
+selector. `zword` runs in a strictly offline sandbox with a private per-call store (shared across all
+hops of one `bin_xrefs` BFS call) and `--no-annotations --no-types --no-pdb`; on macOS Seatbelt its
+ephemeral scratch lives outside `FERRET_HOME` so Zword's ancestor path-trust validation passes without
+exposing `FERRET_HOME` or allowing actor commands to tamper with the store. Decompilation displays at
 most 120 lines and stores the full result. Xref BFS has depth 1–4 and expands at most 12 nodes. Missing
-backends produce errors rather than fabricated pseudocode. Target modification invalidates the cache.
+backends produce errors with install guidance rather than fabricated pseudocode. Target modification
+invalidates the cache.
 
 `gdb_probe` disables startup files, auto-load scripts and debuginfod, sets one sink breakpoint, and
 inspects up to eight simple expressions in a bounded batch. Inferior output is captured separately

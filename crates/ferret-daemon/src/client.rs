@@ -1781,6 +1781,7 @@ mod tests {
                 card: card.clone(),
             }],
             total: card,
+            autoresearch: None,
         };
         let (client, shared) = start(Script::default().route("GET", "/api/missions/m-1/score", 200, json(&view))).await;
         assert_eq!(client.score(&MissionId::from("m-1")).await.unwrap(), view);

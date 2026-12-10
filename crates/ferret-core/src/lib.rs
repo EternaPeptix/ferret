@@ -22,6 +22,7 @@
 
 pub mod admit;
 pub mod advisory;
+pub mod autoresearch_state;
 pub mod blob;
 pub mod compaction;
 pub mod config;

@@ -1,33 +1,49 @@
 //! Linux command confinement.
 //!
-//! CONTRACT: bubblewrap requires Linux, executable `/usr/bin/bwrap`, and no host proxy, loopback
-//! exceptions or Unix socket grants. It never falls back to an unconfined shell. The host tree is
-//! mounted read-only; explicit writable roots are bound writable, protected roots rebound read-only,
-//! session temp rebound writable, and protected children rebound read-only again. Existing Git
-//! metadata directories are read-only as a whole. Creating a new repository inside a writable root
-//! is outside this snapshot-based Git protection; the operator must do that outside the session.
+//! CONTRACT: bubblewrap requires Linux, executable `/usr/bin/bwrap`, and no `loopback_all` or
+//! Unix socket grants. It never falls back to an unconfined shell. By default the host tree is
+//! mounted read-only (with `strict_reads = true`, only a minimal read-only root of Linux system
+//! directories and `extra_readable` is mounted); explicit writable roots are bound writable,
+//! protected roots rebound read-only, session temp rebound writable, and protected children
+//! rebound read-only again. Existing Git metadata directories are read-only as a whole. Creating
+//! a new repository inside a writable root is outside this snapshot-based Git protection; the
+//! operator must do that outside the session.
 //! The workspace `.ferret` is hidden by a read-only empty mount, except that an existing `.ferret/uploads` folder
 //! is bound read-only inside it (`docs/UPLOADS.md`). `/tmp`, `/var/tmp` and `/run` are private mounts. Credential/unreadable directories are empty
-//! mounts, files are replaced by `/dev/null`. Socket creation and connection syscalls are denied by
-//! seccomp in addition to isolated network namespaces, including filesystem Unix sockets. The filter
-//! is a harness-owned file outside session temp, opened on fd 3 before entering bubblewrap. Only
-//! x86_64 and aarch64 Linux are supported; unknown architectures fail closed. Seccomp checks the
-//! syscall architecture (and x86 x32 bit) before allowing anything. Commands inherit no host proxy.
-//! This provides command deny-all networking, not a bridge for proxied shell networking. In-process
-//! tools use their own configured network policy and are not in this process sandbox.
+//! mounts, files are replaced by `/dev/null`.
+//!
+//! Networking:
+//! - In deny-all / offline mode (`offline: true` or no allowed loopback ports), socket creation and
+//!   connection syscalls are denied by seccomp in addition to isolated network namespaces (`--unshare-all`),
+//!   including filesystem Unix sockets.
+//! - When explicit loopback ports (including the session's `ferret-net` egress proxy port) are configured
+//!   and `offline` is false, a host-side Unix-socket relay ([`super::relay::Relay`]) crosses the isolated
+//!   network namespace via a private bind-mounted `/run/ferret-relay` directory (`out-<port>.sock`), and
+//!   the confined helper `/run/ferret-helper __ferret-sandbox bwrap-relay` binds `127.0.0.1:<port>` inside
+//!   the namespace. The relay-mode seccomp filter still blocks all kernel-escape syscalls and non-TCP IP
+//!   sockets, while `--unshare-all` guarantees zero external routes.
+//!
+//! All seccomp filters are harness-owned files outside session temp, opened on fd 3 before entering
+//! bubblewrap. Only x86_64 and aarch64 Linux are supported; unknown architectures fail closed.
 //! Bind sources are open harness descriptors, resolved through the original host proc mount; source
 //! aliases or replaced temp ancestors cannot broaden writable contents. The trusted launcher opens
 //! them before namespace entry; bwrap uses inherited /proc/self/fd sources. A trusted confined
-//! launcher closes them before
-//! target execution (tested, since old-mount descriptors must never reach a read-only target). A missing protected path in
-//! a writable root is refused unless an existing read-only ancestor covers it. Native CI requires
-//! bubblewrap; absence or namespace failures are failures, not skipped qualification.
+//! launcher closes them before target execution (tested, since old-mount descriptors must never reach
+//! a read-only target). A missing protected path in a writable root is refused unless an existing
+//! read-only ancestor covers it. Native CI requires bubblewrap; absence or namespace failures are
+//! failures, not skipped qualification.
 
+#[cfg(any(target_os = "linux", test))]
+use super::landlock::BpfArch;
+use super::landlock;
 use super::{invalid, under, Sandbox};
 use ferret_core::config::SandboxCfg;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+
+pub(super) const RELAY_MOUNT: &str = "/run/ferret-relay";
+pub(super) const HELPER_MOUNT: &str = "/run/ferret-helper";
 
 #[derive(Clone, Debug)]
 pub(super) struct PinnedPath {
@@ -110,13 +126,32 @@ fn source(sb: &Sandbox, path: &Path) -> Option<String> {
         .map(|fd| format!("/proc/self/fd/{fd}"))
 }
 
+pub(super) fn pin_one(out: &mut Vec<PinnedPath>, path: &Path) -> io::Result<()> {
+    use std::os::fd::AsFd;
+    use std::os::unix::fs::OpenOptionsExt;
+    if out.iter().any(|p| p.path == path) {
+        return Ok(());
+    }
+    let file = std::fs::OpenOptions::new().read(true).custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK).open(path)?;
+    let real = crate::files::real_path(file.as_fd())?;
+    if real != path {
+        return Err(invalid(format!(
+            "Bubblewrap bind source {} changed while its descriptor was opened (now {}). Stop concurrent filesystem changes and retry.",
+            path.display(),
+            real.display()
+        )));
+    }
+    out.push(PinnedPath { path: path.to_path_buf(), file: Arc::new(file) });
+    Ok(())
+}
+
 pub(super) fn preflight(cfg: &SandboxCfg, exec: &Path, linux: bool) -> Result<(), String> {
     use std::os::unix::fs::PermissionsExt;
     if !linux {
         return Err("[sandbox] mode = \"bubblewrap\" requires Linux. Use seatbelt on macOS or explicitly choose unconfined mode = \"none\".".to_string());
     }
-    if !cfg.loopback_ports.is_empty() || cfg.loopback_all || !cfg.unix_sockets.is_empty() {
-        return Err("Bubblewrap supports deny-all command networking only. Remove loopback_ports, loopback_all and unix_sockets; no host proxy bridge is implemented.".to_string());
+    if cfg.loopback_all || !cfg.unix_sockets.is_empty() {
+        return Err("Bubblewrap supports explicit loopback_ports and the session egress proxy via its loopback relay, not loopback_all or unix_sockets. Remove loopback_all and unix_sockets, or use [sandbox] mode = \"landlock\" (Linux kernel 6.7+ with Landlock ABI 4+ and seccomp_unotify).".to_string());
     }
     if !exec.metadata().is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0) {
         return Err(format!(
@@ -214,6 +249,31 @@ fn filter_for_arch(arch: SeccompArch) -> Vec<u8> {
     bytes
 }
 
+#[cfg(any(target_os = "linux", test))]
+fn filter_relay_for_arch(arch: SeccompArch) -> Vec<u8> {
+    let bpf_arch = match arch {
+        SeccompArch::X86_64 => BpfArch::X86_64,
+        SeccompArch::Aarch64 => BpfArch::Aarch64,
+    };
+    let insns = landlock::socket_program(bpf_arch);
+    let mut bytes = Vec::with_capacity(insns.len() * 8);
+    for insn in insns {
+        bytes.extend_from_slice(&insn.code.to_ne_bytes());
+        bytes.extend([insn.jt, insn.jf]);
+        bytes.extend_from_slice(&insn.k.to_ne_bytes());
+    }
+    bytes
+}
+
+#[cfg(target_os = "linux")]
+pub(super) fn filter_for_current_arch() -> Vec<u8> {
+    if cfg!(target_arch = "x86_64") {
+        filter_for_arch(SeccompArch::X86_64)
+    } else {
+        filter_for_arch(SeccompArch::Aarch64)
+    }
+}
+
 #[cfg(target_os = "linux")]
 fn filter() -> io::Result<Vec<u8>> {
     if cfg!(target_arch = "x86_64") {
@@ -227,6 +287,47 @@ fn filter() -> io::Result<Vec<u8>> {
     }
 }
 
+#[cfg(target_os = "linux")]
+fn filter_relay() -> io::Result<Vec<u8>> {
+    if cfg!(target_arch = "x86_64") {
+        Ok(filter_relay_for_arch(SeccompArch::X86_64))
+    } else if cfg!(target_arch = "aarch64") {
+        Ok(filter_relay_for_arch(SeccompArch::Aarch64))
+    } else {
+        Err(invalid(
+            "Bubblewrap seccomp supports x86_64 and aarch64 Linux only. Use a supported host.".to_string(),
+        ))
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn write_filter_atomic(home: &Path, filename: &str, bytes: &[u8]) -> io::Result<PathBuf> {
+    use std::io::Write;
+    use std::os::unix::fs::OpenOptionsExt;
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let dir = home.join("sandbox");
+    ferret_core::config::ensure_private_dir(&dir)?;
+    let path = dir.join(filename);
+    // The path lies in protected Ferret home, not model-writable session temp. Rewrite atomically
+    // so concurrent session construction never exposes a partial program.
+    let tmp = dir.join(format!(
+        ".network-{}-{}.bpf",
+        std::process::id(),
+        NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+    ));
+    let mut file = std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&tmp)?;
+    let result = (|| {
+        file.write_all(bytes)?;
+        file.sync_all()?;
+        std::fs::rename(&tmp, &path)
+    })();
+    if result.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    result?;
+    Ok(path)
+}
+
 pub(super) fn prepare(home: &Path) -> io::Result<PathBuf> {
     #[cfg(not(target_os = "linux"))]
     {
@@ -235,31 +336,21 @@ pub(super) fn prepare(home: &Path) -> io::Result<PathBuf> {
     }
     #[cfg(target_os = "linux")]
     {
-        use std::io::Write;
-        use std::os::unix::fs::OpenOptionsExt;
-        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         let bytes = filter()?;
-        let dir = home.join("sandbox");
-        ferret_core::config::ensure_private_dir(&dir)?;
-        let path = dir.join(format!("network-deny-v2-{}.bpf", std::env::consts::ARCH));
-        // The path lies in protected Ferret home, not model-writable session temp. Rewrite atomically
-        // so concurrent session construction never exposes a partial program.
-        let tmp = dir.join(format!(
-            ".network-{}-{}.bpf",
-            std::process::id(),
-            NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
-        ));
-        let mut file = std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&tmp)?;
-        let result = (|| {
-            file.write_all(&bytes)?;
-            file.sync_all()?;
-            std::fs::rename(&tmp, &path)
-        })();
-        if result.is_err() {
-            let _ = std::fs::remove_file(&tmp);
-        }
-        result?;
-        Ok(path)
+        write_filter_atomic(home, &format!("network-deny-v2-{}.bpf", std::env::consts::ARCH), &bytes)
+    }
+}
+
+pub(super) fn prepare_relay(home: &Path) -> io::Result<PathBuf> {
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = home;
+        Err(invalid("Bubblewrap requires Linux. Use seatbelt on macOS.".to_string()))
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let bytes = filter_relay()?;
+        write_filter_atomic(home, &format!("network-relay-v1-{}.bpf", std::env::consts::ARCH), &bytes)
     }
 }
 
@@ -290,7 +381,16 @@ fn command_with(sb: &Sandbox, script: &str, new_session: bool) -> (String, Vec<S
         launcher,
         "ferret-bwrap".to_string(),
     ];
-    args.push(sb.linux_filter.as_ref().map(|p| p.display().to_string()).unwrap_or_default());
+    let use_relay = !sb.offline
+        && sb.linux_relay.is_some()
+        && sb.linux_relay_filter.is_some()
+        && sb.helper_exe.is_some();
+    let filter_path = if use_relay {
+        sb.linux_relay_filter.as_ref()
+    } else {
+        sb.linux_filter.as_ref()
+    };
+    args.push(filter_path.map(|p| p.display().to_string()).unwrap_or_default());
     for pin in &sb.linux_pins {
         args.push(format!("/proc/{}/fd/{}", std::process::id(), pin.file.as_raw_fd()));
     }
@@ -299,15 +399,35 @@ fn command_with(sb: &Sandbox, script: &str, new_session: bool) -> (String, Vec<S
         args.push("--new-session".to_string());
     }
     args.extend(
+        ["--unshare-all", "--unshare-user", "--disable-userns", "--cap-drop", "ALL"]
+            .into_iter()
+            .map(str::to_string),
+    );
+    if sb.strict_reads {
+        args.extend(["--tmpfs".to_string(), "/".to_string()]);
+        for sys in landlock::LINUX_STRICT_READ_SYSTEM {
+            let p = Path::new(sys);
+            match std::fs::symlink_metadata(p) {
+                Ok(meta) if meta.file_type().is_symlink() => {
+                    if let Ok(target) = std::fs::read_link(p) {
+                        args.extend(["--symlink".to_string(), target.display().to_string(), (*sys).to_string()]);
+                    }
+                }
+                Ok(_) => {
+                    args.extend(["--ro-bind".to_string(), (*sys).to_string(), (*sys).to_string()]);
+                }
+                Err(_) => {}
+            }
+        }
+        for extra in &sb.extra_readable {
+            let p = extra.display().to_string();
+            args.extend(["--ro-bind-try".to_string(), p.clone(), p]);
+        }
+    } else {
+        args.extend(["--ro-bind".to_string(), "/".to_string(), "/".to_string()]);
+    }
+    args.extend(
         [
-            "--unshare-all",
-            "--unshare-user",
-            "--disable-userns",
-            "--cap-drop",
-            "ALL",
-            "--ro-bind",
-            "/",
-            "/",
             "--proc",
             "/proc",
             "--dev",
@@ -324,6 +444,16 @@ fn command_with(sb: &Sandbox, script: &str, new_session: bool) -> (String, Vec<S
         .into_iter()
         .map(str::to_string),
     );
+    if use_relay {
+        if let (Some(relay), Some(helper)) = (sb.linux_relay.as_ref(), sb.helper_exe.as_ref()) {
+            if let Some(src) = source(sb, relay.dir()) {
+                args.extend(["--bind".to_string(), src, RELAY_MOUNT.to_string()]);
+            }
+            if let Some(src) = source(sb, helper) {
+                args.extend(["--ro-bind".to_string(), src, HELPER_MOUNT.to_string()]);
+            }
+        }
+    }
     // Hide the whole original home before restoring scoped roots. This also hides credential stores
     // created after launch, rather than relying on a mount for every currently-existing secret file.
     let hidden_home = sb.home.as_ref().filter(|_| !sb.credentials.is_empty());
@@ -443,6 +573,9 @@ fn command_with(sb: &Sandbox, script: &str, new_session: bool) -> (String, Vec<S
     for path in hidden_home.into_iter().chain(std::iter::once(&sb.ferret_home)) {
         args.extend(["--remount-ro".to_string(), path.display().to_string()]);
     }
+    if sb.strict_reads {
+        args.extend(["--remount-ro".to_string(), "/".to_string()]);
+    }
     let mut close_sources = "exec 3<&-; ".to_string();
     for (i, _) in sb.linux_pins.iter().enumerate() {
         let Some(fd) = i.checked_add(10) else {
@@ -450,7 +583,13 @@ fn command_with(sb: &Sandbox, script: &str, new_session: bool) -> (String, Vec<S
         };
         close_sources.push_str(&format!("exec {fd}<&-; "));
     }
-    close_sources.push_str("exec /bin/bash -c \"$1\" \"${@:2}\"");
+    if use_relay {
+        close_sources.push_str(&format!(
+            "exec {HELPER_MOUNT} __ferret-sandbox bwrap-relay --dir {RELAY_MOUNT} -- /bin/bash -c \"$1\" \"${{@:2}}\""
+        ));
+    } else {
+        close_sources.push_str("exec /bin/bash -c \"$1\" \"${@:2}\"");
+    }
     args.extend([
         "--chdir".to_string(),
         sb.workspace.display().to_string(),
@@ -473,18 +612,66 @@ mod tests {
     use ferret_core::config::SandboxMode;
 
     #[test]
-    fn preflight_refuses_missing_launcher_wrong_platform_and_network_exceptions() {
+    fn preflight_refuses_missing_launcher_wrong_platform_and_unsupported_network_exceptions() {
         let cfg = SandboxCfg { mode: SandboxMode::Bubblewrap, ..SandboxCfg::default() };
         assert!(preflight(&cfg, Path::new("/bin/sh"), false).is_err());
         assert!(preflight(&cfg, Path::new("/does/not/exist/bwrap"), true).is_err());
         for cfg in [
             SandboxCfg { loopback_all: true, ..cfg.clone() },
-            SandboxCfg { loopback_ports: vec![443], ..cfg.clone() },
             SandboxCfg { unix_sockets: vec!["/run/docker.sock".into()], ..cfg.clone() },
         ] {
             assert!(preflight(&cfg, Path::new("/bin/sh"), true).is_err());
         }
+        // Explicit loopback_ports are now supported through the Bubblewrap loopback relay.
+        assert!(preflight(&SandboxCfg { loopback_ports: vec![8080], ..cfg.clone() }, Path::new("/bin/sh"), true).is_ok());
         assert!(preflight(&cfg, Path::new("/bin/sh"), true).is_ok());
+    }
+
+    #[test]
+    fn relay_mode_command_mounts_relay_and_helper_and_uses_relay_seccomp_filter() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let (ws, tmp, home) = (root.join("ws"), root.join("tmp"), root.join("home"));
+        for p in [&ws, &tmp, &home, &ws.join(".ferret")] {
+            std::fs::create_dir_all(p).unwrap();
+        }
+        let helper = root.join("ferret-helper");
+        std::fs::write(&helper, b"stub").unwrap();
+        let cfg = SandboxCfg { protect_credentials: false, ..SandboxCfg::default() };
+        let mut sb = Sandbox::with_home(&cfg, &ws, &tmp, &home, Some(18080), None).unwrap();
+        let relay = Arc::new(super::super::relay::Relay::start(&home, &[18080], None).unwrap());
+        sb.mode = SandboxMode::Bubblewrap;
+        sb.linux_filter = Some(home.join("sandbox/deny.bpf"));
+        sb.linux_relay_filter = Some(home.join("sandbox/relay.bpf"));
+        sb.helper_exe = Some(helper.clone());
+        let mut pins =
+            pin(&sb.writable, &sb.protected, &sb.unreadable, &sb.credentials, &sb.git_dirs, &sb.holders()).unwrap();
+        pin_one(&mut pins, relay.dir()).unwrap();
+        pin_one(&mut pins, &helper).unwrap();
+        sb.linux_pins = pins;
+        sb.linux_relay = Some(relay);
+
+        let (_, args) = command(&sb, "curl -I http://127.0.0.1:18080");
+        assert!(args.iter().any(|a| a == &home.join("sandbox/relay.bpf").display().to_string()), "{args:?}");
+        assert!(args.windows(3).any(|w| w[0] == "--bind" && w[1].starts_with("/proc/") && w[2] == RELAY_MOUNT));
+        assert!(args.windows(3).any(|w| w[0] == "--ro-bind" && w[1].starts_with("/proc/") && w[2] == HELPER_MOUNT));
+        assert!(args.iter().any(|a| a.contains("bwrap-relay --dir /run/ferret-relay")), "{args:?}");
+
+        // Offline derivation drops the relay and switches back to the strict deny-all filter.
+        let offline = sb.offline().unwrap();
+        let (_, off_args) = command(&offline, "true");
+        assert!(off_args.iter().any(|a| a == &home.join("sandbox/deny.bpf").display().to_string()), "{off_args:?}");
+        assert!(!off_args.iter().any(|a| a == RELAY_MOUNT), "{off_args:?}");
+        assert!(!off_args.iter().any(|a| a.contains("bwrap-relay")), "{off_args:?}");
+    }
+
+    #[test]
+    fn relay_seccomp_filter_bytes_are_valid_on_x86_64_and_aarch64() {
+        for arch in [SeccompArch::X86_64, SeccompArch::Aarch64] {
+            let bytes = filter_relay_for_arch(arch);
+            assert!(!bytes.is_empty());
+            assert_eq!(bytes.len() % 8, 0);
+        }
     }
 
     #[test]

@@ -86,18 +86,24 @@ speculate = true
 # tuned on) or "ferret". Calls in either shape, and in Codex/Gemini/OpenHands/Cline shapes, run either way.
 # See docs/TOOL-SHAPES.md.
 dialect = "trained"
+# CLI backend for bin_decompile and bin_xrefs: "auto" (prefer zword from https://zword.to, fall back to
+# rizin), "zword", or "rizin".
+binary_backend = "auto"
 
 [sandbox]
-# Default when omitted: "seatbelt" on macOS, "bubblewrap" on Linux (deny-all command networking only).
-# Set "none" only to run commands explicitly unconfined (refused when [box] enabled = true).
+# Default when omitted: "seatbelt" on macOS, "bubblewrap" on Linux.
+# Supported modes: "seatbelt" (macOS), "bubblewrap" (Linux, with loopback proxy relay),
+# "landlock" (Linux kernel 6.7+ Landlock ABI 4+ with seccomp_unotify, zero userns), or "none" (refused when [box] enabled = true).
 # mode = "seatbelt"
+strict_reads = false       # true: default-deny filesystem reads (allow only system/toolchain paths, workspace, $TMPDIR, and extra_readable; credentials and ~/.ferret remain denied)
+# extra_readable = ["~/.cargo/bin", "~/.rustup"]  # extra paths commands and file tools may read when strict_reads = true
 protect_credentials = true # ~/.ssh, ~/.aws, ~/.gnupg, keychains, browser profiles ... are unreadable and unwritable to commands and file tools; false turns this off
 # unreadable_paths = ["~/private"]       # more paths commands and file tools cannot read or write ("~" is expanded)
 # extra_writable = ["/path/to/scratch"]  # more directories commands may write to (absolute)
 # protected_paths = ["secrets"]          # never writable, even inside the workspace (absolute, or relative to it)
-# loopback_ports = [5432]                # loopback TCP ports commands may connect to directly
-loopback_all = false       # true lets commands connect to any loopback port
-# unix_sockets = ["/var/run/docker.sock"]  # unix sockets commands may connect to
+# loopback_ports = [5432]                # loopback TCP ports commands may connect to directly (supported in seatbelt, bubblewrap relay, and landlock)
+loopback_all = false       # true lets commands connect to any loopback port (seatbelt and landlock; refused by bubblewrap)
+# unix_sockets = ["/var/run/docker.sock"]  # unix sockets commands may connect to (seatbelt and landlock; refused by bubblewrap)
 # env_pass = ["MY_TOKEN"]  # environment variables passed to commands although their names look like secrets
 
 [network]
