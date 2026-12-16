@@ -468,7 +468,7 @@ pub fn quote_items() -> Value {
             "handle": { "type": "string", "description": "The stored output, for example out:7f3a9c1e." },
             "start": { "type": "integer", "description": "First line of the quote in that output (optional when `text` is unique)." },
             "end": { "type": "integer", "description": "Last line of the quote in that output (optional when `text` is unique)." },
-            "text": { "type": "string", "description": "Leave out to quote lines start-end whole, as stored (at most 40 lines; needs exact start/end). Or the text copied exactly from the output." }
+            "text": { "type": "string", "description": "Copy exact output text here (not in `quote`). For a long line use a unique fragment. Omit only with start and end for whole lines (max 40 lines and 4000 characters total)." }
         },
         "required": ["handle"],
         "additionalProperties": false
@@ -1736,7 +1736,7 @@ impl Tool for Finish {
     fn spec(&self) -> ToolSpec {
         spec(
             "finish",
-            "Deliver the result and end the work. This is the only way a result is delivered. `answer` is the result, written for someone who has not seen your work. `quotes` are the lines of stored output that support it. Name them by handle and line numbers and the harness takes their text from the stored output: do this when you have the numbers from `read` or `grep`. Otherwise add `text`, copied exactly (line numbers optional when unique); it is checked against the stored output and refused if it does not match. Pass `status` (`met` or `unreachable`) to conclude the goal inline when not yet concluded. `not_established` says what you could not determine or did not check. If the harness refuses the call, it says what is still open; deal with that and call finish again.",
+            "Deliver the result and end the work. Write `answer` for someone who has not seen your work. Cite existing evidence IDs (e1) in `evidence`; cite stored output in `quotes` using an out:… handle and exact `text` or line numbers. A lead can conclude an open goal inline with `status`. If refused, retry only after addressing the reason. Missing operator-owned configuration is a blocker, not evidence that the goal is impossible.",
             ToolClass::Terminal,
             &[
                 req("answer", "string", "The result: what was done or found, and how it was confirmed."),
@@ -1752,7 +1752,7 @@ impl Tool for Finish {
                 opt(
                     "status",
                     "string",
-                    "Optional goal conclusion (`met` or `unreachable`) to record automatically before finishing.",
+                    "Lead only: conclude an open goal before delivery. Omit if already concluded. Use only a listed status.",
                 )
                 .one_of(&["met", "unreachable"]),
             ],
@@ -1829,11 +1829,14 @@ impl Tool for Conclude {
     fn spec(&self) -> ToolSpec {
         spec(
             "conclude",
-            "Record whether the mission's goal is met. This is what makes `finish` available: a finish is refused until the goal is concluded. Use `met` once a run of the target shows the goal achieved; use `unreachable` only once you have established that the goal cannot be met as stated: every plan step closed (done or dropped), every route tried, with execution evidence for it. Cite evidence records (ids from `evidence`) that are attested and show a run; reading source, a dependency scan, a decompilation or a CVE lookup alone is refused. Not being there yet is neither: keep working. After concluding, call `finish` with the result; a verifier checks it.",
+            "Lead only: record a goal conclusion without delivering the result. Alternatively pass `status` directly to `finish`. Cite attested evidence IDs including a run of the target; reading source or citing static analysis alone is insufficient. A temporary blocker is not a conclusion. After concluding, deliver the result with `finish`.",
             ToolClass::State,
             &[
-                req("status", "string", "met: the goal is achieved. unreachable: it cannot be met as stated.")
-                    .one_of(&["met", "unreachable"]),
+                req("status", "string", if self.0.role.solvable {
+                    "Only met is allowed: a run demonstrates that the goal is achieved."
+                } else {
+                    "met: a run demonstrates success. unreachable: execution evidence establishes impossibility, all steps closed and all routes tried."
+                }).one_of(&["met", "unreachable"]),
                 req("note", "string", "What the evidence shows about the goal."),
                 req(
                     "evidence",
@@ -2279,7 +2282,7 @@ impl Tool for ReportBlocker {
     fn spec(&self) -> ToolSpec {
         spec(
             "report_blocker",
-            "Report that the work cannot continue because of something outside your control, and end. Use it only after you have tried what is within your reach: say in `tried` what you tried and what happened. Running low on patience, a long task, or an error you have not yet investigated are not blockers.",
+            "End work when an external dependency prevents further progress. For missing operator-owned verification configuration use class `environment`, cite the refusal in `tried` and name the required operator action in `needs`. Do not use this for a correctable tool error or a long task.",
             ToolClass::Terminal,
             &[
                 req("class", "string", "The kind of blocker.").one_of(&[

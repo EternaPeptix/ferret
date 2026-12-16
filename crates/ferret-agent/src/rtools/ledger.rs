@@ -87,7 +87,7 @@
 //!   nowhere else: `Recorded from {handle}, lines {start}-{end}, as stored:`, each line of the text as
 //!   `| {line}`, and `If these are not the lines you meant, attach the right ones.` A quote given with
 //!   its text is not played back: the model wrote it.
-//! - `ledger`: `ToolOutput::ok("ledger", Body::Raw(state.render_markdown().into_bytes()))`.
+//! - `ledger`: full markdown by default; an exact claim or evidence `id` returns just that record as JSON.
 //!
 //! The id in each outcome is read from the returned state (the last item of the kind).
 //!
@@ -233,12 +233,12 @@ impl Tool for Plan {
     fn spec(&self) -> ToolSpec {
         spec(
             "plan",
-            "Set the plan for the mission: an ordered list of steps, each one concrete enough to be checked off. This replaces the current plan, unless the step texts are the same as the current plan's (then the plan is kept and only the statuses you give are applied) or begin with all of them (then the new ones are added at the end). To update steps, send items with `id` and `status` only (for example {id: p2, status: completed, note: ...}); the other steps stay as they are. Marking a step completed needs `note` (what showed that it is done) or `evidence` ids; cancelled needs `note` (why).",
+            "Update statuses by ID or set the full plan. For a status change send only the changed steps, e.g. {\"steps\":[{\"id\":\"p2\",\"status\":\"doing\"}]}. Do not mix ID updates with step text. Sending text can replace the plan; to append, repeat the current steps unchanged before the new ones. For done include a note or evidence IDs; for dropped explain why in a note.",
             ToolClass::State,
             &[req(
                 "steps",
                 "array",
-                "The steps, in order. Plain strings or {step|text|content, status?, note?, evidence?} objects, one sentence each; or {id, status, note?, evidence?} objects to update steps by id. `status` is pending, in_progress, completed or cancelled. `note` and `evidence` (ids such as e1) go with completed or cancelled.",
+                "Full plan: strings or {text, status?, note?, evidence?}. Updates: {id, status, note?, evidence?}. Status: todo, doing, done or dropped. Evidence is an array of IDs such as e1.",
             )
             .with("items", json!({"anyOf": [{"type": "string"}, {"type": "object"}]}))],
         )
@@ -435,7 +435,7 @@ impl Tool for Step {
         let (outcome, op) = match (str_arg(args, "id"), str_arg(args, "status"), str_arg(args, "text")) {
             (None, None, Some(text)) => ("step added".to_string(), LedgerOp::PlanAdd { text: text.trim().to_string() }),
             (Some(id), Some(status), _) => {
-                let Some(parsed) = parse_enum::<StepStatus>(status) else {
+                let Some(parsed) = plan_status(status) else {
                     return ToolOutput::error("`status` must be one of todo, doing, done, dropped.");
                 };
                 let evidence = args
@@ -444,7 +444,7 @@ impl Tool for Step {
                     .map(|a| a.iter().filter_map(Value::as_str).map(str::to_string).collect())
                     .unwrap_or_default();
                 (
-                    format!("step {id} {status}"),
+                    format!("step {id} {}", status_word(parsed)),
                     LedgerOp::PlanUpdate {
                         id: id.to_string(),
                         status: parsed,
@@ -552,7 +552,7 @@ impl Tool for Claim {
     fn spec(&self) -> ToolSpec {
         spec(
             "claim",
-            "State something you intend to establish as fact (a finding, a root cause, 'the fix works') with `text`; you may attach evidence and set its status in the same call by passing `handle` (with `quote` or `start`/`end`) and optional `status`/`note`, otherwise it stays open until you call `evidence` and then `claim` again. To attach evidence, copy the exact text from an output you were shown into `quote`; line numbers are not needed. Settle an existing claim with `id` and `status` (`supported` needs evidence attached; `refuted` and `withdrawn` need `note`). Returns the claim's id.",
+            "Create or settle a claim. New: give `text` and get a claim ID (c1). Optionally attach an out:… `handle` with an exact `quote` (line numbers are not needed for unique text) or whole lines (`start` and `end`, max 40 lines and 4000 characters). Without `status` the claim stays open. Existing: give `id` and `status`, not `text` or `handle`. To add proof to an existing claim, call `evidence` first. `supported` needs supporting evidence; `refuted` and `withdrawn` need a `note`.",
             ToolClass::State,
             &[
                 opt("text", "string", "The claim, as one checkable statement (a new claim)."),
@@ -561,7 +561,7 @@ impl Tool for Claim {
                 opt("start", "integer", "First line of the quote in that output; only when the quote appears more than once (or with `end` and no `quote`).").min(1),
                 opt("end", "integer", "Last line of the quote in that output; only when the quote appears more than once (or with `start` and no `quote`).").min(1),
                 opt("quote", "string", "The exact text, copied from an output you were shown; line numbers are not needed. Leave out to take lines start-end whole, as stored."),
-                opt("status", "string", "Optional status to set immediately after attaching evidence.").one_of(&["supported", "refuted", "withdrawn"]),
+                opt("status", "string", "Required with `id`; optional with `text`.").one_of(&["supported", "refuted", "withdrawn"]),
                 opt("note", "string", "One sentence explaining what the evidence shows, or why the claim is refuted/withdrawn."),
                 opt("assets", "array", "Optional: the assets (ids or locators of the security state) a new claim is about. The hosts of host, service and endpoint assets are the hosts the claim names.").items("string"),
                 opt("branches_from", "array", "Optional: prior claim or dead-end IDs (for example c1, x2) this new line of attack branches from.").items("string"),
@@ -592,7 +592,7 @@ impl Tool for Claim {
                     .find(|k| args.get(*k).is_some_and(|v| !v.is_null() && v.as_str() != Some("")))
                 {
                     return ToolOutput::error(format!(
-                        "`claim` with `id` only settles a claim, so `{key}` is not accepted with it. To change what a claim says, record a new claim and withdraw this one.",
+                        "`claim` with `id` only settles a claim, so `{key}` is not accepted with it. Attach proof with `evidence` using the existing ID as `claim`, then call `claim` with `id` and `status`.",
                     ));
                 }
                 return ClaimUpdate(shared.clone()).run(ctx, args).await;
@@ -885,7 +885,7 @@ impl Tool for Evidence {
     fn spec(&self) -> ToolSpec {
         spec(
             "evidence",
-            "Attach evidence to a claim from the output of a command you ran or a file you read. Copy the exact text from an output you were shown into `quote`; line numbers are not needed. Quote whole lines, or at least 8 non-space characters of a line. The harness finds the text and records the line or lines it is on; differences in spacing are forgiven when the text is found in one place. If the text occurs more than once, the call is refused with every place listed, and you add `start` to say which. `handle` is the out:… id shown in the header of that result. Only when you want whole lines as stored, leave `quote` out and give `handle`, `start` and `end`; the harness takes those lines (at most 40) and shows you what it recorded.",
+            "Attach stored output (out:…) to an existing claim (c1). Returns an evidence ID (e1); does not settle the claim. Prefer `quote`: copy a whole line or at least 8 non-space characters exactly; line numbers are not needed for unique text. Add `start` for repeated text. Alternatively omit `quote` and give `start` and `end` for whole lines (max 40 lines and 4000 characters total). For a long single line, quote a unique fragment.",
             ToolClass::State,
             &[
                 req("claim", "string", "The claim this bears on, for example c1."),
@@ -977,16 +977,39 @@ impl Tool for Ledger {
     fn spec(&self) -> ToolSpec {
         spec(
             "ledger",
-            "Show the complete mission ledger: goal, constraints, plan, claims with their evidence, decisions, dead ends, open obligations and questions.",
+            "Look up a claim (c1) or evidence (e1) by exact `id`. A claim lists evidence IDs; evidence links back to its claim and stored output. Omit `id` for the full mission ledger including goal, plan, decisions, dead ends, obligations and questions.",
             ToolClass::Read,
-            &[],
+            &[opt("id", "string", "One claim or evidence ID, e.g. c1 or e1. Not an out:… handle.")],
         )
     }
-    async fn run(&self, _ctx: &ToolCtx, _args: &Map<String, Value>) -> ToolOutput {
-        match self.0.ledger() {
-            Ok(state) => ToolOutput::ok("ledger", Body::Raw(state.render_markdown().into_bytes())),
-            Err(text) => ToolOutput::error(text),
-        }
+    async fn run(&self, _ctx: &ToolCtx, args: &Map<String, Value>) -> ToolOutput {
+        let state = match self.0.ledger() {
+            Ok(state) => state,
+            Err(text) => return ToolOutput::error(text),
+        };
+        let Some(id) = str_arg(args, "id").map(str::trim) else {
+            return ToolOutput::ok("ledger", Body::Raw(state.render_markdown().into_bytes()));
+        };
+        let record = if let Some(c) = state.claims.iter().find(|c| c.id == id) {
+            json!(c)
+        } else if let Some(e) = state.evidence.iter().find(|e| e.id == id) {
+            let mut record = json!(e);
+            if let Value::Object(fields) = &mut record {
+                fields.remove("blob");
+                if let Some(blob) = &e.input.blob {
+                    fields.insert("handle".into(), json!(format!("out:{blob}")));
+                }
+                fields.insert("grade".into(), json!(e.input.grade_or_kind()));
+            }
+            record
+        } else if id.starts_with("out:") {
+            return ToolOutput::error(self.0.output_handle_hint());
+        } else {
+            return ToolOutput::error(
+                "No matching claim or evidence. Call `ledger` without `id` to see the recorded IDs.",
+            );
+        };
+        ToolOutput::ok("ledger record", Body::Raw(record.to_string().into_bytes()))
     }
 }
 
@@ -1021,6 +1044,16 @@ mod tests {
                 _ => None,
             })
             .collect()
+    }
+
+    #[tokio::test]
+    async fn step_accepts_the_same_status_aliases_as_plan() {
+        let r = rig("lead", false, true);
+        ok(&r, "plan", json!({"steps":["first"]})).await;
+        ok(&r, "step", json!({"id":"p1","status":"in_progress"})).await;
+        assert_eq!(r.shared.ledger().unwrap().plan[0].status, ferret_core::ledger::StepStatus::Doing);
+        let hint = refused(&r, "ledger", json!({"id":"out:12345678"})).await;
+        assert!(hint.contains("file path to `read`"), "{hint}");
     }
 
     #[tokio::test]

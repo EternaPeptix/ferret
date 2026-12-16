@@ -618,7 +618,7 @@ impl Tool for Grep {
             ToolClass::Nav,
             &[
                 params::req("pattern", "string", "Regular expression (Rust/RE2 syntax), matched against single lines."),
-                params::opt("path", "string", "File or directory to search (default: the workspace)."),
+                params::opt("path", "string", "File or directory (default: workspace), or an out:… handle to search a stored result without rerunning the command."),
                 params::opt("glob", "string", "Only search files matching this glob, e.g. `*.ts`."),
                 params::opt("context", "integer", "Lines of context to show before and after each match (default 0).").min(0),
                 params::opt("ignore_case", "boolean", "Match case-insensitively (default false)."),

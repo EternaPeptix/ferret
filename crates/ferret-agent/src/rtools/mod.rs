@@ -481,6 +481,20 @@ pub struct Shared {
 }
 
 impl Shared {
+    fn offers(&self, name: &str) -> bool {
+        self.role.tools.iter().any(|t| t == name) && !self.role.hidden_tools.iter().any(|t| t == name)
+    }
+
+    fn output_handle_hint(&self) -> &'static str {
+        if self.offers("read") {
+            "That is a stored output handle. Pass it as the file path to `read`."
+        } else if self.offers("out_read") {
+            "That is a stored output handle. Pass it as `handle` to `out_read`."
+        } else {
+            "That is a stored output handle, not a record ID."
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub fn new(
         session: SessionId,

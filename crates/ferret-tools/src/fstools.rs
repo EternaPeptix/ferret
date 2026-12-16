@@ -845,12 +845,12 @@ impl Tool for Read {
     fn spec(&self) -> ToolSpec {
         params::spec(
             "read",
-            "Read a text file. Lines are returned numbered as `N<TAB>text`. Without `start`/`end` you get the file from line 1, up to the number of lines one call returns; the result header says which lines you were shown and how many the file has, so you know whether there is more to read.",
+            "Read a text file or revisit stored output. Lines are numbered `N<TAB>text`; omit that prefix when copying text. To continue a truncated result, use its original out:… handle as `path` instead of rerunning the command.",
             ToolClass::Read,
             &[
-                params::req("path", "string", "Path of the file (absolute, or relative to the workspace)."),
+                params::req("path", "string", "File path (absolute or workspace-relative) or stored output handle (out:…)."),
                 params::opt("start", "integer", "First line to show (default 1).").min(1),
-                params::opt("end", "integer", "Last line to show."),
+                params::opt("end", "integer", "Last line to show (inclusive, not a count)."),
             ],
         )
     }

@@ -300,6 +300,22 @@ pub fn normalize_for_tool(tool: &str, value: &mut Value) -> Vec<String> {
         }
         "plan" | "step" => {
             alias_key(map, "id", &["step_id"], &mut notes);
+            // Older plan prompts used these names. Normalize before step's enum check.
+            if tool == "step" {
+                if let Some(Value::String(status)) = map.get_mut("status") {
+                    let canonical = match status.as_str() {
+                        "pending" => Some("todo"),
+                        "in_progress" => Some("doing"),
+                        "completed" => Some("done"),
+                        "cancelled" => Some("dropped"),
+                        _ => None,
+                    };
+                    if let Some(word) = canonical {
+                        notes.push(format!("mapped step status `{status}` to `{word}`"));
+                        *status = word.into();
+                    }
+                }
+            }
         }
         "security_record" if is_absent_or_null(map, "operation") && !is_absent_or_null(map, "action") => {
             if map.get("operation").is_some_and(Value::is_null) {

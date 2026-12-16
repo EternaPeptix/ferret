@@ -1490,7 +1490,7 @@ impl Tool for SecurityQuery {
     fn spec(&self) -> ToolSpec {
         spec("security_query", "Read durable security state: the typed records, coverage provenance, structured findings, dead ends with lineage, stale ruled-out controls, routes to revisit, and ID resolution. It is a read; nothing it returns is a conclusion drawn by the harness.", ToolClass::State, &[
             req("view", "string", "The view.").one_of(&["state","assets","coverage","findings","revisit","resolve","target","dead_ends","stale"]),
-            opt("target", "string", "Exact ID, alias, or unambiguous prefix for resolve."),
+            opt("target", "string", "Required for resolve: a security record ID, alias, or unique ID prefix (4+ characters). Claim IDs (c1) and evidence IDs (e1) belong to the mission ledger; out:… identifies stored output."),
             opt("outcome", "string", "View coverage: only per-surface coverage entries with this outcome.").one_of(&["reported","no_issue_found","ruled_out","not_applicable","needs_follow_up"]),
             opt("surface", "string", "View coverage or dead_ends: case-insensitive surface filter."),
             opt("severity", "string", "View findings: only structured findings with this severity.").one_of(&["critical","high","medium","low","info"]),
@@ -1525,10 +1525,34 @@ impl Tool for SecurityQuery {
                 Ok(v) => v,
                 Err(e) => return ToolOutput::error(e),
             },
-            "resolve" => match state.resolve(args.get("target").and_then(Value::as_str).unwrap_or("")) {
-                Ok(id) => json!({"id":id}),
-                Err(e) => return ToolOutput::error(e),
-            },
+            "resolve" => {
+                let target = args.get("target").and_then(Value::as_str).unwrap_or("").trim();
+                if target.is_empty() {
+                    return ToolOutput::error("View resolve requires `target`. Use view state to list security IDs.");
+                }
+                // Explicit aliases win even if they look like a ledger ID.
+                match state.resolve(target) {
+                    Ok(id) => json!({"id":id}),
+                    Err(e) => {
+                        if ledger.claims.iter().any(|c| c.id == target)
+                            || ledger.evidence.iter().any(|v| v.id == target)
+                        {
+                            let hint = if self.0.offers("ledger") {
+                                format!(" Call `ledger` with {{\"id\":\"{target}\"}}.")
+                            } else {
+                                String::new()
+                            };
+                            return ToolOutput::error(format!(
+                                "This is a mission ledger ID, not a security record.{hint}"
+                            ));
+                        }
+                        if target.starts_with("out:") {
+                            return ToolOutput::error(self.0.output_handle_hint());
+                        }
+                        return ToolOutput::error(e);
+                    }
+                }
+            }
             _ => return ToolOutput::error("Choose a supported security_query view from its tool schema."),
         };
         output(&value)
@@ -1722,6 +1746,27 @@ mod tests {
         role.tools.extend(["security_record".into(), "security_query".into(), "security_ingest".into()]);
         rig_with(role, child, mission, AgentsCfg::default())
     }
+    #[tokio::test]
+    async fn resolve_routes_ledger_ids_to_an_exact_lookup() {
+        let r = rig("lead", false, true);
+        let handle = r.output("fixture\n", "bash", ToolClass::Exec);
+        evidence(&r, &handle);
+        for id in ["c1", "e1"] {
+            let result = r.call("security_query", json!({"view":"resolve","target":id})).await;
+            assert_eq!(result.status, Status::Error);
+            assert!(result.text.contains(&format!("`ledger` with {{\"id\":\"{id}\"}}")), "{}", result.text);
+            let lookup = r.call("ledger", json!({"id":id})).await;
+            assert_eq!(lookup.status, Status::Ok);
+            assert!(lookup.text.contains(&format!("\"id\":\"{id}\"")), "{}", lookup.text);
+            assert_eq!(lookup.text.contains(&handle), id == "e1");
+        }
+        let missing = r.call("security_query", json!({"view":"resolve"})).await;
+        assert!(missing.text.contains("requires `target`"));
+        let absent = r.call("ledger", json!({"id":"c99"})).await;
+        assert_eq!(absent.status, Status::Error);
+        assert!(absent.text.contains("without `id`"));
+    }
+
     /// The JSON object a tool result carries after its header lines.
     fn body_json(text: &str) -> Value {
         let start = text.find("{\n").unwrap();

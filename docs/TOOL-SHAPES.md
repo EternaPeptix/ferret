@@ -4,6 +4,26 @@ Normative. Models are not fine-tuned for ferret. Where a ferret tool does what a
 model is shown the trained shape, and a call in any well-known harness's shape is run, not refused. Only
 tools with no trained counterpart (the ledger, agents, inbox, stored outputs) keep shapes of their own.
 
+## Choosing a tool from a result
+
+- **`c42` or `e121`:** call `ledger` with `{"id":"c42"}` or `{"id":"e121"}` for one JSON record.
+  A claim lists its evidence IDs. Evidence identifies its claim, source, grade and, when stored, an
+  `out:` handle. `ledger` with no arguments still returns the full Markdown ledger.
+- **`out:…`:** pass the handle as the file path to `read` or `grep`. This reopens the original
+  result; it does not rerun the command. `security_query` with `view: "resolve"` resolves security
+  record IDs and aliases, not arbitrary references. Exact security aliases take precedence.
+- **Attaching proof:** `claim` with `text` creates a claim. For an existing claim, `evidence` attaches
+  proof without closing it; then `claim` with `id` and `status` settles it. Use `quote` for a copied
+  fragment, but `quotes[].text` on `finish`. Whole-line references without text are limited to
+  40 lines and 4,000 characters per quote. For a long single line, copy a unique fragment instead.
+- **`p2`:** update just that step with `plan` and `{"steps":[{"id":"p2","status":"doing"}]}`.
+  Sending rewritten step text can replace the plan. Prefer `todo`, `doing`, `done`, `dropped`;
+  `pending`, `in_progress`, `completed`, `cancelled` remain accepted.
+- **Delivery:** `conclude` records a conclusion; `finish` delivers it and can conclude inline.
+  Solvable roles are shown only `met`. A missing protected verification contract requires operator
+  action, not a different conclusion. If no useful work remains, use `report_blocker` with
+  `class: "environment"` when available.
+
 ## 1. Presented shape (`[tools] dialect`)
 
 `dialect = "trained"` (default) presents the six file and shell tools with the argument names, units and

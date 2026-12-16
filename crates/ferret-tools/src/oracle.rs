@@ -97,7 +97,7 @@ struct PinnedFile {
 fn load(ctx: &ToolCtx) -> Result<(String, Contract), String> {
     let path = ctx.workspace.join(".ferret/security-oracle.json");
     let (mut file, meta) = crate::files::open_regular(&path).map_err(|e| {
-        format!("The operator must install a protected .ferret/security-oracle.json before verification: {e:?}.")
+        format!("The operator must install a protected .ferret/security-oracle.json before verification: {e:?}. Operator action required: report this environment blocker and the path. Do not create the file yourself or retry verification until the operator resolves it.")
     })?;
     let real = crate::files::real_path(file.as_fd()).map_err(|e| e.to_string())?;
     if ctx.sandbox.check_write(&real).is_ok() {

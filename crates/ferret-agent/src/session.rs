@@ -1483,7 +1483,15 @@ fn wire_tools(registry: &Registry, deps: &Deps) -> Vec<ToolSpec> {
             };
             !compacted && !profile_hidden && !hidden.iter().any(|h| h == name)
         })
-        .map(|spec| ferret_tools::dialect::present_for_profile(&spec, dialect, tool_profile))
+        .map(|spec| {
+            let mut shown = ferret_tools::dialect::present_for_profile(&spec, dialect, tool_profile);
+            // Advertise only legal conclusions. Keep the dispatch schema broad so stale calls
+            // still reach the role-specific refusal instead of a generic enum error.
+            if deps.shared.role.solvable && crate::rtools::ENDING_TOOLS.contains(&shown.name.as_str()) {
+                shown.parameters["properties"]["status"]["enum"] = serde_json::json!(["met"]);
+            }
+            shown
+        })
         .collect()
 }
 
@@ -10069,6 +10077,23 @@ mod tests {
             "ask_for must succeed during wrapup: {:?}",
             results(&rs)
         );
+    }
+
+    #[tokio::test]
+    async fn solvable_wire_only_offers_met_but_preserves_dispatch_diagnostics() {
+        let mut role = core_role("lead");
+        role.solvable = true;
+        role.hidden_tools.retain(|t| t != "conclude");
+        let mut fx = Fx::build_with(role, "lead", false, true, AgentsCfg::default(), seq(vec![])).await;
+        let mut session = fx.create();
+        let wire = session.woven().weave.tools;
+        for name in ["finish", "conclude"] {
+            let spec = wire.iter().find(|t| t.name == name).unwrap();
+            assert_eq!(spec.parameters["properties"]["status"]["enum"], json!(["met"]));
+            assert!(!spec.description.contains("unreachable"));
+            let dispatch = session.registry.get(name).unwrap().spec();
+            assert_eq!(dispatch.parameters["properties"]["status"]["enum"], json!(["met", "unreachable"]));
+        }
     }
 
     #[tokio::test]
