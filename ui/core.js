@@ -114,6 +114,32 @@ export function diffStat(text) {
   return { added, removed, text: `+${added} −${removed}`, words: `${count(added, "line")} added, ${count(removed, "line")} removed` };
 }
 
+/** Pair adjacent removal/addition runs within each recorded hunk, never across context or files. */
+export function splitDiff(text) {
+  const lines = String(text ?? "").split("\n");
+  const kinds = outputLineKinds(text);
+  const rows = [];
+  let before = [], after = [];
+  const flush = () => {
+    for (let i = 0; i < Math.max(before.length, after.length); i++) {
+      rows.push({ before: before[i] ?? null, after: after[i] ?? null, changed: true });
+    }
+    before = []; after = [];
+  };
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i], kind = kinds[i];
+    if (kind === "del") before.push(line.slice(1));
+    else if (kind === "add") after.push(line.slice(1));
+    else {
+      flush();
+      if (kind === "file" || kind === "hunk" || (kind === "meta" && line.startsWith("\\"))) rows.push({ header: line });
+      if (kind === "ctx" && line) rows.push({ before: line.slice(1), after: line.slice(1), changed: false });
+    }
+  }
+  flush();
+  return rows;
+}
+
 export function clip(text, max) {
   const s = String(text ?? "");
   let total = 0;
@@ -1279,8 +1305,68 @@ export function sendFailure(state, message, { rejected = false } = {}) {
   };
 }
 
-const SESSION_SECTIONS = new Set(["chat", "overview", "agents", "evidence"]);
-/** Hash of a session view: `#/s/<id>/<chat|overview|agents|evidence>`; "record" (the old name of chat) and unknown sections give chat. */
+export function missionTimeline(changes, key, limit = 10) {
+  const groups = [
+    ["all", "All", () => true],
+    ["writes", "Writes", c => c.kind === "tool_result" && !c.tone],
+    ["issues", "Issues", c => c.tone === "bad"],
+    ["ledger", "Ledger", c => c.kind === "ledger"],
+    ["inbox", "Inbox", c => c.kind.startsWith("inbox_")],
+    ["run", "Run", c => ["child_settled", "job_settled", "interrupted", "session_end"].includes(c.kind)],
+  ];
+  const filters = groups.map(([key, label, match]) => ({ key, label, count: changes.filter(match).length }));
+  const selected = groups.find(g => g[0] === key) || groups[0];
+  return { filters, ...recentChanges(changes.filter(selected[2]), limit) };
+}
+
+/** Count only linked claim sources; a quote match is separate from the direction of evidence. */
+export function claimReview(claims) {
+  const sources = new Map();
+  let missing = 0;
+  for (const claim of claims) {
+    if (claim.status === "withdrawn") continue;
+    if (!claim.evidence.length) missing++;
+    for (const ev of claim.evidence) sources.set(ev.id, ev);
+  }
+  const items = [...sources.values()];
+  return {
+    missing, sources: items.length,
+    matched: items.filter(e => e.quote && e.attested).length,
+    against: items.filter(e => !e.supports).length,
+  };
+}
+
+const SESSION_SECTIONS = new Set(["chat", "overview", "changes", "agents", "evidence"]);
+// The home view counts missions, not individual agents. Aggregate before applying any sidebar limits.
+export function missionControl(store, inbox, activity, now, since) {
+  const roots = workspaceGroups(store, inbox, {}, now, { activity, missionCap: Infinity })
+    .flatMap(group => group.rows.filter(row => !row.depth))
+    .sort((a, b) => b.activityMs - a.activityMs);
+  const needs = [], active = [], ended = [], updated = [], idle = [];
+  for (const row of roots) {
+    if (row.attention.blocking) needs.push(row);
+    else if (["running", "waiting"].includes(row.mark.mark)) active.push(row);
+    else if (row.info.status?.phase === "ended" || row.mark.mark === "failed") ended.push(row);
+    else idle.push(row);
+    if (since > 0 && row.recordedMs > since) updated.push(row);
+  }
+  needs.sort((a, b) => (a.waiting?.blocking?.since ?? Infinity) - (b.waiting?.blocking?.since ?? Infinity));
+  return { needs, active, ended, updated, idle, total: roots.length };
+}
+
+// Count actual successful calls rather than inferring test outcomes from shell text.
+export function workBreakdown(blocks) {
+  const counts = new Map();
+  for (const b of blocks || []) {
+    if (b.kind !== "tool" || b.result?.status !== "ok") continue;
+    const action = b.name === "read" ? "read" : b.cls === "write" ? "write"
+      : ["grep", "glob"].includes(b.name) ? "search" : b.name === "bash" ? "command" : null;
+    if (action) counts.set(action, (counts.get(action) || 0) + 1);
+  }
+  return Array.from(counts, ([name, n]) => name === "search" && n > 1 ? `${n} searches` : count(n, name)).join(" · ");
+}
+
+/** Hash of a session view; "record" (the old name of chat) and unknown sections give chat. */
 export function targetHash(name) {
   return name ? `#/t/${encodeURIComponent(name)}` : "#/targets";
 }
@@ -1432,6 +1518,26 @@ export function inboxSorted(inbox) {
   return [...inbox.items.values()].sort(
     (a, b) => (b.item.blocking ? 1 : 0) - (a.item.blocking ? 1 : 0) || a.opened_ms - b.opened_ms,
   );
+}
+
+/** Filter before grouping so mission counts and priority reflect the visible items only. */
+export function filterInbox(inbox, filter, snoozed = new Map(), now = Date.now()) {
+  if (filter === "all" && !snoozed.size) return inbox;
+  return { items: new Map([...inbox.items].filter(([, { item }]) => {
+    const later = !item.blocking && snoozed.get(item.item_id) > now;
+    if (filter === "later") return later;
+    if (later) return false;
+    if (filter === "blocking") return item.blocking;
+    if (filter === "results") return item.item_kind === "finished";
+    if (filter === "updates") return !item.blocking && item.item_kind !== "finished";
+    return true;
+  })) };
+}
+
+/** Only a failed, parked request. A live outage notice is already retrying on its own. */
+export function modelRequestPark(item) {
+  return item?.item_kind === "parked" && !!item.blocking &&
+    /^The session could not continue\. The model request failed after \d+ attempts?:/i.test(item.text);
 }
 
 export function inboxCounts(inbox) {
@@ -2495,6 +2601,21 @@ export function windowSummary(w) {
   return { counts, folded, pinned, total: (w.items || []).length, cached: cachedShare(w.cached_tokens, w.prompt_tokens) };
 }
 
+/** Actual prompt measurements, not reconstructions using today's context limit. */
+export function contextHistory(blocks, limit = 10) {
+  const events = [];
+  for (let i = blocks.length - 1; i >= 0 && events.length < limit; i--) {
+    const b = blocks[i];
+    if (b.kind === "compaction") events.push({ seq: b.seq, text: b.head || "Compaction" });
+    else if (b.kind === "response" && b.usage?.prompt_tokens > 0) {
+      const { prompt_tokens, cached_tokens } = b.usage;
+      const cached = Number.isFinite(cached_tokens) ? ` · ${cachedShare(cached_tokens, prompt_tokens)} cached` : "";
+      events.push({ seq: b.seq, text: `${num(prompt_tokens)} prompt tokens${cached}` });
+    }
+  }
+  return events;
+}
+
 export function windowRows(w, { hideFolded = false } = {}) {
   return (w.items || [])
     .filter((it) => !(hideFolded && (it.state === "dropped" || it.state === "stubbed")))
@@ -3054,6 +3175,36 @@ export function roleGroups(pack) {
     { label: "Starts a mission", roles: pick(true) },
     { label: "Usually started by another role", roles: pick(false) },
   ].filter((g) => g.roles.length > 0);
+}
+
+/** Quick modes are real entry roles, plus any specialist selected in Advanced. */
+export function missionModes(packs, packName, roleName) {
+  return packs.flatMap((pack) => pack.roles.flatMap((role) => {
+    const selected = pack.name === packName && role.name === roleName;
+    if (!role.top_level && !selected) return [];
+    const caps = [];
+    if (role.starts_agents) caps.push("can delegate");
+    if (role.read_only) caps.push("read-only");
+    if (typeof role.verifier === "string" && role.verifier) caps.push(`verifier: ${role.verifier}`);
+    return [{
+      pack: pack.name, role: role.name, selected,
+      label: [pack.name === "core" && role.name === "lead" ? "Autonomous"
+        : pack.name === "core" && role.name === "chat" ? "Interactive chat"
+        : `${pack.name} / ${role.name}`, ...caps].join(" · "),
+    }];
+  }));
+}
+
+/** Whitelist settings on both save and load; never store mission content or security state. */
+export function missionPreset(raw) {
+  if (!raw || !["name", "pack", "role", "model", "maxSteps", "maxMinutes"].every((k) => typeof raw[k] === "string")) return null;
+  const { pack, role, model, maxSteps, maxMinutes, unattended } = raw;
+  const name = raw.name.trim();
+  if (!name || name.length > 48 || !pack || !role || typeof unattended !== "boolean") return null;
+  for (const limit of [maxSteps, maxMinutes]) {
+    if (limit && (!/^\d+$/.test(limit) || !Number.isSafeInteger(Number(limit)) || Number(limit) < 1)) return null;
+  }
+  return { name, pack, role, model, maxSteps, maxMinutes, unattended };
 }
 
 /** The dim line under the Pack and Role selects: the chosen pack's description, "" for none. */
@@ -4906,6 +5057,36 @@ const AGENT_GROUPS = [
   ["needs_you", "Needs you"], ["running", "Running"], ["waiting", "Waiting"], ["idle", "Idle"], ["ended", "Ended"],
 ];
 
+/** Priority is for triage only: silence is not proof of a stalled run. */
+export function agentAction(row) {
+  if (row.statusGroup === "needs_you") return { rank: 0, label: "Review request" };
+  if (row.statusGroup === "ended") {
+    const outcome = row.info.status?.outcome;
+    if (outcome === "failed") return { rank: 1, label: "Inspect failure" };
+    if (outcome === "blocked") return { rank: 1, label: "Inspect blocker" };
+    if (outcome === "budget_exhausted") return { rank: 1, label: "Review budget" };
+  }
+  if (row.waiting) return { rank: 2, label: "Review item" };
+  if (row.quiet) return { rank: 3, label: "Check activity" };
+  if (row.statusGroup === "waiting") return { rank: 4, label: "Inspect wait" };
+  if (row.statusGroup === "running") return { rank: 5, label: "Follow run" };
+  if (row.statusGroup === "idle") return { rank: 6, label: "Open session" };
+  return { rank: 7, label: "View outcome" };
+}
+
+/** Sort a copy so switching back to the tree always preserves its pre-order. */
+export function agentList(rows, sort = "attention") {
+  const created = row => row.info.created_ms > 0 ? row.info.created_ms : Infinity;
+  return rows.slice().sort((a, b) => {
+    let by = 0;
+    if (sort === "activity") by = (b.recordedMs ?? -Infinity) - (a.recordedMs ?? -Infinity);
+    else if (sort === "steps") by = b.step - a.step;
+    else if (sort === "name") by = a.title.localeCompare(b.title);
+    else if (sort !== "created") by = agentAction(a).rank - agentAction(b).rank;
+    return by || created(a) - created(b) || a.id.localeCompare(b.id);
+  });
+}
+
 /** The cells of a score row: [key in the card, singular, plural]. */
 const SCORE_CELLS = [
   ["calls", "call", "calls"], ["malformed_calls", "malformed call", "malformed calls"], ["quote_refusals", "quote refusal", "quote refusals"],
@@ -5604,14 +5785,16 @@ export function fileChanges(blocks, workspace = "") {
     const path = (b.result.meta && typeof b.result.meta.path === "string" && b.result.meta.path) || toolPathArg(b.args);
     if (!path) continue;
     const stat = diffStat(b.result.text);
-    const row = rows.get(path) || { path, rel: workspaceRelative(workspace, path), edits: 0, added: 0, removed: 0, created: false, lastSeq: 0, lastId: null, lastTs: 0 };
+    const row = rows.get(path) || { path, rel: workspaceRelative(workspace, path), history: [], edits: 0, added: 0, removed: 0, created: false, lastSeq: 0, lastId: null, lastTs: 0 };
     row.edits++;
     if (stat) { row.added += stat.added; row.removed += stat.removed; }
     if (/\n\(new file\)\n|^\(new file\)$/m.test(b.result.text || "")) row.created = true;
     const seq = b.result.seq ?? b.seq ?? 0;
+    row.history.push({ seq, stat, text: b.result.text, cut: !!b.result.cut });
     if (seq >= row.lastSeq) { row.lastSeq = seq; row.lastId = b.id; row.lastTs = b.result.ts || b.ts || 0; }
     rows.set(path, row);
   }
+  for (const row of rows.values()) row.history.sort((a, b) => b.seq - a.seq);
   return [...rows.values()].sort((a, b) => b.lastSeq - a.lastSeq);
 }
 

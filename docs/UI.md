@@ -4,6 +4,32 @@ The operator supervises missions through four static files in `ui/`: `index.html
 `core.js`, and `app.js`. The daemon embeds them; there is no frontend build step or runtime
 framework. `core.js` owns pure state and presentation decisions; `app.js` owns DOM and network IO.
 
+## Operator workflow
+
+- Home (`#/`) shows Mission control when there is work. Each unarchived root appears once in
+  the status groups, with child requests and activity rolled up. The additional updates list
+  uses recorded activity since the tab was hidden, not guessed progress or repository changes.
+  Open the model health link for details. Drag the sidebar edge or focus it and use the arrow
+  keys, Home or End. Favorites never filter out requests that block work.
+- New mission offers recent workspaces, a goal, a model, a mode derived from the daemon's
+  actual roles, and visible time, step and restart controls. Advanced settings expose the
+  underlying pack and role. Saved presets live in browser local storage; they exclude goals,
+  workspace paths, credentials, attachments and scope grants.
+- Answer a blocking question in its card. **Separate instruction** is intentionally a different
+  draft and does not answer the question. **Retry now** for a parked model sends the normal
+  continue answer, not an infrastructure repair. Snoozing a nonblocking update only hides it
+  locally for an hour; the authoritative open count includes it. Restore it via **Snoozed**.
+- The mission tabs are Chat, Overview, Changes, Agents and Evidence. Use **More** on desktop for
+  session identity, rename, archive and layout presets. The phone's bottom bar links to Home,
+  Inbox, Missions and session details (or the switcher outside a session).
+- Changes (`#/s/<id>/changes`) compares individual successful write results with recorded diffs.
+  It is not a Git diff, rollback facility or cross-agent inventory. Overview's timeline and
+  context history reflect loaded records. Agents' timeline orders creation, not execution time.
+  Window previews describe the daemon's reported window, not reconstructed historical requests.
+
+Run `node --test ui/core.test.js` and use `node tools/ui-preview.mjs` for isolated browser checks.
+Rebuild the daemon to serve changed embedded assets.
+
 ## Content and authority
 
 - Keep the daemon's strict CSP: scripts, styles and requests are same-origin; no inline handlers,

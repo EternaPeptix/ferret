@@ -293,6 +293,26 @@ test("mission overview derives factual changes without treating a tool pass as v
   assert.equal(C.missionOverview([], null, []).lastActivity, null);
 });
 
+test("timeline filters before limiting and keeps issues separate from successful writes", () => {
+  const changes = C.missionOverview([
+    { kind: "tool_result", seq: 1, class: "write", status: "ok" },
+    { kind: "tool_result", seq: 2, class: "write", status: "error" },
+    { kind: "ledger", seq: 3 },
+  ], null, [], 1).changes;
+  assert.equal(C.missionTimeline(changes, "writes", 1).earlier[0].seq, 1);
+  assert.equal(C.missionTimeline(changes, "issues").fresh[0].seq, 2);
+  assert.equal(C.missionTimeline(changes, "ledger").total, 1);
+  assert.equal(C.missionTimeline(changes, "all", 1).shown, 1);
+});
+
+test("claim review separates quote matches from direction and excludes withdrawn claims", () => {
+  const ev = { id: "e1", quote: "no", attested: true, supports: false };
+  assert.deepEqual(C.claimReview([
+    { status: "open", evidence: [ev] }, { status: "refuted", evidence: [ev] },
+    { status: "supported", evidence: [] }, { status: "withdrawn", evidence: [] },
+  ]), { missing: 1, sources: 1, matched: 1, against: 1 });
+});
+
 test("recent changes are newest first, split at the previous visit, and say when they are cut", () => {
   const changes = Array.from({ length: 12 }, (_, i) => ({ seq: i + 1, fresh: i >= 10 }));
   const recent = C.recentChanges(changes, 5);
@@ -451,7 +471,7 @@ test("a definite request rejection fails an unrecorded send", () => {
 
 test("mission routes preserve destination and view across navigation", () => {
   assert.deepEqual(C.parseRoute("#/s/s-one"), { view: "session", session: "s-one", section: "chat" });
-  for (const section of ["chat", "overview", "evidence"]) {
+  for (const section of ["chat", "overview", "changes", "agents", "evidence"]) {
     assert.deepEqual(C.parseRoute(C.sessionHash("s/one ?#", section)), { view: "session", session: "s/one ?#", section });
   }
   // the old name of the chat tab opens chat and says what to rewrite the address to
@@ -1137,6 +1157,28 @@ test("roleGroups and packNote shape the new-mission form's Pack and Role menus",
   assert.equal(C.roleGroups(fb[0]).length, 1);
 });
 
+test("mission modes use advertised entry roles and never invent verification", () => {
+  const packs = [...C.fallbackPacks(), { name: "docs", roles: [
+    { name: "editor", top_level: true, verifier: "reviewer" },
+    { name: "reviewer", top_level: false, read_only: true },
+  ] }];
+  assert.deepEqual(C.missionModes(packs, "core", "lead").map((m) => m.label),
+    ["Autonomous · can delegate", "Interactive chat", "docs / editor · verifier: reviewer"]);
+  const chosen = C.missionModes(packs, "docs", "reviewer").filter((m) => m.selected);
+  assert.deepEqual(chosen, [{ pack: "docs", role: "reviewer", selected: true, label: "docs / reviewer · read-only" }]);
+});
+
+test("mission presets whitelist reusable fields and reject corrupt limits and booleans", () => {
+  const safe = { name: "Quick", pack: "core", role: "chat", model: "mini", maxSteps: "12", maxMinutes: "", unattended: false };
+  assert.deepEqual(C.missionPreset({ ...safe, name: " Quick ", workspace: "/private", message: "secret",
+    target: "internal", creds: "profile", intercept: "on", prior: "m-1" }), safe);
+  for (const bad of [{ name: " " }, { maxSteps: "0" }, { maxMinutes: "-1" }, { maxSteps: "1.5" },
+    { maxSteps: "9007199254740992" }, { unattended: "false" }, { role: "" }, { model: null }]) {
+    assert.equal(C.missionPreset({ ...safe, ...bad }), null);
+  }
+  assert.equal(C.missionPreset(null), null);
+});
+
 test("models tab words and requests", () => {
   const role = (over) => ({ role: "worker", verifier: false, chosen: null, pack_model: null, alloy_models: [], escalation_model: null, agents: [], ...over });
   assert.equal(C.packChoiceWords(role({})), "the lead's");
@@ -1794,6 +1836,40 @@ function inboxWith(entries) {
   for (const e of entries) inbox.items.set(e.item.item_id, e);
   return inbox;
 }
+
+test("mission control groups each root once, includes child activity, and never treats creation time as observed work", () => {
+  const store = sessionStore([
+    infoOf("lead"),
+    infoOf("agent", { mission: "lead", parent: "lead", last_ms: 4000, status: { phase: "running" } }),
+    infoOf("other", { created_ms: 5000 }),
+    infoOf("done", { status: { phase: "ended", outcome: "done" } }),
+    infoOf("archived", { archived: true }),
+    ...Array.from({length: 25}, (_, n) => infoOf("run" + n, { status: {phase: "running"} })),
+  ]);
+  const home = C.missionControl(store, inboxWith([blockingItem("agent")]), new Map(), 9000, 3000);
+  assert.equal(home.total, 28);
+  assert.deepEqual(home.needs.map(row => row.info.id), ["lead"]);
+  assert.deepEqual(home.updated.map(row => row.info.id), ["lead"]);
+  assert.equal(home.active.length, 25);
+  assert.equal(home.ended[0].info.id, "done");
+  assert.equal(home.idle[0].info.id, "other");
+});
+
+test("snoozing affects only nonblocking items, expires and leaves the authoritative inbox intact", () => {
+  const inbox = inboxWith([blockingItem("lead"), { session: "s", item: { item_id: "report", item_kind: "finished", blocking: false } }]);
+  const later = new Map([["leadapproval", 100], ["report", 100]]);
+  assert.deepEqual([...C.filterInbox(inbox, "all", later, 99).items.keys()], ["leadapproval"]);
+  assert.deepEqual([...C.filterInbox(inbox, "later", later, 99).items.keys()], ["report"]);
+  assert.equal(C.filterInbox(inbox, "results", later, 100).items.size, 1);
+  assert.equal(inbox.items.size, 2);
+});
+
+test("work summaries count successful calls only, without claiming a command proves tests passed", () => {
+  const ok = { kind: "tool", result: { status: "ok" } };
+  assert.equal(C.workBreakdown([{ ...ok, name: "bash" }, { ...ok, name: "read" },
+    { ...ok, name: "edit", cls: "write" }, { ...ok, name: "read", result: {status: "error"} }]),
+    "1 command · 1 read · 1 write");
+});
 
 test("workspaceName is the last path component", () => {
   assert.equal(C.workspaceName("/Users/me/code/ferret"), "ferret");
@@ -2521,6 +2597,25 @@ test("scoreDue: on open and Refresh, then at most every 120 s while shown and so
   assert.equal(C.scoreDue(), false);
 });
 
+test("agent list prioritizes requests, failed runs and quiet sessions without reordering the tree", () => {
+  const mk = (id, created_ms, status) => info(id, { mission: "M", title: id, created_ms, status: st(status) });
+  const store = sessionStore([
+    mk("active", 1, { phase: "running", step: 10 }),
+    mk("quiet", 2, { phase: "running" }),
+    mk("failed", 3, { phase: "ended", outcome: "failed" }),
+    mk("ask", 4, { phase: "running" }),
+  ]);
+  const activity = new Map([["quiet", { ts: 1 }], ["active", { ts: 3600000 }]]);
+  const { rows } = C.agentTree(store, inboxWith([blockingItem("ask")]), "M", { now: 3600000, activity });
+  const ids = sort => C.agentList(rows, sort).map(r => r.id);
+  assert.deepEqual(ids(), ["ask", "failed", "quiet", "active"]);
+  assert.deepEqual(ids("activity"), ["active", "quiet", "failed", "ask"]);
+  assert.deepEqual(ids("name"), ["active", "ask", "failed", "quiet"]);
+  assert.equal(ids("steps")[0], "active");
+  assert.deepEqual(ids("created"), ["active", "quiet", "failed", "ask"]);
+  assert.deepEqual(rows.map(r => r.id), ids("created"));
+});
+
 test("agentGroups: fixed groups, creation order that never re-sorts, depth 3 and breadcrumbs, the score row", () => {
   const mk = (id, over = {}) => info(id, { mission: "M", parent: null, created_ms: 1000, role: "solver", title: "agent " + id, ...over });
   const store = sessionStore([
@@ -2987,6 +3082,32 @@ test("childBlockingItem finds the oldest child blocker when the open session is 
   assert.deepEqual(flatHit, { item: { session: "w-missing", mission: "m-1", blocking: true, opened_ms: 50 }, session: null, title: "w-missing" });
   assert.equal(C.childBlockingItem(sessions, inboxArr, "unknown"), null);
   assert.equal(C.childBlockingItem(null, null, "lead"), null);
+});
+
+test("inbox filters count visible items without changing mission priority or global badges", () => {
+  const inbox = C.createInbox();
+  for (const [id, item_kind, blocking] of [["a", "question", true], ["b", "blocker", false], ["c", "finished", false]]) {
+    inbox.items.set(id, { mission: "m", session: "s", item: { item_id: id, item_kind, blocking } });
+  }
+  for (const [filter, id] of [["blocking", "a"], ["updates", "b"], ["results", "c"]]) {
+    const visible = C.filterInbox(inbox, filter);
+    assert.deepEqual([...visible.items.keys()], [id]);
+    const [group] = C.inboxGroups(visible);
+    assert.equal(group.open, 1);
+    assert.equal(group.blocking, id === "a" ? 1 : 0);
+  }
+  assert.deepEqual(C.inboxCounts(C.filterInbox(inbox, "all")), { open: 3, blocking: 1 });
+});
+
+test("only parked failed requests offer model retry, never live notices, refusals or budgets", () => {
+  const item = { item_kind: "parked", blocking: true, text: "The session could not continue. The model request failed after 3 attempts: HTTP 503. Nothing was lost: answer here." };
+  assert.equal(C.modelRequestPark(item), true);
+  assert.equal(C.parkChoices(item)[0].answer, "Keep working on the goal.");
+  assert.equal(C.modelRequestPark({ ...item, blocking: false }), false);
+  assert.equal(C.modelRequestPark({ ...item, item_kind: "blocker" }), false);
+  for (const why of ["The session's budget is used up.", "The model server refused the request (HTTP 400)."]) {
+    assert.equal(C.modelRequestPark({ ...item, text: "The session could not continue. " + why }), false);
+  }
 });
 
 test("inboxGroups puts missions that block first, each group oldest first", () => {
@@ -3483,6 +3604,23 @@ test("segmentLayout: widths add up to the tokens, a small part is never inflated
   assert.deepEqual(C.segmentLayout([], 100), []);
 });
 
+test("context history uses only recorded measurements and compactions, newest first", () => {
+  const blocks = [
+    { kind: "response", seq: 1, usage: { prompt_tokens: 2000, cached_tokens: 1000 } },
+    { kind: "compaction", seq: 2, head: "Compacted" },
+    { kind: "response", seq: 3, usage: { prompt_tokens: 100 } },
+    { kind: "response", seq: 4, usage: { prompt_tokens: 0 } },
+    { kind: "response", seq: 5 },
+  ];
+  assert.deepEqual(C.contextHistory(blocks), [
+    { seq: 3, text: "100 prompt tokens" },
+    { seq: 2, text: "Compacted" },
+    { seq: 1, text: "2,000 prompt tokens · 50% cached" },
+  ]);
+  assert.equal(C.contextHistory(blocks, 1).length, 1);
+  assert.deepEqual(C.contextHistory([]), []);
+});
+
 test("contextCardModel: the hero line, with ~ on estimates and the window in words", () => {
   const m = C.contextCardModel(cardWindow());
   assert.equal(m.parts, true);
@@ -3613,6 +3751,18 @@ test("outputLineKinds marks the envelope and a unified diff, and nothing in plai
   assert.equal(C.diffStat("(new file)"), null);
 });
 
+test("split diff aligns uneven edits, preserving blanks, context and hunk boundaries", () => {
+  const text = "--- x\n+++ x\n@@ -1,3 +1,2 @@\n-old\n-\n+new\n same\n@@ -8 +7 @@\n+later\n";
+  assert.deepEqual(C.splitDiff(text).slice(3), [
+    { before: "old", after: "new", changed: true },
+    { before: "", after: null, changed: true },
+    { before: "same", after: "same", changed: false },
+    { header: "@@ -8 +7 @@" },
+    { before: null, after: "later", changed: true },
+  ]);
+  assert.deepEqual(C.splitDiff("(new file)"), []);
+});
+
 test("fileChanges sums successful edit and write results per path, newest first", () => {
   const diff = (a, r) => "--- /w/x\n+++ /w/x\n@@ -1 +1 @@\n" + "-o\n".repeat(r) + "+n\n".repeat(a);
   const tool = (id, seq, path, text, status = "ok", cls = "write") => ({ id, seq, kind: "tool", cls, args: { path }, result: { seq: seq + 1, status, text, meta: {}, ts: seq * 1000 } });
@@ -3623,7 +3773,10 @@ test("fileChanges sums successful edit and write results per path, newest first"
     tool(4, 40, "/w/src/b.rs", diff(5, 5), "error"),
     tool(5, 50, "/w/src/c.rs", "file text", "ok", "read"),
   ];
+  blocks[2].result.cut = true;
   const rows = C.fileChanges(blocks, "/w");
+  assert.deepEqual(rows[0].history.map(h => [h.seq, h.cut]), [[31, true], [11, false]]);
+  assert.equal(rows[1].history[0].stat, null);
   assert.deepEqual(rows.map(r => [r.rel, r.edits, r.added, r.removed, r.created, r.lastId]), [["src/a.rs", 2, 3, 1, false, 3], ["notes.txt", 1, 0, 0, true, 2]]);
 });
 

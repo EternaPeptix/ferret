@@ -16,21 +16,26 @@
       <span class="brand">ferret</span>
       <button id="connection-wrap" type="button" class="lconn lconn-btn" aria-haspopup="dialog" title="Daemon and Signal status"><span id="dot" class="dot dot-red" aria-hidden="true"></span><span class="conn-prefix" aria-hidden="true">Daemon</span><span id="connection-state" class="connection-state" role="status">Connecting…</span><svg class="icon conn-chevron" viewBox="0 0 12 12" aria-hidden="true"><path d="M2.5 4.5 6 8l3.5-3.5"/></svg></button>
       <span class="spacer"></span>
-      <button id="btn-panic" type="button" class="btn small danger panic-btn" aria-haspopup="dialog" aria-controls="daemon-status" title="Emergency panic kill-switch: sever all proxy tunnels, stop all active sessions, tear down boxes, and disable rewrite rules">Panic</button>
-      <button id="btn-inbox" type="button" class="btn">Inbox <span id="inbox-count" class="count" hidden>0</span></button>
       <button id="close-left" type="button" class="btn small drawer-btn" aria-label="Close missions">Close</button>
     </header>
+    <nav class="primary-nav" aria-label="Main">
+      <button id="btn-home" type="button" class="btn ghost">Home</button>
+      <button id="btn-inbox" type="button" class="btn ghost">Inbox <span id="inbox-count" class="count" hidden>0</span></button>
+    </nav>
     <div class="lnew">
       <button id="btn-new" type="button" class="btn wide new-mission">New mission</button>
       <button id="btn-targets" type="button" class="btn wide" hidden>Targets</button>
       <button id="btn-switch" type="button" class="btn with-keys" aria-haspopup="dialog" aria-keyshortcuts="Control+K Meta+K" title="Switch to a mission or agent">Switch… <kbd id="switch-cap">Ctrl+K</kbd></button>
     </div>
     <div id="disk-warning" class="disk-warning" role="status" hidden></div>
+    <button id="favorites" type="button" class="btn link" aria-pressed="false">★ Favorites only</button>
     <nav id="sessions" class="sessions" aria-label="Missions"></nav>
     <footer class="lfoot">
       <label><input id="show-archived" type="checkbox"> Show archived</label>
       <button id="btn-keys" type="button" class="btn small with-keys" aria-haspopup="dialog" aria-keyshortcuts="Shift+/" title="Keyboard shortcuts">Keyboard <kbd>?</kbd></button>
     </footer>
+    <button id="btn-panic" type="button" class="btn small danger panic-btn" aria-haspopup="dialog" aria-controls="daemon-status" title="Emergency stop: sever proxy tunnels, stop all active sessions, tear down boxes, and disable rewrite rules">Emergency stop all…</button>
+    <div id="sidebar-resize" role="separator" aria-orientation="vertical" aria-label="Resize missions sidebar" tabindex="0"></div>
   </aside>
 
   <main id="mid" class="col mid">
@@ -58,12 +63,15 @@
     </div>
 
     <section id="view-empty" class="view empty">
-      <h1>Work that stays inspectable.</h1>
-      <p>Choose a mission, review what needs you, or start new work.</p>
+      <div class="home-content">
+      <h1 id="home-heading">Work that stays inspectable.</h1>
+      <p id="home-intro">Choose a mission, review what needs you, or start new work.</p>
       <div class="empty-actions">
         <button id="empty-new" type="button" class="btn primary">New mission</button>
         <button id="empty-inbox" type="button" class="btn urgent" hidden>Review inbox <span id="empty-inbox-count" class="count">0</span></button>
         <button id="empty-missions" type="button" class="btn drawer-only">Browse missions</button>
+      </div>
+      <div id="dashboard" hidden></div>
       </div>
     </section>
 
@@ -75,11 +83,9 @@
             <h1 id="s-title" class="stitle"></h1>
           </nav>
           <div class="mission-actions">
-            <button id="b-rename" type="button" class="btn ghost" hidden>Rename</button>
             <button id="b-stop" type="button" class="btn danger" hidden>Stop</button>
             <button id="b-resume" type="button" class="btn" hidden>Resume</button>
-            <button id="b-archive" type="button" class="btn ghost" hidden>Archive</button>
-            <button id="b-unarchive" type="button" class="btn" hidden>Unarchive</button>
+            <button id="b-more" type="button" class="btn ghost" aria-expanded="false" aria-controls="mission-more">More…</button>
             <span class="actions-sep" aria-hidden="true"></span>
             <button id="b-files" type="button" class="btn ghost with-icon" aria-controls="right" title="Browse this session's workspace folder in the inspector." hidden><svg class="icon" viewBox="0 0 14 14" aria-hidden="true"><path d="M1.5 3.5a1 1 0 0 1 1-1h3l1.3 1.5h4.7a1 1 0 0 1 1 1v5.5a1 1 0 0 1-1 1h-9a1 1 0 0 1-1-1Z"/></svg>Files</button>
             <button id="toggle-inspector" type="button" class="btn ghost with-icon" aria-controls="right" aria-expanded="false"><svg class="icon" viewBox="0 0 14 14" aria-hidden="true"><rect x="1.5" y="2" width="11" height="10" rx="1.5"/><path d="M9 2v10"/></svg>Inspector</button>
@@ -87,13 +93,23 @@
         </div>
         <div id="s-identity" class="identity" role="group" aria-label="Session identity">
           <span id="s-model" class="id-chip id-model"></span>
-          <span id="s-role" class="id-chip"></span>
-          <button id="s-id" type="button" class="id-chip"></button>
           <a id="s-target" class="id-chip id-target" href="#/targets" hidden></a>
           <span id="s-creds" class="id-chip id-creds" hidden></span>
           <span id="s-copied" class="sr-only" role="status"></span>
           <span id="s-run" class="id-chip id-run"></span>
           <div id="s-standing" class="mission-status"></div>
+        </div>
+        <div id="mission-more" class="mission-actions" hidden>
+          <button id="b-rename" type="button" class="btn ghost" hidden>Rename</button>
+          <button id="b-archive" type="button" class="btn ghost" hidden>Archive</button>
+          <button id="b-unarchive" type="button" class="btn" hidden>Unarchive</button>
+          <span id="s-role" class="id-chip"></span>
+          <button id="s-id" type="button" class="id-chip"></button>
+          <label>Layout preset <select id="layout-choice">
+            <option value="focus">Focus</option><option value="supervisor">Supervisor</option>
+            <option value="developer">Developer</option><option value="review">Review</option>
+          </select></label>
+          <button type="button" class="btn small" id="apply-layout">Apply layout</button>
         </div>
         <div class="goal-row">
           <p id="s-goal" class="mission-goal"></p>
@@ -110,10 +126,12 @@
       <nav id="mission-tabs" class="mission-tabs" role="tablist" aria-label="Mission views">
         <button id="mission-tab-chat" type="button" class="mission-tab" data-view="chat" role="tab" aria-controls="mission-record" aria-selected="true">Chat</button>
         <button id="mission-tab-overview" type="button" class="mission-tab" data-view="overview" role="tab" aria-controls="mission-overview" aria-selected="false" tabindex="-1">Overview</button>
+        <button id="mission-tab-changes" type="button" class="mission-tab" data-view="changes" role="tab" aria-controls="mission-changes" aria-selected="false" tabindex="-1">Changes</button>
         <button id="mission-tab-agents" type="button" class="mission-tab" data-view="agents" role="tab" aria-controls="mission-agents" aria-selected="false" tabindex="-1">Agents <span id="agents-count" class="tab-badge" hidden></span></button>
         <button id="mission-tab-evidence" type="button" class="mission-tab" data-view="evidence" role="tab" aria-controls="mission-evidence" aria-selected="false" tabindex="-1">Evidence <span id="evidence-count" class="tab-badge" hidden></span></button>
       </nav>
       <div id="mission-overview" class="mission-panel" role="tabpanel" aria-labelledby="mission-tab-overview" hidden></div>
+      <div id="mission-changes" class="mission-panel" role="tabpanel" aria-labelledby="mission-tab-changes" hidden></div>
       <div id="mission-agents" class="mission-panel" role="tabpanel" aria-labelledby="mission-tab-agents" hidden></div>
       <div id="mission-evidence" class="mission-panel" role="tabpanel" aria-labelledby="mission-tab-evidence" hidden></div>
       <div id="mission-record" class="mission-record" role="tabpanel" aria-labelledby="mission-tab-chat">
@@ -160,6 +178,10 @@
         <section id="queue-box" class="queue-box" aria-label="Queued messages" hidden></section>
         <div class="composer-card">
           <p class="drop-hint" aria-hidden="true">Drop files to attach to workspace</p>
+          <div id="answer-mode" hidden>
+            <button id="show-answer" type="button" class="btn small">Show question</button>
+            <button id="toggle-instruction" type="button" class="btn small" aria-controls="msg" aria-expanded="false">Separate instruction</button>
+          </div>
           <div class="composer-heading"><span id="composer-recipient" class="dim"></span><span id="send-state" class="dim" role="status" aria-live="polite"></span></div>
           <div id="agent-bar" class="agent-bar" hidden>
             <p id="agent-note" class="agent-note-text dim">Viewing an agent session. Send messages in the lead session.</p>
@@ -202,15 +224,23 @@
           <button id="s-caption" type="button" class="s-caption" aria-haspopup="dialog" aria-controls="session-sheet" hidden><span id="s-caption-text" class="s-caption-text"></span><svg class="icon" viewBox="0 0 12 12" aria-hidden="true"><path d="M4.5 2.5 8 6 4.5 9.5"/></svg></button>
         </div>
         <button id="composer-go" type="button" class="btn composer-go" hidden>Message the lead…</button>
+        <details class="runtime-stats"><summary>Performance &amp; context</summary>
         <div id="s-stats" class="stats" role="group" aria-label="Session statistics">
           <span id="s-speed" title="generation speed of the open session: the latest reply, then the latest replies together; the wait for the first token is left out"></span>
           <span id="s-cache" title="share of the latest request's prompt tokens served from the cache"></span>
           <span id="s-context" title="latest prompt size against the model's context limit"></span>
           <span id="s-step"></span>
         </div>
+        </details>
       </footer>
     </section>
 
+    <nav id="phone-nav" aria-label="Mobile navigation">
+      <button type="button" class="btn ghost" data-nav="home">Home</button>
+      <button type="button" class="btn ghost" data-nav="inbox">Inbox <span id="phone-count"></span></button>
+      <button type="button" class="btn ghost" data-nav="missions">Missions</button>
+      <button type="button" class="btn ghost" data-nav="more">More</button>
+    </nav>
     <section id="view-inbox" class="view inbox" hidden>
       <header class="vhead">
         <h1 class="stitle">Inbox</h1>
@@ -218,6 +248,17 @@
         <span id="notif-state" class="dim"></span>
         <button id="notif-btn" type="button" class="btn">Enable notifications</button>
       </header>
+      <div class="inbox-triage">
+        <select id="inbox-filter" aria-label="Filter inbox">
+          <option value="all">Open</option>
+          <option value="blocking">Needs you</option>
+          <option value="updates">Nonblocking</option>
+          <option value="results">Results</option>
+          <option value="later">Snoozed</option>
+        </select>
+        <span id="inbox-shown" class="dim" role="status"></span>
+        <button id="inbox-compact" class="btn small" type="button" aria-pressed="false" aria-controls="inbox-list">Compact</button>
+      </div>
       <div id="inbox-list" class="inbox-list"></div>
     </section>
 
@@ -251,9 +292,10 @@
           </div>
           <p id="f-workspace-note" class="dim field-note" hidden></p>
           <p id="f-workspace-git" class="field-note" role="status" hidden></p>
+          <div id="f-recent" class="prior-picks" hidden></div>
         </div>
         <ul id="f-attach-chips" class="attach-chips" aria-label="Attached files" hidden></ul>
-        <label>Message <textarea id="f-message" rows="6" required placeholder="What should the lead do, and what does done look like? For example: find why the recovery test is flaky, fix it, and show it passing 20 times in a row." aria-describedby="f-message-note"></textarea></label>
+        <label>Goal <textarea id="f-message" rows="4" required placeholder="What should happen, and how will you know it’s done?" aria-describedby="f-message-note"></textarea></label>
         <div class="attach-row">
           <button id="f-attach" type="button" class="btn" disabled title="Enter a workspace first: attached files are saved in it."><svg class="icon" viewBox="0 0 12 12" aria-hidden="true"><path d="M9.8 5.4 6 9.2a2.2 2.2 0 0 1-3.1-3.1l4-4a1.5 1.5 0 0 1 2.1 2.1L5.1 8.1a.8.8 0 0 1-1.1-1.1l3.4-3.4"/></svg> Attach files</button>
           <input id="f-file" type="file" multiple hidden>
@@ -261,44 +303,69 @@
         </div>
         <p id="f-attach-note" class="dim field-note" role="status" hidden></p>
         <div class="form-row">
-          <label>Pack <select id="f-pack"></select></label>
-          <label>Role <select id="f-role"></select></label>
           <label>Model profile <select id="f-model"></select></label>
-          <label>Agents' model <select id="f-agent-model"></select></label>
+          <label>Mode <select id="f-mode" aria-describedby="f-role-note"></select></label>
         </div>
         <p id="f-pack-note" class="dim field-note" hidden></p>
         <p id="f-role-note" class="dim field-note" hidden></p>
-        <div id="f-role-caps" class="role-caps" hidden></div>
         <p id="f-pack-warn" class="warn field-note" role="status" hidden></p>
-        <div id="f-target-field" class="field" hidden>
-          <label for="f-target">Target</label>
-          <select id="f-target"></select>
-          <p class="dim field-note">A target's scope joins the mission's network rules, and what the mission finds is kept with the target.</p>
+        <div class="form-row run-limits">
+          <label>Max steps <input id="f-max-steps" type="number" min="1" step="1" inputmode="numeric" placeholder="Unlimited"></label>
+          <label>Max minutes <input id="f-max-minutes" type="number" min="1" step="1" inputmode="numeric" placeholder="Unlimited"></label>
+          <label class="check"><input id="f-unattended" type="checkbox" checked> Resume by itself after a restart</label>
         </div>
-        <div id="f-creds-field" class="field" hidden>
-          <label for="f-creds">Credentials</label>
-          <select id="f-creds"></select>
-          <div id="f-creds-profiles-wrap" class="f-creds-profiles" hidden></div>
-          <p class="dim field-note">A stored login of the target, attached to the mission's requests to the target's hosts. The agent never sees its values.</p>
-        </div>
+        <details class="form-more">
+          <summary>Presets &amp; duplicate settings</summary>
+          <p class="dim field-note">Save mode, model profile, limits and resume in this browser. Changing mode clears per-role model overrides.</p>
+          <div class="reuse-row">
+            <input type="text" id="f-preset-name" maxlength="48" aria-label="New preset name" placeholder="New preset name">
+            <button type="button" id="f-save-preset" class="btn small">Save preset</button>
+          </div>
+          <div class="reuse-row">
+            <select id="f-presets" aria-label="Local presets"></select>
+            <button type="button" id="f-apply-preset" class="btn small">Apply</button>
+            <button type="button" id="f-delete-preset" class="btn small">Delete</button>
+          </div>
+          <div class="reuse-row">
+            <select id="f-duplicate" aria-label="Recent mission"></select>
+            <button type="button" id="f-copy-settings" class="btn small">Copy settings</button>
+          </div>
+          <p class="dim field-note">Copy workspace, mode, model profile and resume only. Review limits and advanced settings before starting.</p>
+          <p id="f-reuse-note" class="field-note" role="status"></p>
+        </details>
         <details id="f-more" class="form-more">
-          <summary>More options</summary>
+          <summary>Advanced settings · roles, targets &amp; recall</summary>
           <label>Title (optional) <input id="f-title" type="text" placeholder="The first line of the message when empty"></label>
           <div class="form-row">
-            <label>Max steps (optional) <input id="f-max-steps" type="number" min="1" step="1" inputmode="numeric" placeholder="Unlimited"></label>
-            <label>Max minutes (optional) <input id="f-max-minutes" type="number" min="1" step="1" inputmode="numeric" placeholder="Unlimited"></label>
+            <label>Pack <select id="f-pack"></select></label>
+            <label>Role <select id="f-role"></select></label>
+            <label>Agents' model <select id="f-agent-model"></select></label>
+          </div>
+          <div id="f-role-caps" class="role-caps" hidden></div>
+          <div id="f-role-models" class="f-role-models" hidden></div>
+          <div id="f-target-field" class="field" hidden>
+            <label for="f-target">Target</label>
+            <select id="f-target"></select>
+            <p class="dim field-note">A target's scope joins the mission's network rules, and what the mission finds is kept with the target.</p>
+          </div>
+          <div id="f-creds-field" class="field" hidden>
+            <label for="f-creds">Credentials</label>
+            <select id="f-creds"></select>
+            <div id="f-creds-profiles-wrap" class="f-creds-profiles" hidden></div>
+            <p class="dim field-note">A stored login of the target, attached to the mission's requests to the target's hosts. The agent never sees its values.</p>
+          </div>
+          <div class="form-row">
             <label>HTTPS intercept <select id="f-intercept">
               <option value="">As the pack says</option>
               <option value="on">Decrypt HTTPS (on)</option>
               <option value="off">Passthrough (off)</option>
             </select></label>
           </div>
-          <div id="f-role-models" class="f-role-models" hidden></div>
           <label>Recall earlier missions (optional) <input id="f-prior" type="text" placeholder="Mission ids, for example m-3f2a m-91bc" aria-describedby="f-prior-note" spellcheck="false" autocapitalize="off" autocorrect="off"></label>
           <p id="f-prior-note" class="dim field-note">The new lead starts with a note of what those missions recorded. Up to 8.</p>
           <div id="f-prior-picks" class="prior-picks" hidden></div>
-          <label class="check"><input id="f-unattended" type="checkbox" checked> Resume by itself after a restart</label>
         </details>
+        <p id="f-active-settings" class="field-note warn" role="status" hidden></p>
         <p id="f-error" class="error" role="alert" hidden></p>
         <div id="f-create" class="model-confirm create-confirm" role="group" aria-labelledby="f-create-q" hidden>
           <p id="f-create-q" class="model-confirm-text"></p>

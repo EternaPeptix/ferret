@@ -39,6 +39,7 @@ const S = {
   sending: new Set(),
   answering: new Set(),
   answered: new Map(),
+  instructionFor: null, // Only expand the separate message for this session and blocking item.
   messageState: new Map(),
   actionState: new Map(),
   stopAsked: new Set(), // sessions this tab asked to stop: their ending is not announced
@@ -92,8 +93,11 @@ const S = {
   goalOpen: false,
   runTimer: 0,
   claimFilter: "all", // which claims the Evidence view lists
+  timelineFilter: "all", timelineLimit: 10, changeSeq: null,
   findingFilter: "active", // which structured findings the Evidence view lists
-  agentsView: "status", // "status" | "tree" in the Agents tab
+  agentsView: "list",
+  agentsSort: "attention",
+  agentsStats: false,
   view: "empty", // empty | session | inbox | new
   openId: null,
   inspectorPref: false, // desktop inspector open preference across non-session routes
@@ -752,9 +756,83 @@ function identityEl(identity) {
   return line;
 }
 
+const favorites = new Set(recalled("favorites", []));
+const foldedGroups = new Set(recalled("folded-groups", []));
+let favoritesOnly = recalled("favorites-only", false);
+let awaySince = recalled("away-since", 0);
+const expandedHome = new Set();
+const snoozed = new Map(Object.entries(recalled("snoozed", {})));
+
+function renderHome() {
+  if (S.view !== "empty") return;
+  const data = C.missionControl(S.sessions, S.inbox, S.activity, S.now, awaySince);
+  const box = $("dashboard");
+  const populated = !!(data.total || S.inbox.items.size);
+  $("view-empty").classList.toggle("populated", populated);
+  $("home-heading").textContent = populated ? "Mission control" : "Work that stays inspectable.";
+  $("home-intro").hidden = populated;
+  box.hidden = !populated;
+  if (!populated) return;
+  const content = document.createDocumentFragment();
+  const models = S.status?.models || [];
+  const health = !S.connected ? "Offline · last known state" : S.statusError ? "Status unavailable"
+    : models.length ? `${models.filter(m => m.reachable).length} of ${models.length} models reachable` : "Daemon connected";
+  const status = btn(health + " ›", "link home-health", e => openDaemonStatus(e.currentTarget));
+  status.dataset.focusKey = "home-health";
+  const summary = add(el("div", "home-summary"),
+    el("span", "", `${C.count(data.total, "mission")} · ${data.needs.length} need attention · ${data.active.length} in progress`), status);
+  content.append(summary);
+  const renderRows = (key, title, rows, section, limit) => {
+    if (!rows.length) return;
+    const group = el("section", "home-group home-" + key);
+    group.append(add(el("h2"), document.createTextNode(title), el("span", "dim", String(rows.length))));
+    for (const row of expandedHome.has(key) ? rows : rows.slice(0, limit)) {
+      const { info, mark, identity } = row;
+      const a = link("", C.sessionHash(info.id, section));
+      a.className = "home-row";
+      a.dataset.focusKey = `home:${key}:${info.id}`;
+      const meta = [C.workspaceName(info.workspace)];
+      if (row.agentCount) meta.push(`${row.agentsRunning}/${C.count(row.agentCount, "agent")} running`);
+      if (row.recordedMs) meta.push(`Last activity ${ago(row.recordedMs)}`);
+      const quiet = C.quietFor(info, row.recordedMs, S.now, S.connectedSince);
+      const state = identity.waiting?.text || quiet?.text || mark.words;
+      add(a, add(el("span", "mark mark-" + mark.tone), icon(mark.icon)),
+        add(el("span", "home-name"), el("strong", "", info.title || info.id), el("span", "dim", meta.join(" · "))),
+        el("span", "home-state", state), el("span", "home-arrow", "›"));
+      group.append(a);
+    }
+    if (rows.length > limit) {
+      const more = btn(expandedHome.has(key) ? "Show fewer" : `Show all ${rows.length}`, "link", () => {
+        if (!expandedHome.delete(key)) expandedHome.add(key);
+        renderHome();
+      });
+      more.dataset.focusKey = "home-more:" + key;
+      group.append(more);
+    }
+    content.append(group);
+  };
+  renderRows("needs", "Needs attention", data.needs, "chat", 5);
+  if (data.updated.length) {
+    renderRows("away", "Updated since your last visit", data.updated, "overview", 3);
+    const clearUpdates = btn("Mark updates seen", "link", () => {
+      awaySince = 0;
+      remember("away-since", 0);
+      renderHome();
+    });
+    clearUpdates.dataset.focusKey = "home-seen";
+    content.lastChild.append(clearUpdates);
+  }
+  renderRows("active", "In progress", data.active, "overview", 6);
+  renderRows("ended", "Recent results & stops", data.ended, "overview", 4);
+  renderRows("idle", "Idle", data.idle, "chat", 3);
+  preserveFocus(box, () => box.replaceChildren(content));
+}
+
 function renderList() {
   const box = $("sessions");
   loadWatermarks();
+  renderHome();
+  $("favorites").setAttribute("aria-pressed", String(favoritesOnly));
   const groups = C.workspaceGroups(S.sessions, S.inbox, S.watermarks, S.now, {
     showArchived: S.showArchived,
     expanded: S.expanded,
@@ -762,17 +840,31 @@ function renderList() {
     openId: S.openId,
     expandedWorkspaces: S.expandedWorkspaces,
     expandedEnded: S.expandedEnded,
+    ...(favoritesOnly ? { missionCap: Infinity } : {}),
   });
   const frag = document.createDocumentFragment();
   for (const group of groups) {
+    if (favoritesOnly && group.key !== "needs_you") group.rows = group.rows.filter(row => favorites.has(row.mission));
     if (!group.rows.length) continue;
     const section = el("section", "mission-group" + (group.key === "needs_you" ? " needs-group" : ""));
     section.setAttribute("aria-label", group.label);
-    const missions = group.totalMissions ?? group.rows.filter((row) => !row.depth).length;
+    const missions = favoritesOnly ? group.rows.filter(row => !row.depth).length : group.totalMissions;
     // The space is not drawn between the two ends of the heading; it keeps them two words when read out.
     const head = add(el("h2", "group-title"), el("span", "", group.label), document.createTextNode(" "), el("span", "group-count", String(missions)));
     head.title = group.tip;
     section.append(head);
+    if (group.key !== "needs_you") {
+      const toggle = btn("", "link fold-group", () => {
+        if (!foldedGroups.delete(group.key)) foldedGroups.add(group.key);
+        remember("folded-groups", [...foldedGroups]);
+        want("list");
+      });
+      toggle.dataset.focusKey = "fold:" + group.key;
+      toggle.setAttribute("aria-expanded", String(!foldedGroups.has(group.key)));
+      toggle.append(icon("chevron"), ...Array.from(head.childNodes));
+      head.append(toggle);
+      if (foldedGroups.has(group.key)) { frag.append(section); continue; }
+    }
     const appendEndedToggle = (rootRow) => {
       if (!rootRow || !rootRow.expanded || !rootRow.endedAgentCount) return;
       const missionId = rootRow.info.id;
@@ -810,11 +902,27 @@ function renderList() {
       // What waits on the operator is the row's reason; failing that, a running session with no new record for a while says so.
       const quiet = row.identity.waiting ? null : C.quietFor(info, row.recordedMs, S.now, S.connectedSince);
       const identity = quiet ? { ...row.identity, waiting: quiet } : row.identity;
-      const main = add(el("span", "row-main"), el("span", "name", info.title || info.id), identityEl(identity));
+      const detail = identityEl(identity);
+      if (!depth && info.role === "lead" && info.profile === S.status?.default_model) {
+        detail.querySelector(".ident-line").textContent = identity.waiting ? "" : identity.parts[2] || mark.words;
+      }
+      const main = add(el("span", "row-main"), el("span", "name", info.title || info.id), detail);
       add(a, m, main);
       // Everything the old second line said stays reachable as the row's description.
       a.title = C.rowSummary(row, S.latest.get(info.id), S.now);
       wrap.append(a);
+      if (!depth) {
+        const starred = favorites.has(info.id);
+        const star = btn(starred ? "★" : "☆", "link favorite", () => {
+          if (!favorites.delete(info.id)) favorites.add(info.id);
+          remember("favorites", [...favorites]);
+          want("list");
+        });
+        star.dataset.focusKey = "favorite:" + info.id;
+        star.setAttribute("aria-label", "Favorite " + (info.title || info.id));
+        star.setAttribute("aria-pressed", String(starred));
+        wrap.append(star);
+      }
       if (!depth && agentCount) {
         const toggle = btn("", "link agent-toggle", () => {
           if (S.expanded.has(info.id)) S.expanded.delete(info.id); else S.expanded.add(info.id);
@@ -845,7 +953,7 @@ function renderList() {
     }
     frag.append(section);
   }
-  if (!frag.childNodes.length) frag.append(el("p", "dim pad", "No missions yet. Start a mission with New mission."));
+  if (!frag.childNodes.length) frag.append(el("p", "dim pad", favoritesOnly ? "No favorites. Turn off the filter to star a mission." : "No missions yet. Start a mission with New mission."));
   preserveFocus(box, () => box.replaceChildren(frag));
 }
 
@@ -1189,6 +1297,7 @@ function updateInboxBadge() {
   // The red "urgent" tint is the only on-screen signal that some items block work; give the same
   // information in text so it does not depend on colour (a screen reader reads this label).
   b.setAttribute("aria-label", inboxLabel);
+  $("phone-count").textContent = c.open || "";
   const eb = $("empty-inbox");
   const en = $("empty-inbox-count");
   en.textContent = String(c.open);
@@ -1226,6 +1335,11 @@ function route() {
 function setView(v) {
   const was = S.view;
   S.view = v;
+  for (const button of document.querySelectorAll(".primary-nav button, #phone-nav button")) {
+    const page = button.dataset.nav || button.id.slice(4);
+    if (page === (v === "empty" ? "home" : v === "session" ? "missions" : v)) button.setAttribute("aria-current", "page");
+    else button.removeAttribute("aria-current");
+  }
   if (was === "session" && v !== "session") {
     saveSeen();
     if (!NARROW.matches) S.inspectorPref = document.body.classList.contains("show-right");
@@ -1264,6 +1378,8 @@ function openSession(id) {
   toastKeep = false;
   saveSeen();
   S.openId = id;
+  $("mission-more").hidden = true;
+  $("b-more").setAttribute("aria-expanded", "false");
   S.headAsk = null;
   hideHeadConfirm();
   hideComposerStopConfirm();
@@ -1291,7 +1407,7 @@ function openSession(id) {
   S.exch = { session: id, list: [], error: null, loaded: false };
   S.exFilter = { host: "all", status: "all", method: "all", principal: "all", has_signal: false, path: "" };
   S.liveEl = null;
-  S.win = { ...S.win, data: null, error: null, stale: true, from: null, notesOpen: false };
+  S.win = { ...S.win, data: null, error: null, stale: true, from: null, notesOpen: false, selectedItem: null };
   S.ledger = { mission: null, model: null, state: null, error: null, stale: true };
   S.rules = null;
   S.ask = null;
@@ -1307,10 +1423,15 @@ function openSession(id) {
   $("earlier").hidden = true;
   setView("session");
   clear($("mission-overview"));
+  clear($("mission-changes"));
+  S.timelineFilter = "all";
+  S.timelineLimit = 10;
+  S.changeSeq = null;
   clear($("mission-agents"));
   clear($("mission-evidence"));
   if (!opened || S.score.mission !== opened.mission) S.score = { mission: null, view: null, error: null, lastMs: null, loading: false };
   S.agentsActive = null;
+  S.instructionFor = null;
   $("msg").value = C.getDraft(S.drafts, "message:" + id);
   $("msg").dataset.draftKey = "message:" + id;
   renderChips(attachCtx.composer);
@@ -1475,7 +1596,15 @@ function noteActivity(session, record) {
   if (!last || record.seq >= last.seq) S.latest.set(session, record);
 }
 
-const SECTION_PANEL = { chat: "mission-record", overview: "mission-overview", agents: "mission-agents", evidence: "mission-evidence" };
+const SECTION_PANEL = { chat: "mission-record", overview: "mission-overview", changes: "mission-changes", agents: "mission-agents", evidence: "mission-evidence" };
+function revealMissionTab() {
+  const bar = $("mission-tabs");
+  const tab = bar.querySelector('[aria-selected="true"]');
+  if (!tab || bar.scrollWidth <= bar.clientWidth) return;
+  const box = bar.getBoundingClientRect(), selected = tab.getBoundingClientRect();
+  if (selected.left < box.left + 10) bar.scrollLeft += selected.left - box.left - 10;
+  else if (selected.right > box.right - 10) bar.scrollLeft += selected.right - box.right + 10;
+}
 function setSection(section, navigate = true) {
   const previous = S.section;
   if (COMPACT.matches && previous) S.scrollAt[previous] = $("view-session").scrollTop;
@@ -1486,6 +1615,7 @@ function setSection(section, navigate = true) {
     tab.tabIndex = selected ? 0 : -1;
   }
   for (const [name, id] of Object.entries(SECTION_PANEL)) $(id).hidden = name !== S.section;
+  requestAnimationFrame(revealMissionTab);
   $("composer").classList.toggle("off-chat", S.section !== "chat");
   updateJump();
   updateChildBlocker();
@@ -1654,6 +1784,11 @@ async function connect() {
       attempt = 0;
       renderDot();
       if (again) refetchAll();
+      else {
+        // The initial snapshots may predate subscription. Reconcile before relying on live updates.
+        loadSessions();
+        loadInbox();
+      }
       const reader = r.body.getReader();
       const decoder = new TextDecoder();
       const parser = C.createSseParser();
@@ -1748,6 +1883,7 @@ async function loadStatus() {
     const status = await api("GET", "/api/status");
     if (request !== S.requests.status) return;
     S.status = status;
+    want("list");
     S.lastStatus = Date.now();
     S.statusError = null;
     renderDot();
@@ -2360,6 +2496,7 @@ function renderHeader() {
     $("s-goal").textContent = "";
     $("s-goal-toggle").hidden = true;
     hideHeadConfirm();
+    $("answer-mode").hidden = true;
     $("agent-bar").hidden = true;
     $("closed-note").hidden = true;
     document.querySelector(".composer-card")?.classList.remove("is-agent");
@@ -2413,8 +2550,23 @@ function renderHeader() {
     hideComposerStopConfirm();
   }
   // The text box and Send go with the ability to send; the model seat stays, so an ended session can still be re-seated.
-  $("msg").hidden = !a.send;
-  $("send").hidden = !a.send;
+  const need = a.send && S.rec?.initialComplete ? ownBlockingBlock() : null;
+  const mode = $("answer-mode");
+  const itemId = need?.item.item_id;
+  // Don't take the field away from someone typing when a question arrives.
+  if (need && mode.hidden && document.activeElement === $("msg") && $("msg").value && $("msg").dataset.draftKey === "message:" + info.id) {
+    S.instructionFor = itemId;
+  }
+  if (!need) S.instructionFor = null;
+  const compose = a.send && (!need || S.instructionFor === itemId);
+  mode.hidden = !need;
+  mode.dataset.item = itemId || "";
+  $("show-answer").textContent = need ? "Show " + (C.modelRequestPark(need.item) ? "recovery" : C.inboxCardKind(need.item)) : "";
+  $("toggle-instruction").setAttribute("aria-expanded", String(!!need && compose));
+  $("toggle-instruction").textContent = compose ? "Hide instruction" : "Separate instruction…" + ($("msg").value ? " (draft)" : "");
+  $("msg").hidden = !compose;
+  $("send").hidden = !compose;
+  $("send-group").hidden = !compose;
   const isAgent = !!info.parent;
   document.querySelector(".composer-card")?.classList.toggle("is-agent", isAgent);
   $("agent-bar").hidden = !isAgent;
@@ -2429,16 +2581,16 @@ function renderHeader() {
   const seatLabel = $("model-seat").closest(".seat");
   if (seatLabel) seatLabel.hidden = !a.send && !info.archived && info.status?.phase === "ended";
   // A message is not an answer: say so while a question of this mission waits on the operator.
-  const paused = missionEntries().some(entry => entry.item.blocking);
+  const paused = !!need || missionEntries().some(entry => entry.item.blocking);
   const lead = C.rootNoun(info) === "lead";
   const canQueue = C.canQueueSession(info);
   const help = C.composerHelp({ coarse: COARSE.matches, paused, running: canQueue, lead, mac: MAC });
   $("composer-help").textContent = [help.keys, help.note].filter(Boolean).join(" ");
-  $("composer-help").hidden = !a.send;
+  $("composer-help").hidden = !compose;
   $("msg").enterKeyHint = COARSE.matches ? "enter" : "send";
   $("composer").classList.toggle("off-chat", S.section !== "chat");
   $("composer-go").hidden = !a.send;
-  $("composer-go").textContent = lead ? "Message the lead…" : "Message this session…";
+  $("composer-go").textContent = need ? "Separate instruction…" : lead ? "Message the lead…" : "Message this session…";
   $("s-caption").hidden = false;
   let action = S.actionState.get(info.id);
   if (action?.accepted && ((action.name === "stop" && !a.stop) || (action.name === "resume" && a.running) || (action.name === "archive" && info.archived === action.archived))) {
@@ -2449,15 +2601,15 @@ function renderHeader() {
     button.disabled = !!action;
     button.textContent = action?.name === name ? action.label : label;
   }
-  $("composer-recipient").textContent = a.send ? `Message to ${lead ? "the lead of " : ""}${info.title || info.id}` : "";
+  $("composer-recipient").textContent = compose ? `${need ? "Separate instruction" : "Message"} to ${lead ? "the lead of " : ""}${info.title || info.id}` : "";
   const sending = S.sending.has(info.id);
   const message = S.messageState.get(info.id);
   // A message held for after the turn is on disk and listed above; it must not lock Send until the turn ends.
   const pendingReceipt = C.isPendingReceipt(message);
   $("msg").disabled = sending;
   const att = attachState("message:" + info.id);
-  $("attach-bar").hidden = !a.send;
-  $("attach-btn").hidden = !a.send;
+  $("attach-bar").hidden = !compose;
+  $("attach-btn").hidden = !compose;
   $("attach-btn").disabled = sending;
   $("send").disabled = sending || pendingReceipt || !S.rec?.initialComplete || (!$("msg").value.trim() && !att.paths.length) || att.busy || att.failed;
   // The button is an icon; its accessible name says the state, and send-state (live) says it in words.
@@ -2465,9 +2617,9 @@ function renderHeader() {
   $("send").setAttribute("aria-label", sendLabel);
   $("send").title = att.busy ? "Waiting for the uploads to finish" : att.failed ? "Remove the attachment that failed to upload first" : sendLabel === "Send" ? (COARSE.matches ? "Send" : "Send (Enter)") : sendLabel;
   $("send").setAttribute("aria-busy", String(sending || !!pendingReceipt));
-  $("send-more").hidden = !canQueue;
+  $("send-more").hidden = !compose || !canQueue;
   $("send-more").disabled = $("send").disabled;
-  if (!canQueue) closeSendMenu();
+  if (!compose || !canQueue) closeSendMenu();
   if (canQueue && !COARSE.matches && sendLabel === "Send" && !att.busy && !att.failed) $("send").title = "Send now (Enter) · Queue for after this turn (" + (MAC ? "⌥Enter" : "Alt+Enter") + ")";
   renderQueue();
   const question = renderSeat(info);
@@ -2493,6 +2645,7 @@ function renderOverview() {
   if (S.view !== "session" || !S.rec) return;
   // Hidden panels are not kept current: setSection asks for a render when one is shown.
   if (S.section === "agents") { loadScore(false); renderAgents(); return; }
+  if (S.section === "changes") { renderChanges(); return; }
   if (S.section !== "overview" && S.section !== "evidence") return;
   const panel = $("mission-overview");
   if (!panel.firstElementChild) {
@@ -2557,15 +2710,90 @@ function planSection(model) {
   return body;
 }
 
+function renderChanges() {
+  const panel = $("mission-changes");
+  const files = S.rec.loading ? [] : C.fileChanges(S.rec.blocks, S.sessions.byId.get(S.openId)?.workspace || "");
+  const frag = document.createDocumentFragment();
+  frag.append(heading("h2", "Recorded changes", chip("Partial coverage", "warn")),
+    el("p", "dim", "Successful writes with paths in this session’s loaded records. Diffs show individual calls, not the net workspace change. Shell and other agents’ edits are not included."));
+  if (C.hasEarlier(S.rec)) frag.append(el("p", "dim", C.OVERVIEW_PARTIAL_WORDS));
+  if (!files.length) frag.append(el("p", "dim", S.rec.loading ? "Loading records…" : "No matching writes in the loaded records."));
+  else {
+    const file = files.find(f => f.history.some(h => h.seq === S.changeSeq)) || files[0];
+    const edit = file.history.find(h => h.seq === S.changeSeq) || file.history[0];
+    S.changeSeq = edit.seq;
+    const picker = (label, options, selected, describe, seq) => {
+      const select = el("select");
+      select.dataset.focusKey = "changes:" + label;
+      for (const option of options) select.append(el("option", "", describe(option)));
+      select.selectedIndex = options.indexOf(selected);
+      select.addEventListener("change", () => { S.changeSeq = seq(options[select.selectedIndex]); renderChanges(); });
+      return add(el("label", "dim"), document.createTextNode(label), select);
+    };
+    const jump = btn("View in chat", "small", () => jumpToRecord(edit.seq));
+    jump.dataset.focusKey = "changes:chat";
+    const controls = add(el("div", "revision-controls"),
+      picker("File", files, file, f => `${f.rel || f.path} · ${C.count(f.edits, "write")}`, f => f.lastSeq),
+      picker("Write", file.history, edit, h => `#${h.seq} · ${h.stat?.text || "No diff"}`, h => h.seq), jump);
+    if (file.rel) {
+      const open = btn("Open current file", "small", e => showFiles(e.currentTarget, file.rel));
+      open.dataset.focusKey = "changes:current";
+      controls.append(open);
+    }
+    frag.append(controls);
+    if (edit.cut) frag.append(el("p", "dim", "The recorded output was truncated. Some changes may be missing."));
+    if (!edit.stat) frag.append(el("p", "dim", "No unified diff in this result. Before and after content is unavailable."));
+    else {
+      const table = el("table", "revision-diff mono");
+      table.setAttribute("aria-label", `Recorded diff for ${file.rel || file.path}, write #${edit.seq}`);
+      table.append(add(el("thead"), add(el("tr"), el("th", "", "Before"), el("th", "", "After"))));
+      const body = el("tbody");
+      const rows = C.splitDiff(edit.text);
+      for (const row of rows.slice(0, 1000)) {
+        const tr = el("tr");
+        if (row.header) {
+          const header = el("td", "dim revision-header", row.header);
+          header.colSpan = 2;
+          tr.append(header);
+        } else {
+          for (const [value, sign, cls] of [[row.before, "−", "removed"], [row.after, "+", "added"]]) {
+            const changed = row.changed && value !== null;
+            tr.append(el("td", changed ? cls : "", (changed ? sign : " ") + " " + (value ?? "")));
+          }
+        }
+        body.append(tr);
+      }
+      table.append(body);
+      frag.append(table);
+      if (rows.length > 1000) frag.append(el("p", "dim", "Preview limited to 1,000 rows. View the recorded output in Chat."));
+    }
+  }
+  preserveFocus(panel, () => panel.replaceChildren(frag));
+}
+
 function changesSection(model) {
   const body = document.createDocumentFragment();
   const record = link("Open the chat", C.sessionHash(S.openId, "chat"));
   record.dataset.focusKey = "overview-record";
-  body.append(heading("h2", "Recent activity", record));
-  const recent = C.recentChanges(model.changes);
+  body.append(heading("h2", "Mission timeline", record));
+  const recent = C.missionTimeline(model.changes, S.timelineFilter, S.timelineLimit);
+  const filters = el("div", "filters timeline-filters");
+  filters.setAttribute("role", "group");
+  filters.setAttribute("aria-label", "Filter timeline events");
+  for (const f of recent.filters) {
+    const button = btn(`${f.label} ${C.num(f.count)}`, "small filter", () => {
+      S.timelineFilter = f.key;
+      S.timelineLimit = 10;
+      renderOverview();
+    });
+    button.setAttribute("aria-pressed", String(f.key === S.timelineFilter));
+    button.dataset.focusKey = "timeline:" + f.key;
+    filters.append(button);
+  }
+  body.append(filters);
   if (S.rec.loading) body.append(el("p", "dim", "Loading the record…"));
-  else if (!recent.total) body.append(el("p", "dim", "No activity has been recorded yet."));
-  else if (S.sinceSeq !== null && !recent.fresh.length) body.append(el("p", "dim", "Nothing new has been recorded since your last visit."));
+  else if (!recent.total) body.append(el("p", "dim", "No matching events in the loaded records."));
+  else if (S.sinceSeq !== null && !recent.fresh.length) body.append(el("p", "dim", "No new matching events since your last visit."));
   const group = (label, changes) => {
     if (!changes.length) return;
     if (label) body.append(el("h3", "change-group" + (changes[0].fresh ? " fresh" : ""), label));
@@ -2581,7 +2809,11 @@ function changesSection(model) {
   };
   group(recent.fresh.length ? "New since your last visit" : null, recent.fresh);
   group(recent.fresh.length && recent.earlier.length ? "Earlier" : null, recent.earlier);
-  if (recent.total > recent.shown) body.append(el("p", "dim fineprint", `Showing the latest ${recent.shown} of ${C.num(recent.total)} recorded changes.`));
+  if (recent.total > recent.shown) {
+    const more = btn(`Show earlier events (${recent.shown} of ${C.num(recent.total)} shown)`, "small", () => { S.timelineLimit += 25; renderOverview(); });
+    more.dataset.focusKey = "timeline:more";
+    body.append(more);
+  }
   body.append(el("p", "dim fineprint", "Activity is derived from recorded events. Completed steps and matching quotes do not by themselves establish a claim."));
   return body;
 }
@@ -2597,7 +2829,7 @@ function filesSection() {
   const total = el("span", "diffstat");
   add(total, el("span", "ds-add", "+" + C.num(added)), el("span", "ds-del", "−" + C.num(removed)));
   total.title = `${C.count(added, "line")} added, ${C.count(removed, "line")} removed, from the recorded diffs`;
-  body.append(heading("h2", "Files changed", add(el("span", "dim files-count", C.count(rows.length, "file") + " · "), total)));
+  body.append(heading("h2", "Files changed", add(el("span", "dim files-count", C.count(rows.length, "file") + " · "), total), link("Review changes", C.sessionHash(S.openId, "changes"))));
   const list = el("ul", "file-list");
   for (const r of rows.slice(0, 50)) {
     const shown = r.rel !== null && r.rel !== "" ? r.rel : r.path;
@@ -2658,7 +2890,9 @@ function railSection(model) {
     ]) stats.append(add(el("div", "stat"), el("dt", "", label), el("dd", "", C.num(value))));
     const inspect = btn("Review claims and evidence", "link", () => setSection("evidence"));
     inspect.dataset.focusKey = "overview-evidence";
-    body.append(card("Claims and obligations", stats, inspect));
+    const review = C.claimReview(S.ledger.model?.claims || []);
+    body.append(card("Verification center", stats,
+      el("span", "dim", `${C.count(review.missing, "non-withdrawn claim")} without linked evidence`), inspect));
     if (model.security && model.security.hasAny) {
       const secStats = el("dl", "rail-stats");
       const sec = model.security;
@@ -2960,8 +3194,10 @@ async function loadScore(force) {
 }
 
 function agentRow(row, active, treeMode = false) {
-  const cls = treeMode ? `agent-row tree-indent-${row.indent}` : `agent-row indent-${row.indent}`;
+  const cls = treeMode ? `agent-row tree-indent-${row.indent}` : "agent-row";
   const li = el("li", cls);
+  const action = C.agentAction(row);
+  if (action.rank < 5) li.classList.add("agent-exception");
   li.dataset.agent = row.id;
   const a = el("a", "agent-main");
   a.setAttribute("href", C.sessionHash(row.id));
@@ -2975,25 +3211,30 @@ function agentRow(row, active, treeMode = false) {
     titleLine.append(branch);
   }
   titleLine.append(document.createTextNode(row.title));
+  if (S.agentsView === "timeline") text.append(el("span", "dim agent-meta", row.info.created_ms > 0 ? new Date(row.info.created_ms).toLocaleString() : "Creation time unknown"));
   text.append(titleLine);
+  const reason = row.waiting || row.quiet;
+  if (reason) {
+    const line = add(el("span", "sw-reason tone-" + (reason.tone || "quiet")), icon(reason.icon), el("span", "", reason.text));
+    if (reason.tip) line.title = reason.tip;
+    text.append(line);
+  }
+  if (row.outcome) text.append(el("span", "agent-outcome", "Ended: " + row.outcome));
   const meta = [row.roleLine, `step ${C.num(row.step)}`];
-  if (treeMode && row.statusLabel) meta.push(row.statusLabel);
+  if (row.statusLabel && !row.outcome) meta.unshift(row.statusLabel);
   if (row.spawnMode === "fork") meta.push("forked");
   if (treeMode && row.childCount > 0) meta.push(C.count(row.childCount, "child"));
   if (row.ageText) meta.push(`last record ${row.ageText}`);
-  if (row.generated) meta.push(row.generated);
+  if (S.agentsStats && row.generated) meta.push(row.generated);
   text.append(el("span", "dim agent-meta", meta.join(" · ")));
   if (row.crumbs.length) text.append(el("span", "dim agent-meta", "Under " + row.crumbs.join(" › ")));
-  const reason = row.waiting || row.quiet;
-  if (reason) text.append(add(el("span", "sw-reason tone-" + (reason.tone || "quiet")), icon(reason.icon), el("span", "", reason.text)));
-  if (row.outcome) text.append(el("span", "agent-outcome", "Ended: " + row.outcome));
-  if (row.score) text.append(el("span", "dim agent-score", row.score.text + (row.score.unrecorded ? " · verifier counts not recorded" : "")));
+  if (S.agentsStats && row.score) text.append(el("span", "dim agent-score", row.score.text + (row.score.unrecorded ? " · verifier counts not recorded" : "")));
   const mk = add(el("span", "mark mark-" + (row.mark.tone || "dim")), icon(row.mark.icon), el("span", "sr-only", row.mark.words + ": "));
   mk.title = row.mark.words;
-  add(a, mk, text);
+  add(a, mk, text, el("span", "agent-action", action.label + " →"));
   li.append(a);
   if (row.spawnSeq !== null) {
-    const jump = btn("Where it was spawned", "link small agent-spawn", () => jumpToRecord(row.spawnSeq, { focus: true }));
+    const jump = btn("Spawn record", "link small agent-spawn", () => jumpToRecord(row.spawnSeq, { focus: true }));
     jump.tabIndex = active ? 0 : -1;
     jump.dataset.focusKey = "agent-spawn:" + row.id;
     li.append(jump);
@@ -3009,17 +3250,16 @@ function renderAgents() {
   const spawns = C.spawnSeqs(S.rec.blocks);
   const modes = C.spawnModes(S.rec.blocks);
   const treeMode = S.agentsView === "tree";
-  const model = C.agentGroups(S.sessions, S.inbox, info.mission, {
-    now: S.now, activity: S.activity, since: S.connectedSince, score: score && score.view, spawns,
-  });
-  const tree = treeMode ? C.agentTree(S.sessions, S.inbox, info.mission, {
+  const timeline = S.agentsView === "timeline";
+  const grouped = S.agentsView === "status";
+  const model = (grouped ? C.agentGroups : C.agentTree)(S.sessions, S.inbox, info.mission, {
     now: S.now, activity: S.activity, since: S.connectedSince, score: score && score.view, spawns, modes,
-  }) : null;
+  });
   const frag = document.createDocumentFragment();
   const toggleGroup = el("div", "view-toggle");
   toggleGroup.setAttribute("role", "group");
   toggleGroup.setAttribute("aria-label", "Agent list view");
-  for (const [mode, label] of [["status", "By status"], ["tree", "Spawn tree"]]) {
+  for (const [mode, label] of [["list", "List"], ["status", "By status"], ["tree", "Spawn tree"], ["timeline", "Timeline"]]) {
     const b = btn(label, "small", () => { S.agentsView = mode; renderAgents(); });
     b.setAttribute("aria-pressed", String(S.agentsView === mode));
     b.dataset.focusKey = "agents-view:" + mode;
@@ -3028,12 +3268,30 @@ function renderAgents() {
   const refresh = btn(score && score.loading ? "Refreshing…" : "Refresh scores", "small", () => loadScore(true));
   refresh.dataset.focusKey = "agents-refresh";
   if (score && score.loading) refresh.setAttribute("aria-disabled", "true");
-  frag.append(heading("h2", "Agents", el("span", "dim", model.summary), add(el("span", "agents-controls"), toggleGroup, refresh)));
+  frag.append(heading("h2", "Agents", el("span", "dim", model.summary)));
+  const controls = add(el("div", "agents-controls"), toggleGroup);
+  if (S.agentsView === "list") {
+    const sort = el("select");
+    sort.dataset.focusKey = "agents-sort";
+    sort.setAttribute("aria-label", "Sort agents");
+    for (const [value, label] of [["attention", "Attention first"], ["activity", "Latest record"], ["steps", "Most steps"], ["name", "Name A–Z"], ["created", "Oldest first"]]) {
+      sort.append(new Option(label, value));
+    }
+    sort.value = S.agentsSort;
+    sort.addEventListener("change", () => { S.agentsSort = sort.value; renderAgents(); });
+    controls.append(sort);
+  }
+  const stats = btn("Detailed stats", "small", () => { S.agentsStats = !S.agentsStats; renderAgents(); });
+  stats.dataset.focusKey = "agents-stats";
+  stats.setAttribute("aria-expanded", String(S.agentsStats));
+  controls.append(stats);
+  if (S.agentsStats || score?.error) controls.append(refresh);
+  frag.append(controls);
   const note = score && score.error ? el("p", "error", "Scores could not be read: " + score.error)
     : score && score.lastMs && !score.view ? el("p", "dim", "Reading the scores…")
     : null;
   if (note) frag.append(note);
-  if (score && score.view) {
+  if (S.agentsStats && score && score.view) {
     const total = score.view.total;
     // A grid of numbers: the steps, then every count that is not zero. The sentence form is the section's label.
     const grid = el("dl", "score-grid");
@@ -3047,21 +3305,24 @@ function renderAgents() {
     section.append(el("p", "dim fineprint", score.view.fineprint));
     frag.append(section);
   }
-  if (treeMode && tree) {
-    if (!tree.rows.length) {
+  if (!grouped) {
+    const rows = treeMode ? model.rows : C.agentList(model.rows, timeline ? "created" : S.agentsSort);
+    if (!rows.length) {
       frag.append(el("p", "dim", "No agents in this mission yet."));
     } else {
-      const active = S.agentsActive && tree.rows.some((r) => r.id === S.agentsActive) ? S.agentsActive : tree.rows[0].id;
-      const list = el("ul", "agent-list agent-tree-list");
-      list.setAttribute("aria-label", "Mission spawn tree");
-      for (const row of tree.rows) list.append(agentRow(row, row.id === active, true));
-      frag.append(add(el("section", "agent-group"), el("h3", "", `Spawn hierarchy · ${C.num(tree.rows.length)}`), list));
+      const active = rows.some(r => r.id === S.agentsActive) ? S.agentsActive : rows[0].id;
+      const list = el("ul", "agent-list" + (treeMode ? " agent-tree-list" : timeline ? " agent-timeline" : ""));
+      const title = treeMode ? "Spawn hierarchy" : timeline ? "Session creation · local time" : "All sessions";
+      list.setAttribute("aria-label", title);
+      for (const row of rows) list.append(agentRow(row, row.id === active, treeMode));
+      frag.append(add(el("section", "agent-group"), el("h3", "", `${title} · ${C.num(rows.length)}`), list));
     }
   } else {
     if (!model.groups.length) frag.append(el("p", "dim", "No agents in this mission yet."));
     const first = model.groups[0] && model.groups[0].rows[0];
     const active = S.agentsActive && model.groups.some(g => g.rows.some(r => r.id === S.agentsActive) && (!g.folded || S.agentsEnded)) ? S.agentsActive : first && first.id;
     for (const group of model.groups) {
+      for (const row of group.rows) row.statusGroup = group.key;
       const section = el("section", "agent-group");
       const label = `${group.label} · ${C.num(group.rows.length)}`;
       const open = !group.folded || S.agentsEnded;
@@ -3512,6 +3773,20 @@ function renderEvidence(panel) {
     return;
   }
 
+  const review = C.claimReview(claims);
+  const center = el("section", "verification-center rail-card");
+  center.append(heading("h2", "Verification center", chip(C.count(S.ledger.model.obligations.length, "open obligation"), "dim")));
+  for (const notice of S.ledger.model.notices) center.append(el("p", "dim", notice));
+  const outcome = S.ledger.model.outcome;
+  center.append(el("strong", "", outcome ? outcome.words : "No goal outcome recorded"));
+  if (outcome?.detail) center.append(el("p", "", outcome.detail));
+  center.append(add(el("div", "chips"),
+    chip(C.count(review.missing, "claim") + " without evidence", review.missing ? "warn" : "dim"),
+    chip(C.count(review.sources, "linked source"), "dim"),
+    chip(`${review.matched} with matching quotes`, "dim"),
+    chip(`${review.against} against claims`, "dim")),
+    el("p", "dim fineprint", "Counts exclude withdrawn claims. Matching a quote checks its text, not whether the claim is true."));
+  frag.append(center);
   if (sec && sec.totalFindings > 0) {
     const fFilters = el("div", "filters");
     fFilters.setAttribute("role", "group");
@@ -4187,7 +4462,8 @@ function groupHeadText(it) {
   }
   const words = C.groupLabel(it, Date.now());
   // The outcome counts and warnings are drawn as labelled marks after the words, so the words leave them out.
-  return words.head;
+  const breakdown = C.workBreakdown(it.blocks);
+  return breakdown ? `${words.head} · ${breakdown}` : words.head;
 }
 
 /** The header's words in both lengths: the sentence, and on a phone the short form ("Worked 2m43s · 8 calls"). Both are hidden from assistive technology; the button's own name is the long sentence. */
@@ -4202,7 +4478,7 @@ function fillGroupLabel(label, it) {
 /** The accessible name of a group header: the same words without a clock that runs while the group does. */
 function groupSpoken(it) {
   if (!it.toolCount) return groupHeadText(it);
-  return C.groupLabel(it, Date.now()).spoken;
+  return [C.groupLabel(it, Date.now()).spoken, C.workBreakdown(it.blocks)].filter(Boolean).join(" · ");
 }
 
 function toggleGroup(it) {
@@ -4536,7 +4812,7 @@ function ownBlockingBlock() {
   const blocks = S.rec ? S.rec.blocks : [];
   for (let i = blocks.length - 1; i >= 0; i--) {
     const b = blocks[i];
-    if (b.kind === "inbox" && b.item && b.item.blocking && !b.resolved) return b;
+    if (b.kind === "inbox" && b.item?.blocking && !b.resolved && !S.answered.has(b.item.item_id)) return b;
   }
   return null;
 }
@@ -4666,6 +4942,8 @@ function focusCard(id, receipt, scope) {
   const shown = (n) => n.getClientRects().length > 0;
   const next = id && [...root.querySelectorAll(`[data-answer-item="${CSS.escape(id)}"]`)].find(shown);
   if (next) {
+    const compact = next.querySelector(".inbox-expand");
+    if (compact && shown(compact) && compact.getAttribute("aria-expanded") === "false") { compact.focus(); return; }
     const field = [...next.querySelectorAll("textarea:not([disabled])")].find(shown);
     if (field) { field.focus({ preventScroll: false }); return; }
     next.tabIndex = -1;
@@ -4682,7 +4960,7 @@ function focusCard(id, receipt, scope) {
  * "Ways out" of a blocker or park: fold the context, or switch the model. Both confirm first and nothing runs on its own. The latest
  * recorded error is shown when this card's session is the open one, because only its record is loaded.
  */
-function waysOut(entry, context) {
+function waysOut(entry, context, includeSwitch = true) {
   const box = el("div", "ways-out");
   box.setAttribute("role", "group");
   box.setAttribute("aria-label", "Ways out");
@@ -4736,7 +5014,14 @@ function waysOut(entry, context) {
   noRepeat(yes);
   const keep = btn(q.no, "small", () => { confirm.hidden = true; fold.setAttribute("aria-expanded", "false"); fold.focus(); });
   add(confirm, text, add(el("span", "model-confirm-actions"), yes, keep));
-  const sw = btn("Switch model…", "", () => {
+  const actions = add(el("div", "ways-actions"), fold);
+  if (includeSwitch) actions.append(switchModelButton(entry));
+  add(box, actions, confirm, receipt, failure);
+  return box;
+}
+
+function switchModelButton(entry) {
+  return btn("Switch model…", "", () => {
     const go = () => {
       const seat = $("model-seat");
       if (!seat) return;
@@ -4750,8 +5035,6 @@ function waysOut(entry, context) {
     const wait = () => { if (S.openId === entry.session && S.view === "session" && $("model-seat").options.length) go(); else if (tries++ < 40) setTimeout(wait, 50); };
     wait();
   });
-  add(box, add(el("div", "ways-actions"), fold, sw), confirm, receipt, failure);
-  return box;
 }
 
 /**
@@ -4763,13 +5046,14 @@ function inboxCard(entry, resolved, context = "inbox") {
   const item = entry.item;
   const key = "inbox:" + item.item_id;
   const result = item.item_kind === "finished";
+  const recovery = !resolved && C.modelRequestPark(item);
   const card = el("div", "inbox-card");
   card.dataset.answerItem = item.item_id;
   card.setAttribute("role", "group");
   card.setAttribute("aria-label", `${result ? "Result ready" : C.inboxCardKind(item)}${entry.title ? ": " + entry.title : ""}`);
   const h = el("div", "ih");
-  add(h, el("span", "kind", result ? "Result ready" : C.inboxCardKind(item)));
-  add(h, el("span", item.blocking ? "state" : "dim", item.blocking ? "Needs your answer" : result ? "Review when ready" : "Work can continue"));
+  add(h, el("span", "kind", recovery ? "Model unavailable" : result ? "Result ready" : C.inboxCardKind(item)));
+  add(h, el("span", item.blocking ? "state" : "dim", recovery ? "Session paused" : item.blocking ? "Needs your answer" : result ? "Review when ready" : "Work can continue"));
   // A card shown inside its own session needs no link back to where the operator already is.
   if (entry.title && (context === "inbox" || entry.session !== S.openId)) add(h, link(entry.title, C.sessionHash(entry.session)));
   if (entry.opened_ms) {
@@ -4782,7 +5066,37 @@ function inboxCard(entry, resolved, context = "inbox") {
   }
   const itemText = linkOutKeys(textBox(item.text, "txt prose-text item-text"));
   const copyItem = copyButton("Copy text", () => C.inboxCopyText(item), { what: "Request text", text: true, cls: "ghost", source: itemText, key: "copy-item:" + context + ":" + item.item_id });
-  add(card, h, itemText, add(el("div", "copy-row"), copyItem));
+  card.append(h);
+  if (context === "inbox" && !resolved) {
+    const expand = btn("Expand", "small inbox-expand", () => {
+      const open = expand.getAttribute("aria-expanded") !== "true";
+      expand.setAttribute("aria-expanded", String(open));
+      expand.textContent = open ? "Collapse" : "Expand";
+    });
+    expand.dataset.focusKey = "expand:" + item.item_id;
+    expand.setAttribute("aria-expanded", "false");
+    expand.setAttribute("aria-label", `Toggle ${C.inboxCardKind(item)} for ${entry.title || entry.session}`);
+    expand.title = "Use ↑ and ↓ to move between items";
+    h.append(expand);
+    if (!item.blocking) {
+      const later = snoozed.get(item.item_id) > Date.now();
+      const snooze = btn(later ? "Restore" : "Snooze 1h", "small ghost", () => {
+        if (later) snoozed.delete(item.item_id);
+        else snoozed.set(item.item_id, Date.now() + 3600000);
+        remember("snoozed", Object.fromEntries(snoozed));
+        renderInbox();
+        $("inbox-filter").focus();
+      });
+      snooze.title = later ? "Show in the inbox now" : "Hide in this tab’s inbox for one hour. The item stays open.";
+      h.append(snooze);
+    }
+    card.append(el("div", "inbox-preview", recovery ? "Model request failed. Expand to retry or switch models." : C.oneLine(item.text, 180)));
+  }
+  const copyRow = add(el("div", "copy-row"), copyItem);
+  if (recovery) {
+    add(card, el("div", "item-text", "The model request failed. Retry now, or switch models and then retry."),
+      add(el("details", "recovery-details"), el("summary", "", "Technical details"), itemText, copyRow));
+  } else add(card, itemText, copyRow);
   if (resolved) {
     const given = el("div", "given");
     // A scope request the operator approved is not "Dismissed": the hosts were granted first.
@@ -4919,17 +5233,30 @@ function inboxCard(entry, resolved, context = "inbox") {
       form.append(add(opts, write));
       own.hidden = true;
     }
-    if (park) add(form, parkControls(entry, park, ta, sync, send, err));
+    if (recovery) {
+      // A parked turn restarts on an inbox answer, not on a seat change or a dismissal.
+      const retry = parkControls(entry, [{ ...park[0], label: "Retry now" }], ta, sync, send, err);
+      retry.querySelector(".opts button").classList.add("primary");
+      retry.querySelector(".opts").append(switchModelButton(entry));
+      card.append(retry);
+      form.append(parkControls(entry, park.filter(c => c.action === "release"), ta, sync, send, err));
+    } else if (park) add(form, parkControls(entry, park, ta, sync, send, err));
     form.append(own);
     if (park) add(form, el("p", "dim", C.PARK_HELP));
-    if (park) add(form, waysOut(entry, context));
+    if (park) add(form, waysOut(entry, context, !recovery));
     add(words, el("span", "answer-hint"), el("span", "dim answer-recipient", "Reply to: " + (entry.title || entry.session)));
     const submit = btn("", "primary answer-submit", () => send(ta.value));
     submit.setAttribute("aria-keyshortcuts", "Control+Enter Meta+Enter");
     add(submit, el("span", "submit-label"), keycaps(MAC ? ["⌘", "Enter"] : ["Ctrl", "Enter"]));
     add(foot, words, submit);
   }
-  add(card, add(form, foot), err);
+  form.append(foot);
+  if (recovery) {
+    const more = add(el("details", "recovery-details"), el("summary", "", "Custom answer or other actions"), form);
+    more.open = !!C.getDraft(S.drafts, key);
+    card.append(more);
+  } else card.append(form);
+  card.append(err);
   syncAnswerCard(card, S.answering.has(item.item_id));
   return card;
 }
@@ -4968,6 +5295,8 @@ function parkControls(entry, choices, ta, sync, send, err) {
   const draftNo = btn("Keep draft", "small", () => {
     pendingChoice = null;
     draftConfirm.hidden = true;
+    const details = ta.closest("details");
+    if (details) details.open = true;
     ta.focus();
   });
   draftConfirm.addEventListener("keydown", (e) => {
@@ -5142,7 +5471,11 @@ function renderInbox() {
   };
   const rootTitle = (mission) => { const r = rootOf(mission); return r ? r.title || r.id : null; };
   const rootId = (mission) => { const r = rootOf(mission); return r ? r.id : null; };
-  const groups = C.inboxGroups(S.inbox, rootTitle);
+  for (const [id, until] of snoozed) if (until <= Date.now()) snoozed.delete(id);
+  const filtered = C.filterInbox(S.inbox, $("inbox-filter").value, snoozed);
+  $("inbox-shown").textContent = `${filtered.items.size} of ${S.inbox.items.size} open`;
+  emptyInbox.textContent = S.inbox.items.size ? "No items match this filter." : "Nothing is waiting for you.";
+  const groups = C.inboxGroups(filtered, rootTitle);
   for (const g of groups) g.root = rootId(g.mission);
   reconcileInbox($("inbox-list"), groups.flatMap(g => g.entries), "inbox", groups);
   if (EMBEDDED_DESK) {
@@ -5209,6 +5542,10 @@ function renderRoleModelOverrides() {
 function renderPackRoleNotes() {
   const pack = chosenPack();
   const roleName = $("f-role").value;
+  const modes = C.missionModes(S.packs, pack.name, roleName);
+  $("f-mode").replaceChildren(...modes.map((m) =>
+    new Option(m.label, JSON.stringify([m.pack, m.role]), false, m.selected)));
+  if (!roleName) $("f-mode").selectedIndex = -1;
   const info = C.packRoleSummary(pack, roleName, (S.status && S.status.network) || "");
   const note = $("f-pack-note");
   const packParts = [];
@@ -5251,6 +5588,7 @@ function renderPackRoleNotes() {
   }
   renderRoleModelOverrides();
   renderNewWorkspaceGit();
+  renderActiveSettings();
 }
 
 function renderNewModels() {
@@ -5275,7 +5613,125 @@ function renderNewModels() {
   if (prevAgentModel !== null && prevAgentModel !== undefined && [...agents.options].some((o) => o.value === prevAgentModel)) agents.value = prevAgentModel;
   S.newForm.agentModel = agents.value;
   renderRoleModelOverrides();
+  renderActiveSettings();
   renderChips(attachCtx.start);
+}
+
+function useRecentWorkspace(path) {
+  pickerCreate = null;
+  $("f-workspace").value = path;
+  hideCreateAsk();
+  workspaceNote();
+}
+
+function renderQuickPicks(picks) {
+  const paths = C.recentWorkspaces([...S.sessions.byId.values()], S.activity, 4);
+  const recent = $("f-recent");
+  recent.hidden = !paths.length;
+  preserveFocus(recent, () => recent.replaceChildren(el("span", "dim prior-picks-label", "Recent:"),
+    ...paths.map((path) => {
+      const b = btn(path.length > 42 ? "…" + path.slice(-41) : path, "small", () => useRecentWorkspace(path));
+      b.title = path;
+      b.setAttribute("aria-label", path);
+      b.dataset.focusKey = "workspace:" + path;
+      return b;
+    })));
+  const sel = $("f-duplicate");
+  const keep = sel.value;
+  sel.replaceChildren(new Option("Choose a recent mission…", ""),
+    ...picks.map((s) => new Option(`${C.oneLine(s.title || s.id, 50)} · ${s.mission}`, s.id)));
+  if (picks.some((s) => s.id === keep)) sel.value = keep;
+  $("f-copy-settings").disabled = !sel.value;
+}
+
+function renderActiveSettings() {
+  const items = [];
+  if ($("f-target").value) items.push(`Target: ${$("f-target").value}`);
+  if (!$("f-creds-field").hidden && ($("f-creds").value || $("f-creds-profiles-wrap").querySelector(":checked"))) items.push("Credentials selected");
+  if ($("f-intercept").value) items.push(`HTTPS intercept: ${$("f-intercept").value}`);
+  if ($("f-prior").value.trim()) items.push("Earlier missions linked");
+  if (!$("f-agent-model").disabled && ($("f-agent-model").value || Object.keys(S.newRoleModels).length)) items.push("Agent model overrides");
+  $("f-active-settings").hidden = !items.length;
+  $("f-active-settings").textContent = items.join(" · ");
+}
+
+function selectMissionMode(pack, role) {
+  if ($("f-pack").value !== pack || $("f-role").value !== role) S.newRoleModels = {};
+  $("f-pack").value = S.newForm.pack = pack;
+  $("f-role").replaceChildren();
+  S.newForm.role = role;
+  renderNewPack(false);
+}
+
+const PRESETS_KEY = "loom.missionPresets.v1";
+function readMissionPresets() {
+  const data = JSON.parse(localStorage.getItem(PRESETS_KEY) || "[]");
+  return data.map(C.missionPreset).filter(Boolean);
+}
+
+function updateMissionPresets(action = "") {
+  const note = $("f-reuse-note");
+  const sel = $("f-presets");
+  let selected = sel.value;
+  try {
+    let presets = readMissionPresets();
+    if (action === "save") {
+      const preset = C.missionPreset({
+        name: $("f-preset-name").value, pack: $("f-pack").value, role: $("f-role").value,
+        model: $("f-model").value, maxSteps: $("f-max-steps").value, maxMinutes: $("f-max-minutes").value,
+        unattended: $("f-unattended").checked,
+      });
+      if (!preset || !$("f-max-steps").reportValidity() || !$("f-max-minutes").reportValidity()) {
+        note.textContent = "Enter a preset name and check the mode and limits.";
+        return;
+      }
+      if (presets.some((p) => p.name === preset.name)) {
+        note.textContent = "That name is already in use. Choose another name.";
+        return;
+      }
+      presets.push(preset);
+      selected = preset.name;
+    } else if (action === "delete") {
+      presets = presets.filter((p) => p.name !== selected);
+      selected = "";
+    } else if (action === "apply") {
+      const preset = presets.find((p) => p.name === selected);
+      if (preset) applyMissionSettings(preset);
+      else note.textContent = "Preset no longer available.";
+      return;
+    }
+    if (action) {
+      localStorage.setItem(PRESETS_KEY, JSON.stringify(presets));
+      note.textContent = action === "save" ? "Preset saved locally." : "Preset deleted.";
+      if (action === "save") $("f-preset-name").value = "";
+    }
+    sel.replaceChildren(new Option("Choose a preset…", ""), ...presets.map((p) => new Option(p.name, p.name)));
+    if (presets.some((p) => p.name === selected)) sel.value = selected;
+    sel.dispatchEvent(new Event("change"));
+  } catch {
+    note.textContent = "Local preset storage is unavailable.";
+  }
+}
+
+function applyMissionSettings(settings, source = null) {
+  const { pack, role, model, unattended } = settings;
+  const note = $("f-reuse-note");
+  if (!S.packs.some((p) => p.name === pack && p.roles.some((r) => r.name === role)) ||
+      ![...$("f-model").options].some((o) => o.value === model)) {
+    note.textContent = "Pack, role or model unavailable. Check installed packs and profiles.";
+    return;
+  }
+  selectMissionMode(pack, role);
+  $("f-model").value = S.newForm.model = model;
+  $("f-unattended").checked = unattended === true;
+  if (source) {
+    useRecentWorkspace(source.workspace);
+  } else {
+    $("f-max-steps").value = settings.maxSteps;
+    $("f-max-minutes").value = settings.maxMinutes;
+  }
+  renderChips(attachCtx.start);
+  note.textContent = "Settings applied. Review the goal, limits and advanced settings before starting.";
 }
 
 function renderPriorPicks() {
@@ -5292,6 +5748,8 @@ function renderPriorPicks() {
     picks.push(r);
     if (picks.length >= 8) break;
   }
+  renderQuickPicks(picks);
+  renderActiveSettings();
   box.hidden = picks.length === 0;
   if (!picks.length) { box.replaceChildren(); return; }
   const current = new Set(String($("f-prior").value || "").split(/[\s,]+/).filter(Boolean));
@@ -5334,8 +5792,8 @@ function renderNewPack(packChanged) {
   const names = [...role.options].map((o) => o.value);
   role.value = names.includes(keepRole) ? keepRole : names.includes(pack.default_role) ? pack.default_role : names[0] || "";
   S.newForm.role = role.value;
-  renderPackRoleNotes();
   syncAgentsModel();
+  renderPackRoleNotes();
 }
 
 /** Fetch the installed packs when the form is shown; an older daemon (no route) keeps the core fallback. */
@@ -5355,10 +5813,29 @@ function showNew() {
   setView("new");
   if (!$("f-pack").dataset.bound) {
     $("f-pack").dataset.bound = "1";
-    $("f-pack").addEventListener("change", () => { S.newForm.pack = $("f-pack").value; renderNewPack(true); });
-    $("f-role").addEventListener("change", () => { S.newForm.role = $("f-role").value; syncAgentsModel(); renderPackRoleNotes(); });
+    $("f-pack").addEventListener("change", () => { S.newRoleModels = {}; S.newForm.pack = $("f-pack").value; renderNewPack(true); });
+    $("f-role").addEventListener("change", () => { S.newRoleModels = {}; S.newForm.role = $("f-role").value; syncAgentsModel(); renderPackRoleNotes(); });
+    $("f-mode").addEventListener("change", () => selectMissionMode(...JSON.parse($("f-mode").value)));
+    $("f-more").addEventListener("change", renderActiveSettings);
+    $("f-presets").addEventListener("change", () => {
+      $("f-apply-preset").disabled = $("f-delete-preset").disabled = !$("f-presets").value;
+    });
+    for (const action of ["save", "apply", "delete"]) {
+      $(`f-${action}-preset`).addEventListener("click", () => updateMissionPresets(action));
+    }
+    $("f-preset-name").addEventListener("keydown", (e) => {
+      if (e.key === "Enter" && !e.isComposing) { e.preventDefault(); updateMissionPresets("save"); }
+    });
+    $("f-duplicate").addEventListener("change", () => { $("f-copy-settings").disabled = !$("f-duplicate").value; });
+    $("f-copy-settings").addEventListener("click", () => {
+      const src = S.sessions.byId.get($("f-duplicate").value);
+      if (src && !src.parent && src.workspace) applyMissionSettings({ ...src, model: src.profile }, src);
+      else $("f-reuse-note").textContent = "Mission unavailable.";
+    });
     $("f-prior").addEventListener("input", renderPriorPicks);
   }
+  $("f-reuse-note").textContent = "";
+  updateMissionPresets();
   renderNewPack(false);
   loadPacks();
   renderNewModels();
@@ -6180,13 +6657,35 @@ function focusKey(key) {
   if (t) t.focus({ preventScroll: true });
 }
 
+function contextJump(seq, label, key) {
+  const jump = btn(label, "link small ctx-jump", () => {
+    if (NARROW.matches) setDrawer("right", false);
+    jumpToRecord(seq, { focus: true });
+  });
+  jump.dataset.focusKey = `ctx:${key}:${seq}`;
+  return jump;
+}
+
 function renderContext(p) {
   const w = S.win.data;
-  if (S.win.error && !w) { preserveFocus(p, () => p.replaceChildren(el("p", "dim", S.win.error))); return; }
-  if (!w) { preserveFocus(p, () => p.replaceChildren(el("p", "dim", "loading…"))); return; }
   const frag = document.createDocumentFragment();
+  if (S.win.error) frag.append(el("p", "error", (w ? "Showing previous snapshot. " : "") + S.win.error));
+  if (w) frag.append(contextCard(w, "panel", S.ask));
+  else if (S.win.error) frag.append(btn("Retry", "small", loadWindow));
+  else frag.append(el("p", "dim", "Loading window…"));
+  const blocks = S.rec?.blocks || [];
+  const history = C.contextHistory(blocks);
+  frag.append(h2("Context history"));
+  if (history.length) {
+    frag.append(el("p", "ctx-basis", "Up to 10 prompt counts and compactions in loaded records, newest first. Earlier window contents aren’t available."));
+    const list = el("div", "ctx-history");
+    for (const event of history) list.append(contextJump(event.seq, `#${event.seq} · ${event.text}`, "history"));
+    frag.append(list);
+  } else frag.append(el("p", "dim", "No prompt counts or compactions in loaded records."));
+  if (!w) { preserveFocus(p, () => p.replaceChildren(frag)); return; }
   const sum = C.windowSummary(w);
-  frag.append(contextCard(w, "panel", S.ask));
+  frag.append(h2("What can the model see?"),
+    el("p", "ctx-basis", "Window snapshot, not the full prompt. Select a record for its preview (up to 160 characters). Stubs replace originals; dropped items are absent. When reasoning is dropped, the rest stays live."));
   const bar = el("div", "nums");
   frag.append(el("div", "dim", `${sum.counts.live} live · ${sum.counts.stubbed} stubbed · ${sum.counts.reasoning_dropped} reasoning dropped · ${sum.counts.dropped} dropped · ${sum.pinned} pinned`));
   const hide = el("label", "dim");
@@ -6199,12 +6698,12 @@ function renderContext(p) {
     S.win.from = null;
     want("right");
   });
-  add(hide, cb, document.createTextNode(" hide folded out"));
+  add(hide, cb, document.createTextNode(" Hide dropped items and stubs"));
   bar.append(hide);
   frag.append(bar);
-  frag.append(h2("In the model's window"));
   const rows = C.windowRows(w, { hideFolded: S.win.hideFolded });
-  if (S.win.from === null) S.win.from = C.initialFrom(rows.length);
+  if (!rows.length) frag.append(el("p", "dim", sum.total ? "All items hidden by the filter." : "No window items reported."));
+  if (S.win.from === null || S.win.from >= rows.length) S.win.from = C.initialFrom(rows.length);
   if (S.win.from > 0) {
     const earlier = btn(`Show earlier (${C.num(S.win.from)} more)`, "", () => {
       S.win.from = C.earlierFrom(S.win.from);
@@ -6213,15 +6712,33 @@ function renderContext(p) {
     earlier.dataset.focusKey = "ctx:earlier";
     frag.append(earlier);
   }
+  const loaded = new Set();
+  for (const b of blocks) {
+    loaded.add(b.seq);
+    if (b.callSeq != null) loaded.add(b.callSeq);
+    if (b.result) loaded.add(b.result.seq);
+    if (b.resolved) loaded.add(b.resolved.seq);
+  }
   for (const r of rows.slice(S.win.from)) {
-    const row = el("div", "wrow" + (r.folded ? " folded" : ""));
+    const key = `${r.seq}:${r.kind}`;
+    const open = S.win.selectedItem === key;
+    const row = btn("", "wrow" + (r.folded ? " folded" : ""), () => {
+      S.win.selectedItem = open ? null : key;
+      want("right");
+    });
+    row.dataset.focusKey = "ctx:item:" + key;
+    row.setAttribute("aria-expanded", String(open));
     const pv = el("span", "pv");
     if (r.pinned) add(pv, icon("pin"), el("span", "sr-only", "Pinned: "));
-    pv.append(document.createTextNode(r.preview));
+    pv.append(document.createTextNode(r.state === "dropped" ? "Not in window" : r.preview || "No preview reported"));
     add(row, el("span", "k", "#" + r.seq), pv);
     add(row, el("span", "meta", `${r.kind.replace(/_/g, " ")} · `));
     row.lastChild.append(el("span", "st-" + r.state, r.stateWords), document.createTextNode(` · ${r.size}${r.pinned ? " · pinned" : ""}`));
     frag.append(row);
+    if (open) {
+      frag.append(loaded.has(r.seq) ? contextJump(r.seq, "Open original record in chat →", key)
+        : el("p", "ctx-basis", "No matching chat record loaded."));
+    }
   }
   preserveFocus(p, () => p.replaceChildren(frag));
 }
@@ -7421,6 +7938,7 @@ async function sendMessage(when = S.sendWhen || "now") {
   S.sendWhen = "now";
   const id = S.openId;
   const key = "message:" + id;
+  if (S.view !== "session" || S.section !== "chat" || $("msg").hidden || $("msg").dataset.draftKey !== key) return;
   const text = $("msg").value;
   const previous = S.messageState.get(id);
   const att = attachState(key);
@@ -8760,7 +9278,71 @@ function toolOpenRow(b) {
   return add(el("div", "tool-open"), open, el("span", "mono", rel || "."));
 }
 
+function wireNavigation() {
+  $("btn-home").addEventListener("click", () => {
+    if (location.hash === "#/") route();
+    else location.hash = "#/";
+  });
+  $("favorites").addEventListener("click", () => {
+    favoritesOnly = !favoritesOnly;
+    remember("favorites-only", favoritesOnly);
+    want("list");
+  });
+  $("phone-nav").addEventListener("click", e => {
+    const action = e.target.closest("button")?.dataset.nav;
+    if (action === "missions") {
+      nextOpener = e.target.closest("button");
+      setDrawer("left", true);
+    } else if (action === "more") {
+      if (S.view === "session") openSheet("run", e.target);
+      else openSwitcher();
+    } else if (action) $("btn-" + action).click();
+  });
+  $("b-more").addEventListener("click", () => {
+    $("mission-more").hidden = !$("mission-more").hidden;
+    $("b-more").setAttribute("aria-expanded", String(!$("mission-more").hidden));
+  });
+  const layout = $("layout-choice");
+  layout.value = recalled("layout", "focus");
+  $("apply-layout").addEventListener("click", () => {
+    const mode = layout.value;
+    remember("layout", mode);
+    setSection(({ supervisor: "agents", review: "evidence" })[mode] || "chat");
+    setDrawer("right", mode === "developer" || (mode === "review" && !NARROW.matches));
+    if (mode === "developer") setTab("files");
+    if (mode === "review" && !NARROW.matches) setTab("ledger");
+    $("b-more").click();
+    if (!$("mid").inert) $("b-more").focus();
+  });
+  const handle = $("sidebar-resize");
+  let width = Number(recalled("sidebar-width", 0));
+  const resize = (requested, save = false) => {
+    const min = 188;
+    const max = Math.max(min, Math.min(420, Math.floor(innerWidth * .32)));
+    const value = Math.min(max, Math.max(min, Math.round(requested || innerWidth * .195)));
+    $("app").style.setProperty("--sidebar-width", value + "px");
+    handle.setAttribute("aria-valuemin", min);
+    handle.setAttribute("aria-valuemax", max);
+    handle.setAttribute("aria-valuenow", value);
+    if (save) { width = value; remember("sidebar-width", width); }
+  };
+  handle.addEventListener("keydown", e => {
+    const current = Number(handle.getAttribute("aria-valuenow"));
+    const next = { ArrowLeft: current - 16, ArrowRight: current + 16, Home: 188, End: 420 }[e.key];
+    if (typeof next === "number") { e.preventDefault(); resize(next, true); }
+  });
+  handle.addEventListener("pointerdown", e => {
+    if (e.button === 0) { handle.setPointerCapture(e.pointerId); e.preventDefault(); }
+  });
+  handle.addEventListener("pointermove", e => {
+    if (handle.hasPointerCapture(e.pointerId)) resize(e.clientX, true);
+  });
+  window.addEventListener("resize", () => resize(width));
+  resize(width);
+}
+
 function wire() {
+  wireNavigation();
   wireKeyboard();
   wireSheet();
   $("btn-inbox").addEventListener("click", () => {
@@ -8899,9 +9481,25 @@ function wire() {
   if (typeof ResizeObserver === "function") {
     new ResizeObserver(() => document.body.style.setProperty("--composer-h", Math.round($("composer").getBoundingClientRect().height) + "px")).observe($("composer"));
     new ResizeObserver(() => document.body.style.setProperty("--find-h", Math.round($("find-bar").getBoundingClientRect().height) + "px")).observe($("find-bar"));
-    new ResizeObserver(() => document.body.style.setProperty("--tabs-h", Math.round($("mission-tabs").getBoundingClientRect().height) + "px")).observe($("mission-tabs"));
+    new ResizeObserver(() => {
+      document.body.style.setProperty("--tabs-h", Math.round($("mission-tabs").getBoundingClientRect().height) + "px");
+      revealMissionTab();
+    }).observe($("mission-tabs"));
   }
-  $("composer-go").addEventListener("click", () => { setSection("chat"); requestAnimationFrame(() => $("msg").focus()); });
+  $("show-answer").addEventListener("click", () => {
+    const need = ownBlockingBlock();
+    if (!need || need.item.item_id !== $("answer-mode").dataset.item) return;
+    jumpToRecord(need.seq, { done: node => {
+      if (ownBlockingBlock() === need && S.view === "session" && S.section === "chat") focusCard(need.item.item_id, null, node);
+    } });
+  });
+  const instruction = (open) => {
+    S.instructionFor = open ? ownBlockingBlock()?.item.item_id : null;
+    renderHeader();
+    if (open && !$("msg").hidden) $("msg").focus();
+  };
+  $("toggle-instruction").addEventListener("click", () => instruction($("msg").hidden));
+  $("composer-go").addEventListener("click", () => { setSection("chat"); instruction(true); });
   $("s-id").addEventListener("click", copySessionId);
   $("s-goal-toggle").addEventListener("click", () => { S.goalOpen = !S.goalOpen; renderHeader(); });
   $("b-rename").addEventListener("click", renameSession);
@@ -9090,7 +9688,13 @@ $("picker").addEventListener("keydown", pickerEmptyKeys);
   document.addEventListener("visibilitychange", () => {
     if (document.visibilityState === "hidden") {
       S.hiddenAt = Date.now();
+      remember("away-since", S.hiddenAt);
     } else if (document.visibilityState === "visible") {
+      if (S.hiddenAt) {
+        awaySince = S.hiddenAt;
+        loadSessions();
+        loadInbox();
+      }
       closeNotes(S.view === "inbox" ? { inbox: true } : S.view === "session" ? { session: S.openId } : {});
       if (!streamStopped) {
         if (!S.connected) reconnectNow();
@@ -9100,6 +9704,21 @@ $("picker").addEventListener("keydown", pickerEmptyKeys);
     }
   });
   window.addEventListener("online", () => { if (!S.connected && !streamStopped) reconnectNow(); });
+  $("inbox-filter").addEventListener("change", () => {
+    renderInbox();
+    $("inbox-list").scrollTop = 0;
+  });
+  $("inbox-compact").addEventListener("click", () => {
+    const compact = $("inbox-list").classList.toggle("compact-inbox");
+    $("inbox-compact").setAttribute("aria-pressed", String(compact));
+  });
+  $("inbox-list").addEventListener("keydown", e => {
+    if (!e.target.matches(".inbox-expand") || e.altKey || e.ctrlKey || e.metaKey || e.shiftKey || e.isComposing) return;
+    if (e.key !== "ArrowDown" && e.key !== "ArrowUp") return;
+    e.preventDefault();
+    const rows = [...$("inbox-list").querySelectorAll(".inbox-expand")];
+    rows[rows.indexOf(e.target) + (e.key === "ArrowDown" ? 1 : -1)]?.focus();
+  });
   $("notif-btn").addEventListener("click", async () => {
     try {
       await Notification.requestPermission();
@@ -9530,6 +10149,7 @@ async function loadFormCreds() {
       wrap.hidden = true;
     }
   }
+  renderActiveSettings();
 }
 
 function showTargets() {
@@ -10156,6 +10776,7 @@ async function bootApp() {
   setInterval(() => {
     S.now = Date.now();
     for (const time of document.querySelectorAll("time[data-opened]")) time.textContent = ago(Number(time.dataset.opened));
+    if (S.view === "inbox" && snoozed.size) renderInbox();
     renderDot();
     want("list", "header", "overview");
   }, 30000);
